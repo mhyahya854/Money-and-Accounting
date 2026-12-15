@@ -1,0 +1,99 @@
+{
+  "schema_version": "1.0.0",
+  "transaction_id": "01",
+  "account_id": "A006",
+  "account_display_name": "Maybank",
+  "transaction_type": "purchase",
+  "flow_direction": "outgoing",
+  "is_canonical": true,
+  "income_cycle": "[Confirmed Income Cycle]",
+  "title": "[Transaction Title]",
+  "summary_description": "[Transaction Summary Description]",
+  "primary_category": "Basic Needs",
+  "primary_subcategory": "Groceries",
+  "timestamps": {
+    "local_date": "2026-12-26",
+    "local_time": "16:30:00",
+    "local_timezone": "Asia/Kuala_Lumpur",
+    "utc_offset": "+08:00",
+    "bank_timestamp": null,
+    "bank_timezone": null
+  },
+  "location": {
+    "country": "Malaysia",
+    "gps_coordinates": null,
+    "location_name": null
+  },
+  "merchant": null,
+  "references": {
+    "receipt_number": null,
+    "bank_reference": null
+  },
+  "currency": "MYR",
+  "foreign_currency": {
+    "purchase_currency": null,
+    "purchase_amount": null,
+    "exchange_rate": null
+  },
+  "amounts": {
+    "receipt_subtotal": null,
+    "receipt_tax_total": null,
+    "receipt_discount_total": "0.00",
+    "receipt_service_charge": "0.00",
+    "receipt_rounding_adjustment": "0.00",
+    "verified_total": "0.00",
+    "bank_deduction": "0.00"
+  },
+  "balances": {
+    "balance_before": "0.00",
+    "balance_after": "0.00"
+  },
+  "transfer": {
+    "counterparty_account_id": null,
+    "counterparty_account_display": null,
+    "counterparty_currency": null,
+    "counterparty_amount": null,
+    "canonical_evidence_account_id": null
+  },
+  "items": [
+    {
+      "item_id": "01.01",
+      "description": "[Product Name, Brand, Size]",
+      "brand": null,
+      "size": null,
+      "category": "Basic Needs",
+      "subcategory": "Groceries",
+      "pre_tax_price": "0.00",
+      "tax_amount": "0.00",
+      "tax_rate_percent": null,
+      "tax_mode": "exclusive",
+      "discount_amount": "0.00",
+      "service_charge_amount": "0.00",
+      "final_price": "0.00",
+      "original_currency": null,
+      "original_amount": null,
+      "running_balance": "0.00",
+      "note": null
+    }
+  ],
+  "related_transaction_ids": [],
+  "obligations": [],
+  "evidence": {
+    "html_proof_relative_path": null,
+    "html_proof_sha256": null,
+    "files": []
+  },
+  "ocr_verification": {
+    "raw_ocr_engine": null,
+    "advanced_ocr_engine": null,
+    "verified_by_owner": false,
+    "raw_ocr_outputs": []
+  },
+  "owner_approval": {
+    "commit_approved": false,
+    "commit_approved_at": null,
+    "raw_deletion_approved": false,
+    "raw_deletion_approved_at": null,
+    "operator_mode": "manual"
+  }
+}

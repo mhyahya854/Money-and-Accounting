@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TRANSACTION [ID] — PROOF</title>
+  <style>
+    :root { --bg: #f6f8fa; --card: #ffffff; --ink: #102a43; --muted: #486581; --border: #d9e2ec; --accent: #1f3a5f; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); line-height: 1.5; }
+    .container { max-width: 980px; margin: 0 auto; }
+    .header-card, .evidence-section { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 20px 24px; margin-bottom: 20px; }
+    h1 { margin: 0 0 12px 0; font-size: 1.5rem; color: var(--accent); border-bottom: 2px solid var(--border); padding-bottom: 10px; }
+    h2 { margin: 0 0 12px 0; font-size: 1.1rem; color: var(--accent); letter-spacing: 0.04em; }
+    .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+    .meta-item { background: #f0f4f8; border-radius: 6px; padding: 10px 12px; }
+    .meta-label { font-size: 0.75rem; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+    .meta-value { font-size: 1rem; font-weight: 600; margin-top: 2px; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 12px; padding: 10px 12px; background: #f8fafc; border: 1px solid var(--border); border-radius: 6px; font-size: 0.85rem; }
+    .btn { background: var(--accent); color: #fff; border: none; border-radius: 6px; padding: 8px 14px; font-size: 0.85rem; font-weight: 600; cursor: pointer; }
+    .btn:hover { opacity: 0.92; }
+    .evidence-img { max-width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 6px; margin-top: 8px; }
+    .pdf-frame { width: 100%; height: 640px; border: 1px solid var(--border); border-radius: 6px; margin-top: 8px; }
+    .hash { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; color: var(--muted); word-break: break-all; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; background: #d9e2ec; color: var(--ink); font-weight: 600; }
+    footer { text-align: center; font-size: 0.8rem; color: var(--muted); margin-top: 24px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header-card">
+      <h1>TRANSACTION [ID] — PROOF</h1>
+      <div class="meta-grid">
+        <div class="meta-item"><div class="meta-label">Date</div><div class="meta-value">[DD/MM/YYYY]</div></div>
+        <div class="meta-item"><div class="meta-label">Time (Local)</div><div class="meta-value">[h:mm AM/PM]</div></div>
+        <div class="meta-item"><div class="meta-label">Country</div><div class="meta-value">[Country]</div></div>
+        <div class="meta-item"><div class="meta-label">Account</div><div class="meta-value">[Account]</div></div>
+        <div class="meta-item"><div class="meta-label">Transaction Amount</div><div class="meta-value">[0.00 CURRENCY]</div></div>
+      </div>
+    </div>
+
+    <section class="evidence-section">
+      <h2>RECEIPT</h2>
+      <p>[Original embedded receipt will appear here losslessly with byte-exact offline extraction.]</p>
+    </section>
+
+    <section class="evidence-section">
+      <h2>BANK SCREENSHOT</h2>
+      <p>[Original embedded bank screenshot or payment confirmation.]</p>
+    </section>
+
+    <section class="evidence-section">
+      <h2>SMS PROOF</h2>
+      <p>[Original embedded SMS proof.]</p>
+    </section>
+
+    <section class="evidence-section">
+      <h2>ADDITIONAL PROOF</h2>
+      <p>[Original embedded additional documents.]</p>
+    </section>
+
+    <footer>Self-contained offline immutable transaction evidence — Money and Accounting System.</footer>
+  </div>
+  <script type="application/json" id="evidence-manifest">{"schema_version":"1.0.0","transaction_id":"[ID]","files":[]}</script>
+</body>
+</html>
