@@ -1,0 +1,359 @@
+"""Authoritative constants, evidence types, transaction classifications, and visual styles."""
+
+from __future__ import annotations
+
+from datetime import date
+
+CANONICAL_START_DATE = date(2026, 12, 21)
+SCHEMA_VERSION = "1.0.0"
+
+SUPPORTED_IMAGE_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+}
+SUPPORTED_PDF_EXTENSIONS = {".pdf"}
+SUPPORTED_RAW_EXTENSIONS = SUPPORTED_IMAGE_EXTENSIONS | SUPPORTED_PDF_EXTENSIONS
+
+# Canonical evidence types, display labels, and sort priority (Receipt always first)
+EVIDENCE_TYPES = {
+    "Receipt": {"menu": 1, "display": "Receipt", "filename_token": "Receipt", "priority": 10},
+    "Invoice": {"menu": 2, "display": "Invoice", "filename_token": "Invoice", "priority": 15},
+    "BankScreenshot": {
+        "menu": 3,
+        "display": "Bank Screenshot",
+        "filename_token": "BankScreenshot",
+        "priority": 20,
+    },
+    "SMS": {"menu": 4, "display": "SMS", "filename_token": "SMS", "priority": 30},
+    "PaymentConfirmation": {
+        "menu": 5,
+        "display": "Payment Confirmation",
+        "filename_token": "PaymentConfirmation",
+        "priority": 25,
+    },
+    "BankStatement": {
+        "menu": 6,
+        "display": "Bank Statement",
+        "filename_token": "BankStatement",
+        "priority": 90,
+    },
+    "AdditionalProof": {
+        "menu": 7,
+        "display": "Additional Proof",
+        "filename_token": "AdditionalProof",
+        "priority": 40,
+    },
+    "Unrelated": {
+        "menu": 8,
+        "display": "Unrelated File",
+        "filename_token": "Unrelated",
+        "priority": 99,
+    },
+}
+
+EVIDENCE_MENU_ORDER = [
+    "Receipt",
+    "Invoice",
+    "BankScreenshot",
+    "SMS",
+    "PaymentConfirmation",
+    "BankStatement",
+    "AdditionalProof",
+    "Unrelated",
+]
+
+# Section 14 Stage 4 & Section 22 transaction classifications
+TRANSACTION_TYPES = {
+    "purchase": {
+        "label": "Purchase",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Basic Needs",
+    },
+    "income_regular_allowance": {
+        "label": "Income — Regular Allowance",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Income",
+        "default_subcategory": "Regular Allowance",
+    },
+    "income_additional_allowance": {
+        "label": "Income — Additional Allowance",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Income",
+        "default_subcategory": "Additional Allowance",
+    },
+    "income_salary": {
+        "label": "Income — Salary",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Income",
+        "default_subcategory": "Salary",
+    },
+    "internal_transfer": {
+        "label": "Internal Transfer",
+        "flow": "transfer",
+        "table_theme": "transfer",
+        "default_category": "Transfers",
+        "default_subcategory": "Internal Transfer",
+    },
+    "cash_withdrawal": {
+        "label": "Cash Withdrawal (ATM)",
+        "flow": "transfer",
+        "table_theme": "transfer",
+        "default_category": "Transfers",
+        "default_subcategory": "Cash Withdrawal",
+    },
+    "cash_deposit": {
+        "label": "Cash Deposit",
+        "flow": "transfer",
+        "table_theme": "transfer",
+        "default_category": "Transfers",
+        "default_subcategory": "Cash Deposit",
+    },
+    "currency_exchange": {
+        "label": "Currency Exchange",
+        "flow": "transfer",
+        "table_theme": "transfer",
+        "default_category": "Transfers",
+        "default_subcategory": "Currency Exchange",
+    },
+    "shared_payment_i_paid": {
+        "label": "Shared Payment (I Paid First)",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Dining",
+    },
+    "shared_payment_advance_received": {
+        "label": "Advance Payment Received (Holding for Friend)",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Shared Payments",
+        "default_subcategory": "Advance",
+    },
+    "shared_payment_friend_paid": {
+        "label": "Shared Payment (Friend Paid on My Behalf)",
+        "flow": "non_monetary",
+        "table_theme": "non_monetary",
+        "default_category": "Dining",
+    },
+    "shared_payment_reimbursement": {
+        "label": "Reimbursement Received",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Shared Payments",
+        "default_subcategory": "Reimbursement",
+    },
+    "shared_payment_repayment_paid": {
+        "label": "Shared Payment Repayment (I Repaid Friend)",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Shared Payments",
+        "default_subcategory": "Settlement",
+    },
+    "shared_payment_treat": {
+        "label": "Treating a Friend (No Repayment Expected)",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Gifts",
+        "default_subcategory": "Gifted Purchase",
+    },
+    "gift_monetary_received": {
+        "label": "Monetary Gift Received",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Gifts",
+        "default_subcategory": "Monetary Gift",
+    },
+    "gift_monetary_given": {
+        "label": "Monetary Gift Given",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Gifts",
+        "default_subcategory": "Monetary Gift",
+    },
+    "gift_physical_received": {
+        "label": "Non-Monetary / Physical Gift Received",
+        "flow": "non_monetary",
+        "table_theme": "non_monetary",
+        "default_category": "Gifts",
+        "default_subcategory": "Physical Gift",
+    },
+    "gift_physical_given": {
+        "label": "Physical Gift Purchased",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Gifts",
+        "default_subcategory": "Physical Gift",
+    },
+    "loan_lent": {
+        "label": "Loan Lent",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Loans",
+        "default_subcategory": "Lent",
+    },
+    "loan_borrowed": {
+        "label": "Loan Borrowed",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Loans",
+        "default_subcategory": "Borrowed",
+    },
+    "loan_repayment_received": {
+        "label": "Loan Repayment Received",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Loans",
+        "default_subcategory": "Repayment",
+    },
+    "loan_repayment_paid": {
+        "label": "Loan Repayment Paid",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Loans",
+        "default_subcategory": "Repayment",
+    },
+    "deposit_paid": {
+        "label": "Refundable Deposit Paid",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Refundable Deposits",
+        "default_subcategory": "Deposit Paid",
+    },
+    "deposit_returned": {
+        "label": "Refundable Deposit Returned",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Refundable Deposits",
+        "default_subcategory": "Deposit Returned",
+    },
+    "deposit_forfeited": {
+        "label": "Refundable Deposit Forfeited",
+        "flow": "non_monetary",
+        "table_theme": "non_monetary",
+        "default_category": "Refundable Deposits",
+        "default_subcategory": "Deposit Forfeited",
+    },
+    "deposit_received": {
+        "label": "Refundable Deposit Received (Held)",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Refundable Deposits",
+        "default_subcategory": "Deposit Received",
+    },
+    "refund_full": {
+        "label": "Full Refund Received",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Refunds",
+        "default_subcategory": "Full Refund",
+    },
+    "refund_partial": {
+        "label": "Partial Refund Received",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Refunds",
+        "default_subcategory": "Partial Refund",
+    },
+    "financial_charge": {
+        "label": "Financial Charge / Bank or Conversion Fee",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Financial Charges",
+        "default_subcategory": "Bank Fees",
+    },
+    "subscription_individual": {
+        "label": "Individual Subscription",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Subscriptions",
+        "default_subcategory": "Software",
+    },
+    "subscription_shared": {
+        "label": "Shared Subscription",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Subscriptions",
+        "default_subcategory": "Entertainment",
+    },
+    "other": {
+        "label": "Other Approved Transaction",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Basic Needs",
+    },
+}
+
+# Section 22 incoming classification menu
+INCOMING_CLASSIFICATION_MENU = [
+    (1, "Regular Allowance", "income_regular_allowance"),
+    (2, "Additional Allowance", "income_additional_allowance"),
+    (3, "Gift", "gift_monetary_received"),
+    (4, "Reimbursement", "shared_payment_reimbursement"),
+    (5, "Advance Payment", "shared_payment_advance_received"),
+    (6, "Loan Received", "loan_borrowed"),
+    (7, "Refund", "refund_full"),
+    (8, "Internal Transfer", "internal_transfer"),
+    (9, "Deposit Returned", "deposit_returned"),
+]
+
+# Subdued, readable Excel color palettes (HEX without # for OpenPyXL)
+TABLE_THEMES = {
+    "incoming": {
+        "title_fill": "D7EEDB",
+        "heading_fill": "E9F6EC",
+        "col_header_fill": "C4E5CA",
+        "body_fill": "F5FBF6",
+        "total_fill": "D7EEDB",
+        "border": "78B084",
+        "title_text": "164A25",
+    },
+    "outgoing": {
+        "title_fill": "F6D8D5",
+        "heading_fill": "FCECEB",
+        "col_header_fill": "EFC3BE",
+        "body_fill": "FFF7F6",
+        "total_fill": "F6D8D5",
+        "border": "C8827B",
+        "title_text": "7A1C16",
+    },
+    "transfer": {
+        "title_fill": "D6E4F7",
+        "heading_fill": "EBF2FC",
+        "col_header_fill": "C0D6F2",
+        "body_fill": "F5F9FF",
+        "total_fill": "D6E4F7",
+        "border": "7399C6",
+        "title_text": "163A69",
+    },
+    "non_monetary": {
+        "title_fill": "E0E5E9",
+        "heading_fill": "EFF2F4",
+        "col_header_fill": "CFD7DD",
+        "body_fill": "F8F9FA",
+        "total_fill": "E0E5E9",
+        "border": "90A0AC",
+        "title_text": "2F3E46",
+    },
+}
+
+SETTLEMENT_COLORS = {
+    "UNRESOLVED": {"fill": "FFE0B2", "text": "7F4300", "border": "D99A4E"},
+    "PARTIALLY RESOLVED": {"fill": "FFF5C0", "text": "735900", "border": "CBB44C"},
+    "RESOLVED": {"fill": "C8E6C9", "text": "1B5E20", "border": "6EAA71"},
+    "WRITTEN OFF": {"fill": "FFCDD2", "text": "8E0000", "border": "C9747C"},
+    "FORFEITED": {"fill": "FFCDD2", "text": "8E0000", "border": "C9747C"},
+    "TREAT": {"fill": "E0E0E0", "text": "37474F", "border": "9E9E9E"},
+    "NO REPAYMENT REQUIRED": {"fill": "E0E0E0", "text": "37474F", "border": "9E9E9E"},
+}
+
+COUNTRY_TEXT_COLOR = "102A43"
+LINK_TEXT_COLOR = "0B5394"
+CONNECTOR_BORDER_COLOR = "4A6572"
