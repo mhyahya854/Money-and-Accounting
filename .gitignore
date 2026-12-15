@@ -1,0 +1,45 @@
+# Python bytecode and test caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+
+# Office and LibreOffice lock/temporary files
+~$*.xlsx
+.~lock.*.xlsx#
+*.tmp
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Temporary processing checkpoints and rollback snapshots
+Scripts/Z-Temporary/*
+!Scripts/Z-Temporary/.gitkeep
+
+# Local isolated Python environments and cached wheels (kept local; specs & install scripts are tracked)
+Scripts/PaddleOCR Dependencies/Windows Dependencies/.venv/
+Scripts/PaddleOCR Dependencies/Windows Dependencies/.venv_*/
+Scripts/PaddleOCR Dependencies/Windows Dependencies/wheels/
+Scripts/PaddleOCR Dependencies/Windows Dependencies/paddlex_cache/
+Scripts/PaddleOCR Dependencies/CachyOS Dependencies/.venv/
+Scripts/PaddleOCR Dependencies/CachyOS Dependencies/.venv_*/
+Scripts/PaddleOCR Dependencies/CachyOS Dependencies/wheels/
+Scripts/PaddleOCR Dependencies/CachyOS Dependencies/paddlex_cache/
+
+# Large pretrained OCR model weights (kept local; manifests & documentation are tracked)
+Scripts/PaddleOCR Dependencies/Models/PP-OCR/*
+!Scripts/PaddleOCR Dependencies/Models/PP-OCR/.gitkeep
+!Scripts/PaddleOCR Dependencies/Models/PP-OCR/README.md
+!Scripts/PaddleOCR Dependencies/Models/PP-OCR/manifest.json
+
+Scripts/PaddleOCR Dependencies/Models/PaddleOCR-VL/*
+!Scripts/PaddleOCR Dependencies/Models/PaddleOCR-VL/.gitkeep
+!Scripts/PaddleOCR Dependencies/Models/PaddleOCR-VL/README.md
+!Scripts/PaddleOCR Dependencies/Models/PaddleOCR-VL/manifest.json
+
+# Test scratch artifacts
+Scripts/Tests/.tmp/
