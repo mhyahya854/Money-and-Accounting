@@ -1,0 +1,16 @@
+{
+  "pipeline": "PaddleOCR-VL-1.8",
+  "paddleocr_version": "3.8.0",
+  "models": [
+    {
+      "name": "PP-DocLayoutV4",
+      "relative_dir": "PP-DocLayoutV4",
+      "size_mb": 130.52
+    },
+    {
+      "name": "PaddleOCR-VL-1.8-0.9B",
+      "relative_dir": "PaddleOCR-VL-1.8-0.9B",
+      "size_mb": 1841.08
+    }
+  ]
+}

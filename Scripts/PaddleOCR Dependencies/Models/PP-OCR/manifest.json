@@ -1,0 +1,16 @@
+{
+  "pipeline": "PP-OCR",
+  "paddleocr_version": "3.8.0",
+  "models": [
+    {
+      "name": "PP-OCRv5_mobile_det",
+      "relative_dir": "PP-OCRv5_mobile_det",
+      "size_mb": 4.72
+    },
+    {
+      "name": "PP-OCRv5_mobile_rec",
+      "relative_dir": "PP-OCRv5_mobile_rec",
+      "size_mb": 16.4
+    }
+  ]
+}

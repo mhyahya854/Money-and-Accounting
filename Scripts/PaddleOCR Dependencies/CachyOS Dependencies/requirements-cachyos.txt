@@ -1,0 +1,10 @@
+# Core accounting & document processing dependencies (CachyOS / Arch Linux)
+# Note: Install paddlepaddle CPU wheel from the official PaddlePaddle CPU index first:
+#   pip install paddlepaddle -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+paddleocr[doc-parser]==3.8.0
+openpyxl>=3.1.5
+pillow>=10.4.0
+pymupdf>=1.24.0
+pyyaml>=6.0.1
+tzdata>=2024.1
+pytest>=8.0.0
