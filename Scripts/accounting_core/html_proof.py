@@ -419,12 +419,17 @@ def build_html_proof(
     return target_path, sha256_file(target_path), updated_items
 
 
-def extract_embedded_files(html_path: Path) -> List[Dict[str, Any]]:
+def read_html_proof_manifest(html_path: Path) -> Dict[str, Any]:
+    """Read the structured JSON manifest embedded inside a finalized HTML proof (read-only)."""
     content = html_path.read_text(encoding="utf-8")
     m = MANIFEST_SCRIPT_RE.search(content)
     if not m:
         raise ValueError(f"Evidence manifest missing in HTML proof: {html_path}")
-    manifest = json.loads(m.group(1))
+    return json.loads(m.group(1))
+
+
+def extract_embedded_files(html_path: Path) -> List[Dict[str, Any]]:
+    manifest = read_html_proof_manifest(html_path)
     extracted: List[Dict[str, Any]] = []
     for entry in manifest.get("files") or []:
         raw_bytes = base64.b64decode(entry["data_base64"], validate=True)
@@ -450,6 +455,8 @@ def verify_html_proof(
     html_path: Path,
     expected_source_hashes: Optional[Dict[str, str]] = None,
     expected_html_sha256: Optional[str] = None,
+    expected_tx_id: Optional[str] = None,
+    expected_account_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     errors: List[str] = []
     if not html_path.exists():
@@ -466,7 +473,9 @@ def verify_html_proof(
     if EXTERNAL_URL_RE.search(content):
         errors.append("HTML proof contains external HTTP/HTTPS resource links (violates offline rule).")
 
+    manifest: Optional[Dict[str, Any]] = None
     try:
+        manifest = read_html_proof_manifest(html_path)
         extracted = extract_embedded_files(html_path)
     except Exception as exc:
         return {
@@ -475,6 +484,23 @@ def verify_html_proof(
             "html_sha256": actual_html_sha,
             "file_count": 0,
         }
+
+    # Verify manifest ownership when expected tx/account IDs are provided (Audit Round 2 Sections 6 & 7)
+    if expected_tx_id is not None:
+        from .numbering import tx_ids_equivalent
+
+        m_tid = str(manifest.get("transaction_id") or "").strip()
+        if not tx_ids_equivalent(m_tid, expected_tx_id):
+            errors.append(
+                f"HTML proof belongs to Transaction '{m_tid}', NOT expected Transaction '{expected_tx_id}'."
+            )
+    if expected_account_ids:
+        m_acc = str(manifest.get("account_id") or "").strip().upper()
+        allowed = {a.strip().upper() for a in expected_account_ids if a}
+        if m_acc not in allowed:
+            errors.append(
+                f"HTML proof belongs to Account '{m_acc}', NOT expected account(s) {sorted(allowed)}."
+            )
 
     if not extracted:
         errors.append("HTML proof contains zero embedded evidence files.")
@@ -514,4 +540,6 @@ def verify_html_proof(
         "html_sha256": actual_html_sha,
         "file_count": len(extracted),
         "verified_files": verified_hashes,
+        "manifest_transaction_id": manifest.get("transaction_id") if manifest else None,
+        "manifest_account_id": manifest.get("account_id") if manifest else None,
     }

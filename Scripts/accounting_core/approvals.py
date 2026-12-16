@@ -1,25 +1,26 @@
-"""Genuine owner approval workflow separation (`approvals.py`).
+"""Genuine owner approval workflow separation & complete operation binding (`approvals.py`).
 
-Audit Round 1 fix (Section 7 — Enforce Genuine Owner Approval):
-- Separates:
-  1. Preparing a transaction proposal (`create_commit_proposal`)
-  2. Reviewing a proposal (`load_proposal`)
-  3. Owner approving commit (`record_owner_commit_approval` — interactive human confirmation
-     bound to exact canonical `payload_sha256` and every source file's `sha256`)
-  4. Committing an approved proposal (`verify_commit_approval` — IMMEDIATELY invalidates
-     approval if ANY field in payload or ANY byte in source evidence changed!)
-  5. Owner approving raw evidence deletion (`record_owner_deletion_approval` — separate step
-     bound to finalized `html_proof_sha256` and every raw file's exact relative path + `sha256`)
-  6. Executing approved deletion (`verify_deletion_approval` inside `evidence_cleanup.py`).
-- All persisted proposals & approvals live inside `Scripts/Z-Temporary/` using portable
-  project-relative POSIX paths and atomic writes (`os.replace`).
+Audit Round 2 upgrades (Section 3 & Section 8):
+- Binds every commit approval via SHA-256 to the COMPLETE normalized transaction operation
+  (account identity, transaction ID, transaction type, all items/categories/quantities/prices/taxes,
+  independent receipt subtotal/tax/total, bank deduction, purchase & account currency, exchange rate,
+  balance before & after, local date/time/country/timezone/UTC offset, original bank timestamp/timezone,
+  GPS coordinates & location name, counterparty account & full transfer leg, obligations, settlement
+  targets, income-cycle changes, and original evidence paths + SHA-256 hashes).
+- Captures a canonical state snapshot at review time (account balance, counterparty balance,
+  account active status, target obligation remaining amounts, active income cycle) and re-verifies
+  BOTH the operation binding AND canonical state freshness INSIDE `ExecutionLock` immediately
+  before performing any mutations!
+- Detects and blocks approval replay even if execution crashed after commitment and before
+  persisting `"used": True`.
+- Adds explicit owner-approved resolution records for overwriting manually edited Master workbooks.
 
 Security Boundary Note (Transparent Limitation):
-This local approval mechanism prevents normal AI automation workflows from self-approving via
-CLI Boolean flags and cryptographically binds owner approval to exact reviewed payloads and
-file hashes. Because the system runs locally without an external KMS or separate OS privilege
-account, any process running with full filesystem write permissions under the same OS user
-account could theoretically tamper with local files in `Z-Temporary/`.
+This local approval mechanism prevents routine AI automation workflows from self-approving via
+CLI Boolean flags and cryptographically binds owner approval to exact reviewed operations,
+canonical state, and file hashes. Because the system runs locally without an external KMS or
+separate OS privilege account, a process running with unrestricted write access under the owner's
+own OS account cannot be fully sandboxed merely through local Python approval records.
 """
 
 from __future__ import annotations
@@ -28,16 +29,22 @@ import hashlib
 import json
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .excel_engine import get_latest_account_balance
 from .html_proof import sha256_file
 from .json_records import atomic_write_text
+from .models import EvidenceItem, TransactionRecord
+from .money import ZERO, money_str, quantize_money
+from .numbering import normalize_tx_id, tx_ids_equivalent
 from .paths import ProjectPaths
+from .registry import AccountRegistry
 
 
 def canonical_payload_digest(payload: Dict[str, Any]) -> str:
-    """Compute a deterministic SHA-256 digest of a normalized transaction payload dict."""
+    """Compute a deterministic SHA-256 digest of a normalized dictionary."""
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
@@ -50,8 +57,18 @@ def _approvals_dir(paths: ProjectPaths) -> Path:
     return paths.temporary_dir / "approvals"
 
 
-def _normalize_payload_evidence_paths(paths: ProjectPaths, payload: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, str]]:
-    """Normalize evidence paths in a proposal to portable project-relative POSIX paths and compute SHA-256."""
+def approval_file_path(paths: ProjectPaths, approval_id: str) -> Path:
+    return _approvals_dir(paths) / f"{approval_id}.json"
+
+
+def proposal_file_path(paths: ProjectPaths, proposal_id: str) -> Path:
+    return _proposals_dir(paths) / f"{proposal_id}.json"
+
+
+def _normalize_payload_evidence_paths(
+    paths: ProjectPaths, payload: Dict[str, Any]
+) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Normalize evidence paths in a raw payload to portable project-relative POSIX paths and compute SHA-256."""
     cloned = json.loads(json.dumps(payload))
     ev_hashes: Dict[str, str] = {}
     for ev in cloned.get("evidence_files") or []:
@@ -65,21 +82,256 @@ def _normalize_payload_evidence_paths(paths: ProjectPaths, payload: Dict[str, An
     return cloned, ev_hashes
 
 
+def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
+    """Serialize EVERY financial and metadata field of a TransactionRecord for approval binding."""
+    running = quantize_money(tx.balance_before)
+    norm_items: List[Dict[str, Any]] = []
+    for it in tx.items:
+        final_p = quantize_money(it.final_price)
+        if tx.flow_direction == "outgoing":
+            running = quantize_money(running - final_p)
+        elif tx.flow_direction == "incoming":
+            running = quantize_money(running + final_p)
+        it_dict = it.to_dict()
+        it_dict["running_balance"] = money_str(running)
+        norm_items.append(it_dict)
+
+    return {
+        "transaction_id": normalize_tx_id(tx.transaction_id),
+        "account_id": tx.account_id,
+        "account_display_name": tx.account_display_name,
+        "currency": tx.currency.upper(),
+        "transaction_type": tx.transaction_type,
+        "flow_direction": tx.flow_direction,
+        "is_canonical": bool(tx.is_canonical),
+        "title": tx.title,
+        "summary_description": tx.summary_description,
+        "primary_category": tx.primary_category,
+        "primary_subcategory": tx.primary_subcategory,
+        "income_cycle": tx.income_cycle,
+        "local_date": tx.local_date.isoformat(),
+        "local_time": tx.local_time.strftime("%H:%M:%S"),
+        "country": tx.country,
+        "local_timezone": tx.local_timezone,
+        "utc_offset": tx.utc_offset,
+        "bank_timestamp": tx.bank_timestamp,
+        "bank_timezone": tx.bank_timezone,
+        "gps_coordinates": tx.gps_coordinates,
+        "location_name": tx.location_name,
+        "merchant": tx.merchant,
+        "receipt_number": tx.receipt_number,
+        "bank_reference": tx.bank_reference,
+        "purchase_currency": tx.purchase_currency.upper() if tx.purchase_currency else None,
+        "purchase_amount": money_str(tx.purchase_amount) if tx.purchase_amount is not None else None,
+        "exchange_rate": str(tx.exchange_rate) if tx.exchange_rate is not None else None,
+        "receipt_subtotal": money_str(tx.receipt_subtotal) if tx.receipt_subtotal is not None else None,
+        "receipt_tax_total": money_str(tx.receipt_tax_total) if tx.receipt_tax_total is not None else None,
+        "receipt_final_total": money_str(tx.receipt_final_total) if tx.receipt_final_total is not None else None,
+        "receipt_discount_total": money_str(tx.receipt_discount_total),
+        "receipt_service_charge": money_str(tx.receipt_service_charge),
+        "receipt_rounding_adjustment": money_str(tx.receipt_rounding_adjustment),
+        "bank_deduction": money_str(tx.bank_deduction) if tx.bank_deduction is not None else None,
+        "verified_total": money_str(tx.verified_total),
+        "balance_before": money_str(tx.balance_before),
+        "balance_after": money_str(tx.balance_after),
+        "counterparty_account_id": tx.counterparty_account_id,
+        "counterparty_account_display": tx.counterparty_account_display,
+        "counterparty_currency": tx.counterparty_currency,
+        "counterparty_amount": money_str(tx.counterparty_amount) if tx.counterparty_amount is not None else None,
+        "related_transaction_ids": sorted(set(str(x) for x in tx.related_transaction_ids)),
+        "item_count": len(tx.items),
+        "items": norm_items,
+        "obligations": [ob.to_dict() for ob in tx.obligations],
+    }
+
+
+def build_canonical_approval_document(
+    paths: ProjectPaths,
+    tx: TransactionRecord,
+    source_evidence_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
+    *,
+    counterparty_tx: Optional[TransactionRecord] = None,
+    settlement_targets: Optional[List[Dict[str, Any]]] = None,
+    opening_balance_if_uninitialized: Optional[Decimal] = None,
+    counterparty_opening_balance: Optional[Decimal] = None,
+    start_new_income_cycle: bool = False,
+    previous_income_cycle: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Build the complete, deterministic, normalized operation document bound to owner approval."""
+    ev_entries: List[Dict[str, Any]] = []
+    ev_hashes: Dict[str, str] = {}
+    for ev, src_path in source_evidence_files or []:
+        abs_p = src_path.resolve()
+        if not abs_p.exists():
+            raise FileNotFoundError(f"Evidence file not found for approval binding: {src_path}")
+        rel_p = paths.to_relative_posix(abs_p)
+        h = sha256_file(abs_p)
+        ev_hashes[rel_p] = h
+        ev_entries.append(
+            {
+                "relative_path": rel_p,
+                "sha256": h,
+                "evidence_type": ev.evidence_type,
+                "original_filename": ev.original_filename,
+            }
+        )
+    ev_entries.sort(key=lambda e: (e["relative_path"], e["sha256"]))
+
+    norm_settlements: List[Dict[str, Any]] = []
+    for st in settlement_targets or []:
+        norm_settlements.append(
+            {
+                "original_tx_id": normalize_tx_id(str(st["original_tx_id"])),
+                "obligation_id": str(st["obligation_id"]),
+                "amount": money_str(st["amount"]),
+                "is_forfeiture": bool(st.get("is_forfeiture", False)),
+                "is_write_off": bool(st.get("is_write_off", False)),
+                "note": str(st.get("note") or ""),
+            }
+        )
+    norm_settlements.sort(key=lambda s: (s["original_tx_id"], s["obligation_id"], s["amount"] or ""))
+
+    doc = {
+        "approval_schema_version": "2.0.0",
+        "primary_transaction": _serialize_leg_for_approval(tx),
+        "counterparty_transaction": (
+            _serialize_leg_for_approval(counterparty_tx) if counterparty_tx is not None else None
+        ),
+        "settlement_targets": norm_settlements,
+        "income_cycle_changes": {
+            "income_cycle": tx.income_cycle,
+            "start_new_income_cycle": bool(start_new_income_cycle),
+            "previous_income_cycle": previous_income_cycle or None,
+        },
+        "opening_balances": {
+            "primary_opening_balance": (
+                money_str(opening_balance_if_uninitialized)
+                if opening_balance_if_uninitialized is not None
+                else None
+            ),
+            "counterparty_opening_balance": (
+                money_str(counterparty_opening_balance)
+                if counterparty_opening_balance is not None
+                else None
+            ),
+        },
+        "evidence": ev_entries,
+    }
+    return doc, ev_hashes
+
+
+def capture_canonical_state_snapshot(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    tx: TransactionRecord,
+    *,
+    counterparty_tx: Optional[TransactionRecord] = None,
+    settlement_targets: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Capture relevant canonical state at review/approval time to detect stale approvals before commit."""
+    acc = registry.get_account(tx.account_id)
+    if acc is None:
+        raise ValueError(f"Unknown account_id: {tx.account_id}")
+    wb_path = paths.account_workbook(acc.relative_folder, tx.year)
+    primary_bal, primary_sheet, _ = get_latest_account_balance(wb_path, tx.income_cycle)
+
+    cp_state: Optional[Dict[str, Any]] = None
+    if counterparty_tx is not None:
+        cp_acc = registry.get_account(counterparty_tx.account_id)
+        if cp_acc is None:
+            raise ValueError(f"Unknown counterparty_account_id: {counterparty_tx.account_id}")
+        cp_wb = paths.account_workbook(cp_acc.relative_folder, counterparty_tx.year)
+        cp_bal, cp_sheet, _ = get_latest_account_balance(cp_wb, counterparty_tx.income_cycle)
+        cp_state = {
+            "account_id": cp_acc.account_id,
+            "status": cp_acc.status,
+            "currency": cp_acc.currency,
+            "latest_balance": money_str(cp_bal) if cp_bal is not None else None,
+            "sheet": cp_sheet,
+            "workbook_sha256": sha256_file(cp_wb) if cp_wb.exists() else None,
+        }
+
+    obligations_state: List[Dict[str, Any]] = []
+    if settlement_targets:
+        from .settlements import find_all_obligations
+
+        all_obs = find_all_obligations(paths, registry, only_open=False)
+        for st in settlement_targets:
+            orig_tid = normalize_tx_id(str(st["original_tx_id"]))
+            ob_id = str(st["obligation_id"])
+            matched = next(
+                (
+                    o
+                    for o in all_obs
+                    if tx_ids_equivalent(o["transaction_id"], orig_tid)
+                    and o["obligation"].obligation_id == ob_id
+                ),
+                None,
+            )
+            obligations_state.append(
+                {
+                    "original_tx_id": orig_tid,
+                    "obligation_id": ob_id,
+                    "exists": matched is not None,
+                    "status": matched["obligation"].status if matched else None,
+                    "remaining_amount": (
+                        money_str(matched["obligation"].remaining_amount) if matched else None
+                    ),
+                    "settled_amount": (
+                        money_str(matched["obligation"].settled_amount) if matched else None
+                    ),
+                }
+            )
+        obligations_state.sort(key=lambda o: (o["original_tx_id"], o["obligation_id"]))
+
+    return {
+        "primary_account": {
+            "account_id": acc.account_id,
+            "status": acc.status,
+            "currency": acc.currency,
+            "latest_balance": money_str(primary_bal) if primary_bal is not None else None,
+            "sheet": primary_sheet,
+            "workbook_sha256": sha256_file(wb_path) if wb_path.exists() else None,
+        },
+        "counterparty_account": cp_state,
+        "settlement_obligations": obligations_state,
+        "active_income_cycle": registry.get_state("Current Active Income Cycle") or "",
+    }
+
+
 def create_commit_proposal(
     paths: ProjectPaths,
     payload: Dict[str, Any],
     preview: Dict[str, Any],
     prepared_by: str = "ai_assisted",
+    *,
+    canonical_operation: Optional[Dict[str, Any]] = None,
+    evidence_hashes: Optional[Dict[str, str]] = None,
+    state_snapshot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Step 1 (Prepare): Persist a reviewable proposal bound to exact payload + evidence hashes."""
+    """Step 1 (Prepare): Persist a reviewable proposal bound to complete normalized operation,
+    evidence SHA-256 hashes, and canonical account state snapshot.
+    """
     if not preview.get("validation", {}).get("ok", False):
         raise ValueError(
             f"Cannot create commit proposal while validation errors exist: "
             f"{preview.get('validation', {}).get('errors')}"
         )
 
-    norm_payload, ev_hashes = _normalize_payload_evidence_paths(paths, payload)
-    payload_sha = canonical_payload_digest(norm_payload)
+    norm_payload, ev_hashes_from_payload = _normalize_payload_evidence_paths(paths, payload)
+    raw_payload_sha = canonical_payload_digest(norm_payload)
+    ev_hashes = dict(evidence_hashes) if evidence_hashes is not None else ev_hashes_from_payload
+
+    if canonical_operation is not None:
+        operation_sha = canonical_payload_digest(canonical_operation)
+        primary_op = canonical_operation.get("primary_transaction") or {}
+        tx_id = str(primary_op.get("transaction_id") or payload.get("transaction_id") or "")
+        account_id = str(primary_op.get("account_id") or payload.get("account_id") or "")
+    else:
+        operation_sha = raw_payload_sha
+        tx_id = str(payload.get("transaction_id") or preview.get("transaction_id") or "")
+        account_id = str(payload.get("account_id") or "")
+
     proposal_id = f"PROP-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
 
     record = {
@@ -87,18 +339,24 @@ def create_commit_proposal(
         "status": "PENDING_OWNER_APPROVAL",
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "prepared_by": prepared_by,
-        "payload_sha256": payload_sha,
+        "transaction_id": tx_id,
+        "account_id": account_id,
+        "payload_sha256": operation_sha,
+        "operation_sha256": operation_sha,
+        "raw_payload_sha256": raw_payload_sha,
         "evidence_hashes": ev_hashes,
+        "state_snapshot": state_snapshot,
+        "canonical_operation": canonical_operation,
         "payload": norm_payload,
         "preview": preview,
     }
-    target = _proposals_dir(paths) / f"{proposal_id}.json"
+    target = proposal_file_path(paths, proposal_id)
     atomic_write_text(target, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
     return record
 
 
 def load_proposal(paths: ProjectPaths, proposal_id: str) -> Dict[str, Any]:
-    target = _proposals_dir(paths) / f"{proposal_id}.json"
+    target = proposal_file_path(paths, proposal_id)
     if not target.exists():
         raise FileNotFoundError(f"Commit proposal not found: {proposal_id}")
     return json.loads(target.read_text(encoding="utf-8"))
@@ -111,11 +369,8 @@ def record_owner_commit_approval(
     owner_confirmation_text: str,
     interactive_confirmed: bool = False,
 ) -> Dict[str, Any]:
-    """Step 3 (Owner Approval for Commit): Persists a cryptographic approval binding.
-
-    Requires explicit interactive owner confirmation (`interactive_confirmed=True`) and an
-    exact confirmation phrase containing the short digest prefix so automated scripts cannot
-    accidentally rubber-stamp an unreviewed proposal.
+    """Step 3 (Owner Approval for Commit): Persists a cryptographic approval binding to the
+    COMPLETE normalized transaction, evidence hashes, and canonical state snapshot.
     """
     if not interactive_confirmed:
         raise PermissionError(
@@ -144,28 +399,66 @@ def record_owner_commit_approval(
         "approval_id": approval_id,
         "action_type": "commit",
         "proposal_id": proposal_id,
+        "transaction_id": proposal.get("transaction_id"),
+        "account_id": proposal.get("account_id"),
         "payload_sha256": proposal["payload_sha256"],
+        "operation_sha256": proposal.get("operation_sha256") or proposal["payload_sha256"],
+        "raw_payload_sha256": proposal.get("raw_payload_sha256") or proposal["payload_sha256"],
         "evidence_hashes": dict(proposal.get("evidence_hashes") or {}),
+        "state_snapshot": proposal.get("state_snapshot"),
         "approved_at": datetime.now().isoformat(timespec="seconds"),
         "approved_by_mode": "interactive_owner",
         "confirmation_token": expected_phrase,
         "used": False,
+        "invalidated": False,
+        "invalidation_reason": None,
     }
-    target = _approvals_dir(paths) / f"{approval_id}.json"
+    target = approval_file_path(paths, approval_id)
     atomic_write_text(target, json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
     return approval
+
+
+def _invalidate_approval_file(paths: ProjectPaths, approval_id: str, reason: str) -> None:
+    target = approval_file_path(paths, approval_id)
+    if target.exists():
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            data["invalidated"] = True
+            data["invalidation_reason"] = reason
+            data["invalidated_at"] = datetime.now().isoformat(timespec="seconds")
+            atomic_write_text(target, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
 
 
 def verify_commit_approval(
     paths: ProjectPaths,
     approval_id: str,
-    payload: Dict[str, Any],
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    registry: Optional[AccountRegistry] = None,
+    tx: Optional[TransactionRecord] = None,
+    source_evidence_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
+    counterparty_tx: Optional[TransactionRecord] = None,
+    settlement_targets: Optional[List[Dict[str, Any]]] = None,
+    opening_balance_if_uninitialized: Optional[Decimal] = None,
+    counterparty_opening_balance: Optional[Decimal] = None,
+    start_new_income_cycle: bool = False,
+    previous_income_cycle: Optional[str] = None,
+    check_state_freshness: bool = True,
 ) -> Dict[str, Any]:
-    """Step 4 Guard: Verify persisted commit approval matches the EXACT current payload & evidence bytes.
-
-    If ANY payload field or evidence file changed after approval, immediately invalidates approval!
+    """Step 4 Guard: Independently verify persisted commit approval against:
+    1. Exact complete normalized operation (`operation_sha256`) and/or raw payload (`raw_payload_sha256`)
+    2. Exact current SHA-256 of EVERY source evidence file on disk
+    3. Replay prevention (not already consumed AND transaction not already committed in canonical Excel)
+    4. Canonical state freshness (balances, account statuses, target obligations, active cycle unchanged).
     """
-    target = _approvals_dir(paths) / f"{approval_id}.json"
+    if not approval_id or not str(approval_id).strip():
+        raise PermissionError(
+            "Valid persisted owner commit approval ID is required. "
+            "An unverified Boolean flag cannot substitute for a persisted approval record."
+        )
+    target = approval_file_path(paths, approval_id)
     if not target.exists():
         raise PermissionError(
             f"Valid persisted owner commit approval '{approval_id}' not found. "
@@ -175,31 +468,106 @@ def verify_commit_approval(
     if approval.get("action_type") != "commit":
         raise PermissionError(f"Approval '{approval_id}' is not a commit approval.")
     if approval.get("used"):
-        raise PermissionError(f"Commit approval '{approval_id}' has already been consumed.")
-
-    norm_payload, current_ev_hashes = _normalize_payload_evidence_paths(paths, payload)
-    current_digest = canonical_payload_digest(norm_payload)
-    if current_digest != approval.get("payload_sha256"):
+        raise PermissionError(f"Commit approval '{approval_id}' has already been consumed (replay blocked).")
+    if approval.get("invalidated"):
         raise PermissionError(
-            f"APPROVAL INVALIDATED: Transaction payload changed after owner approval "
-            f"(approved digest {approval.get('payload_sha256', '')[:12]}... != current {current_digest[:12]}...). "
-            "Obtain fresh owner approval for the modified transaction."
+            f"APPROVAL INVALIDATED: Approval '{approval_id}' was previously invalidated: "
+            f"{approval.get('invalidation_reason')}. Review and approve an updated proposal."
         )
+
+    # Replay guard if prior execution crashed AFTER commit but BEFORE marking approval consumed!
+    approved_tx_id = str(approval.get("transaction_id") or "").strip()
+    if registry is not None and approved_tx_id:
+        for occ in registry.scan_all_canonical_transactions():
+            if tx_ids_equivalent(occ["tx_id"], approved_tx_id):
+                mark_approval_consumed(paths, approval_id, committed_tx_id=approved_tx_id)
+                raise PermissionError(
+                    f"APPROVAL REPLAY BLOCKED: Transaction '{approved_tx_id}' is already committed in "
+                    f"canonical Excel ({occ['workbook_rel']}); approval '{approval_id}' marked consumed."
+                )
 
     approved_ev = approval.get("evidence_hashes") or {}
-    if current_ev_hashes != approved_ev:
-        raise PermissionError(
-            "APPROVAL INVALIDATED: One or more evidence files changed or were substituted after owner approval."
+
+    # Verify complete normalized operation when TransactionRecord is provided (production commit path!)
+    if tx is not None:
+        canonical_op, current_ev_hashes = build_canonical_approval_document(
+            paths=paths,
+            tx=tx,
+            source_evidence_files=source_evidence_files,
+            counterparty_tx=counterparty_tx,
+            settlement_targets=settlement_targets,
+            opening_balance_if_uninitialized=opening_balance_if_uninitialized,
+            counterparty_opening_balance=counterparty_opening_balance,
+            start_new_income_cycle=start_new_income_cycle,
+            previous_income_cycle=previous_income_cycle,
         )
+        current_op_sha = canonical_payload_digest(canonical_op)
+        expected_op_sha = approval.get("operation_sha256") or approval.get("payload_sha256")
+        if current_op_sha != expected_op_sha:
+            raise PermissionError(
+                f"APPROVAL INVALIDATED: Normalized transaction operation differs from owner-approved "
+                f"operation (approved {str(expected_op_sha)[:12]}... != current {current_op_sha[:12]}...). "
+                "Obtain fresh owner approval for the modified transaction."
+            )
+        if current_ev_hashes != approved_ev:
+            raise PermissionError(
+                "APPROVAL INVALIDATED: One or more evidence files changed or were substituted after owner approval."
+            )
+
+        # Verify canonical state freshness (balances, obligations, account status, active cycle)
+        saved_state = approval.get("state_snapshot")
+        if check_state_freshness and registry is not None and saved_state is not None:
+            current_state = capture_canonical_state_snapshot(
+                paths,
+                registry,
+                tx,
+                counterparty_tx=counterparty_tx,
+                settlement_targets=settlement_targets,
+            )
+            if current_state != saved_state:
+                reason = (
+                    "Canonical account balances, workbook state, target obligations, or active income "
+                    "cycle changed since owner preview/approval."
+                )
+                _invalidate_approval_file(paths, approval_id, reason)
+                raise PermissionError(
+                    f"APPROVAL INVALIDATED: {reason} Regenerate preview and obtain fresh owner approval."
+                )
+
+    # Also verify raw payload dict when provided (CLI pre-check & backwards compatibility)
+    if payload is not None:
+        norm_payload, current_ev_hashes_raw = _normalize_payload_evidence_paths(paths, payload)
+        current_raw_digest = canonical_payload_digest(norm_payload)
+        expected_raw = approval.get("raw_payload_sha256") or approval.get("payload_sha256")
+        if current_raw_digest != expected_raw:
+            raise PermissionError(
+                f"APPROVAL INVALIDATED: Transaction payload changed after owner approval "
+                f"(approved digest {str(expected_raw)[:12]}... != current {current_raw_digest[:12]}...). "
+                "Obtain fresh owner approval for the modified transaction."
+            )
+        if current_ev_hashes_raw != approved_ev:
+            raise PermissionError(
+                "APPROVAL INVALIDATED: One or more evidence files changed or were substituted after owner approval."
+            )
+
+    if tx is None and payload is None:
+        raise ValueError("verify_commit_approval requires either `tx` or `payload`.")
+
     return approval
 
 
-def mark_approval_consumed(paths: ProjectPaths, approval_id: str) -> None:
-    target = _approvals_dir(paths) / f"{approval_id}.json"
+def mark_approval_consumed(
+    paths: ProjectPaths,
+    approval_id: str,
+    committed_tx_id: Optional[str] = None,
+) -> None:
+    target = approval_file_path(paths, approval_id)
     if target.exists():
         data = json.loads(target.read_text(encoding="utf-8"))
         data["used"] = True
         data["consumed_at"] = datetime.now().isoformat(timespec="seconds")
+        if committed_tx_id:
+            data["committed_tx_id"] = committed_tx_id
         atomic_write_text(target, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
@@ -215,8 +583,8 @@ def record_owner_deletion_approval(
     interactive_confirmed: bool = False,
 ) -> Dict[str, Any]:
     """Step 5 (Separate Owner Approval for Raw Evidence Deletion):
-    Bound specifically to transaction_id, finalized html_proof_sha256, and every raw file's exact
-    project-relative path and current SHA-256 hash.
+    Bound specifically to transaction_id, account_id, finalized html_proof_relative_path,
+    html_proof_sha256, and every raw file's exact project-relative path and current SHA-256 hash.
     """
     if not interactive_confirmed:
         raise PermissionError(
@@ -236,7 +604,7 @@ def record_owner_deletion_approval(
     approval = {
         "approval_id": approval_id,
         "action_type": "delete_raw",
-        "transaction_id": transaction_id,
+        "transaction_id": normalize_tx_id(transaction_id),
         "account_id": account_id,
         "html_proof_relative_path": html_proof_relative_path,
         "html_proof_sha256": html_proof_sha256,
@@ -246,13 +614,18 @@ def record_owner_deletion_approval(
         "confirmation_token": expected_phrase,
         "used": False,
     }
-    target = _approvals_dir(paths) / f"{approval_id}.json"
+    target = approval_file_path(paths, approval_id)
     atomic_write_text(target, json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
     return approval
 
 
-def load_deletion_approval(paths: ProjectPaths, approval_id: str) -> Dict[str, Any]:
-    target = _approvals_dir(paths) / f"{approval_id}.json"
+def load_deletion_approval(
+    paths: ProjectPaths,
+    approval_id: str,
+    *,
+    allow_consumed: bool = False,
+) -> Dict[str, Any]:
+    target = approval_file_path(paths, approval_id)
     if not target.exists():
         raise PermissionError(
             f"Valid persisted owner deletion approval '{approval_id}' not found."
@@ -260,8 +633,71 @@ def load_deletion_approval(paths: ProjectPaths, approval_id: str) -> Dict[str, A
     approval = json.loads(target.read_text(encoding="utf-8"))
     if approval.get("action_type") != "delete_raw":
         raise PermissionError(f"Approval '{approval_id}' is not a raw-evidence deletion approval.")
-    if approval.get("used"):
+    if approval.get("used") and not allow_consumed:
         raise PermissionError(f"Deletion approval '{approval_id}' has already been consumed.")
+    return approval
+
+
+def record_owner_master_overwrite_approval(
+    paths: ProjectPaths,
+    *,
+    year: int,
+    current_master_sha256: str,
+    expected_master_sha256: str,
+    owner_confirmation_text: str,
+    interactive_confirmed: bool = False,
+) -> Dict[str, Any]:
+    """Explicit owner-approved resolution for overwriting a manually edited Master workbook (Section 8)."""
+    if not interactive_confirmed:
+        raise PermissionError(
+            "Master overwrite resolution approval MUST be granted interactively by the owner."
+        )
+    expected_phrase = f"OVERWRITE MASTER {year} {current_master_sha256[:8].upper()}"
+    if owner_confirmation_text.strip().upper() != expected_phrase:
+        raise PermissionError(
+            f"Master overwrite confirmation mismatch. Expected '{expected_phrase}', "
+            f"got '{owner_confirmation_text.strip()}'."
+        )
+    approval_id = f"APPR-MASTER-{year}-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    approval = {
+        "approval_id": approval_id,
+        "action_type": "master_overwrite",
+        "year": int(year),
+        "current_master_sha256": current_master_sha256,
+        "expected_master_sha256": expected_master_sha256,
+        "approved_at": datetime.now().isoformat(timespec="seconds"),
+        "approved_by_mode": "interactive_owner",
+        "confirmation_token": expected_phrase,
+        "used": False,
+    }
+    target = approval_file_path(paths, approval_id)
+    atomic_write_text(target, json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
+    return approval
+
+
+def verify_master_overwrite_approval(
+    paths: ProjectPaths,
+    approval_id: str,
+    *,
+    year: int,
+    current_master_sha256: str,
+) -> Dict[str, Any]:
+    target = approval_file_path(paths, approval_id)
+    if not target.exists():
+        raise PermissionError(f"Master overwrite approval '{approval_id}' not found.")
+    approval = json.loads(target.read_text(encoding="utf-8"))
+    if approval.get("action_type") != "master_overwrite":
+        raise PermissionError(f"Approval '{approval_id}' is not a master_overwrite approval.")
+    if approval.get("used"):
+        raise PermissionError(f"Master overwrite approval '{approval_id}' was already consumed.")
+    if int(approval.get("year") or 0) != int(year):
+        raise PermissionError(
+            f"Master overwrite approval '{approval_id}' is for year {approval.get('year')}, not {year}."
+        )
+    if approval.get("current_master_sha256") != current_master_sha256:
+        raise PermissionError(
+            "APPROVAL INVALIDATED: Master workbook changed again after overwrite approval was granted."
+        )
     return approval
 
 
@@ -271,6 +707,6 @@ def cleanup_proposal_and_approval(
     approval_id: Optional[str] = None,
 ) -> None:
     if proposal_id:
-        (_proposals_dir(paths) / f"{proposal_id}.json").unlink(missing_ok=True)
+        proposal_file_path(paths, proposal_id).unlink(missing_ok=True)
     if approval_id:
-        (_approvals_dir(paths) / f"{approval_id}.json").unlink(missing_ok=True)
+        approval_file_path(paths, approval_id).unlink(missing_ok=True)
