@@ -98,6 +98,7 @@ from accounting_core.constants import (  # noqa: E402
 from accounting_core.evidence_cleanup import (  # noqa: E402
     delete_approved_raw_evidence,
     discover_retained_raw_evidence,
+    discover_retained_raw_evidence_detailed,
     inspect_cleanup_journal_state,
     list_pending_cleanup_journals,
     resume_evidence_cleanup,
@@ -148,12 +149,16 @@ from accounting_core.ocr_engine import (  # noqa: E402
 )
 from accounting_core.paths import ProjectPaths, detect_os_family  # noqa: E402
 from accounting_core.recovery import (  # noqa: E402
+    assert_no_unresolved_recovery_state,
     inspect_and_recover_interruption,
     list_pending_checkpoints,
     verify_transaction_integrity,
 )
-from accounting_core.registry import AccountRegistry  # noqa: E402
-from accounting_core.settlements import find_all_obligations  # noqa: E402
+from accounting_core.registry import AccountRegistry, CanonicalIntegrityError  # noqa: E402
+from accounting_core.settlements import (  # noqa: E402
+    find_all_obligations,
+    find_all_obligations_detailed,
+)
 from accounting_core.sync_master import (  # noqa: E402
     ManualMasterEditError,
     discover_available_years,
@@ -589,15 +594,8 @@ def build_transaction_from_payload(
             raise ValueError(f"Unsupported evidence_type: {ev_type}")
         orig_name = ev_raw.get("original_filename")
         if not orig_name:
-            meta_file = src_p.parent / ".raw_metadata.json"
             if src_p.parent not in meta_cache:
-                if meta_file.exists():
-                    try:
-                        meta_cache[src_p.parent] = json.loads(meta_file.read_text(encoding="utf-8"))
-                    except Exception:
-                        meta_cache[src_p.parent] = {}
-                else:
-                    meta_cache[src_p.parent] = {}
+                meta_cache[src_p.parent] = raw_module._load_raw_metadata(src_p.parent)
             cached_entry = (meta_cache[src_p.parent].get("files") or {}).get(src_p.name) or {}
             orig_name = cached_entry.get("original_filename") or src_p.name
         std_name = build_evidence_filename(tx_id, local_dt, local_tm, seq_idx, ev_type, src_p.suffix)
@@ -994,20 +992,24 @@ def _prompt_select_original_purchase_for_refund(
             wb_path = y_dir / f"{y_dir.name}.xlsx"
             if not wb_path.exists():
                 continue
+            wb_rel = paths.to_relative_posix(wb_path)
             try:
                 txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
-                for t in txs:
-                    if t.flow_direction == "outgoing" and t.transaction_type in {
-                        "purchase",
-                        "shared_payment_i_paid",
-                        "shared_payment_treat",
-                        "subscription_individual",
-                        "subscription_shared",
-                        "gift_physical_given",
-                    }:
-                        prior_txs.append(t)
-            except Exception:
-                continue
+            except Exception as exc:
+                raise CanonicalIntegrityError(
+                    f"Cannot load prior purchases for refund on {account.display_name}: "
+                    f"canonical workbook '{wb_rel}' is unreadable/corrupted ({type(exc).__name__}: {exc})."
+                ) from exc
+            for t in txs:
+                if t.flow_direction == "outgoing" and t.transaction_type in {
+                    "purchase",
+                    "shared_payment_i_paid",
+                    "shared_payment_treat",
+                    "subscription_individual",
+                    "subscription_shared",
+                    "gift_physical_given",
+                }:
+                    prior_txs.append(t)
 
     if not prior_txs:
         print("\nNo prior canonical purchases found on this account to link.")
@@ -1441,6 +1443,7 @@ def _interactive_record_transaction(
     """Complete interactive transaction workflow covering EVERY approved transaction type
     through the exact same deterministic accounting engine and complete approval binding.
     """
+    assert_no_unresolved_recovery_state(paths, operation="record a new transaction")
     acc = prefill_account or _select_account_interactive(registry, "Select Primary / Source Account")
     if acc is None:
         return None
@@ -2501,6 +2504,7 @@ def _interactive_record_transaction(
                 opening_balance_if_uninitialized=opts["opening_balance"],
                 counterparty_tx=cp_tx,
                 counterparty_opening_balance=opts["counterparty_opening_balance"],
+                settlement_targets=settlement_targets,
                 start_new_income_cycle=opts["start_new_income_cycle"],
                 previous_income_cycle=opts["previous_income_cycle"],
             )
@@ -2607,6 +2611,7 @@ def _interactive_process_raw(
     """Batch raw evidence workflow preserving original incoming filenames, surfacing OCR
     fallback/incomplete-page warnings, and reverting stale standardized filenames on split/exclude.
     """
+    assert_no_unresolved_recovery_state(paths, operation="process raw evidence")
     print("\nStage 1 — Discovery: running Raw.py lightweight triage...")
     raw_res = raw_module.process_raw_folders(
         root_dir=paths.root,
@@ -3098,12 +3103,21 @@ def run_interactive_menu(
 
 
 def verify_all_records(paths: ProjectPaths, registry: AccountRegistry) -> Dict[str, Any]:
-    """Read-only verification discovering transactions strictly from CANONICAL EXCEL workbooks."""
+    """Read-only verification discovering transactions strictly from CANONICAL EXCEL workbooks.
+
+    Never silently skips corrupted canonical workbooks or formula errors, while still inspecting
+    every readable workbook so unrelated read-only diagnostics remain available.
+    """
     seen_ids = set()
     results = []
+    workbook_errors: List[str] = []
     all_ok = True
 
-    dup_conflicts = registry.find_canonical_duplicate_id_conflicts()
+    canonical_occurrences, scan_errors = registry.scan_all_canonical_transactions_detailed()
+    if scan_errors:
+        workbook_errors.extend(scan_errors)
+        all_ok = False
+    dup_conflicts = registry.find_canonical_duplicate_id_conflicts(occurrences=canonical_occurrences)
     if dup_conflicts:
         all_ok = False
 
@@ -3115,7 +3129,25 @@ def verify_all_records(paths: ProjectPaths, registry: AccountRegistry) -> Dict[s
             wb_path = y_dir / f"{y_dir.name}.xlsx"
             if not wb_path.exists():
                 continue
-            txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            wb_rel = paths.to_relative_posix(wb_path)
+            try:
+                txs, formula_res = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            except Exception as exc:
+                err_msg = (
+                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                if err_msg not in workbook_errors:
+                    workbook_errors.append(err_msg)
+                all_ok = False
+                continue
+            if not formula_res.ok:
+                workbook_errors.append(
+                    f"Formula error(s) in canonical workbook '{wb_rel}' "
+                    f"({acc.account_id} {acc.display_name}): {formula_res.errors}"
+                )
+                all_ok = False
             for tx in txs:
                 norm_id = normalize_tx_id(tx.transaction_id)
                 if norm_id in seen_ids:
@@ -3133,6 +3165,7 @@ def verify_all_records(paths: ProjectPaths, registry: AccountRegistry) -> Dict[s
     return {
         "ok": all_ok,
         "transactions_verified": len(results),
+        "workbook_errors": workbook_errors,
         "global_duplicate_id_conflicts": dup_conflicts,
         "results": results,
         "bank_statements_verification": stmt_res,
@@ -3153,6 +3186,7 @@ def prepare_commit_proposal_from_payload(
     persists a complete normalized proposal bound to canonical operation, evidence hashes & state!
     """
     with ExecutionLock(paths.temporary_dir, owner_script="Transaction.py", wait_timeout=5.0):
+        assert_no_unresolved_recovery_state(paths, operation="prepare commit proposal")
         working_payload = json.loads(json.dumps(payload))
         explicit_id = bool(str(working_payload.get("transaction_id") or "").strip())
 
@@ -3168,6 +3202,7 @@ def prepare_commit_proposal_from_payload(
             opening_balance_if_uninitialized=opts["opening_balance"],
             counterparty_tx=cp_tx,
             counterparty_opening_balance=opts["counterparty_opening_balance"],
+            settlement_targets=settlements,
             start_new_income_cycle=opts["start_new_income_cycle"],
             previous_income_cycle=opts["previous_income_cycle"],
         )
@@ -3206,6 +3241,7 @@ def prepare_commit_proposal_from_payload(
                 opening_balance_if_uninitialized=opts["opening_balance"],
                 counterparty_tx=cp_tx,
                 counterparty_opening_balance=opts["counterparty_opening_balance"],
+                settlement_targets=settlements,
                 start_new_income_cycle=opts["start_new_income_cycle"],
                 previous_income_cycle=opts["previous_income_cycle"],
             )
@@ -3247,8 +3283,11 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
     cmd = args.command
 
     if cmd == "status":
+        open_obs, ob_errors = find_all_obligations_detailed(paths, registry, only_open=True)
+        retained_ev, ret_errors = discover_retained_raw_evidence_detailed(paths, registry)
+        integrity_errors = list(dict.fromkeys([*ob_errors, *ret_errors]))
         return {
-            "ok": True,
+            "ok": len(integrity_errors) == 0,
             "os": detect_os_family(),
             "project_root": str(paths.root),
             "accounts": [a.to_dict() for a in registry.list_accounts(include_closed=True)],
@@ -3258,11 +3297,12 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                     "account_id": o["account_id"],
                     "obligation": o["obligation"].to_dict(),
                 }
-                for o in find_all_obligations(paths, registry, only_open=True)
+                for o in open_obs
             ],
             "pending_checkpoints": list_pending_checkpoints(paths),
             "pending_cleanup_journals": list_pending_cleanup_journals(paths),
-            "retained_committed_raw_evidence": discover_retained_raw_evidence(paths, registry),
+            "retained_committed_raw_evidence": retained_ev,
+            "integrity_errors": integrity_errors,
         }
 
     if cmd == "categories":
@@ -3284,7 +3324,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
 
     if cmd == "preview":
         payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
-        tx, ev_pairs, cp_tx, _, opts = build_transaction_from_payload(paths, registry, payload)
+        tx, ev_pairs, cp_tx, settlements, opts = build_transaction_from_payload(paths, registry, payload)
         return build_accounting_preview(
             paths,
             registry,
@@ -3294,6 +3334,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             opening_balance_if_uninitialized=opts["opening_balance"],
             counterparty_tx=cp_tx,
             counterparty_opening_balance=opts["counterparty_opening_balance"],
+            settlement_targets=settlements,
             start_new_income_cycle=opts["start_new_income_cycle"],
             previous_income_cycle=opts["previous_income_cycle"],
         )
@@ -3345,6 +3386,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         else:
             raise ValueError("Provide '--proposal-id' or '--payload' together with '--approval-id'.")
 
+        assert_no_unresolved_recovery_state(paths, operation="commit transaction via CLI")
         verify_commit_approval(paths, args.approval_id, payload)
         tx, ev_pairs, cp_tx, settlements, opts = build_transaction_from_payload(paths, registry, payload)
         res = commit_transaction(
@@ -3367,7 +3409,12 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         return res
 
     if cmd == "retained-evidence":
-        return {"ok": True, "retained": discover_retained_raw_evidence(paths, registry)}
+        retained_ev, ret_errors = discover_retained_raw_evidence_detailed(paths, registry)
+        return {
+            "ok": len(ret_errors) == 0,
+            "retained": retained_ev,
+            "integrity_errors": ret_errors,
+        }
 
     if cmd == "owner-approve-delete":
         retained = [

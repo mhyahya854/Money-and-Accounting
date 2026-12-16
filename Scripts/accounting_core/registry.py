@@ -43,6 +43,16 @@ from .numbering import (
 from .paths import ProjectPaths
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+class CanonicalIntegrityError(RuntimeError):
+    """Raised when canonical accounting records or required evidence cannot be read or validated."""
+
+    def __init__(self, message: str, errors: Optional[List[str]] = None):
+        super().__init__(message)
+        self.errors: List[str] = list(errors) if errors else [message]
+
+
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
         "CON", "PRN", "AUX", "NUL",
@@ -55,7 +65,7 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 def _is_reparse_or_symlink(path: Path) -> bool:
     try:
         st = os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
         return False
     if stat.S_ISLNK(st.st_mode):
         return True
@@ -496,12 +506,22 @@ class AccountRegistry:
             self._save_wb(wb)
 
     def get_master_sync_hashes(self) -> Dict[str, str]:
-        raw = self.get_state("Master Sync SHA256 (JSON)", "{}")
-        try:
-            data = json.loads(raw or "{}")
-            return data if isinstance(data, dict) else {}
-        except json.JSONDecodeError:
+        raw = self.get_state("Master Sync SHA256 (JSON)", "{}").strip()
+        if not raw:
             return {}
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise CanonicalIntegrityError(
+                f"Corrupted 'Master Sync SHA256 (JSON)' state in Account Registry "
+                f"({self.registry_path.name}): {exc}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise CanonicalIntegrityError(
+                f"Corrupted 'Master Sync SHA256 (JSON)' state in Account Registry "
+                f"({self.registry_path.name}): expected JSON object, got {type(data).__name__}."
+            )
+        return {str(k): str(v) for k, v in data.items()}
 
     def set_master_sync_hash(self, year: int, sha256_hex: str) -> None:
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
@@ -511,18 +531,21 @@ class AccountRegistry:
 
     # --- Global Canonical Excel Scanner & Reservation Integrity (Audit Round 2, Section 1) ---
 
-    def scan_all_canonical_transactions(
+    def scan_all_canonical_transactions_detailed(
         self, wb: Optional[openpyxl.Workbook] = None
-    ) -> List[Dict[str, Any]]:
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
         """Independently scan EVERY canonical account workbook across EVERY accounting year
-        and EVERY income-cycle worksheet (zero reliance on JSON sidecars!).
-        Uses `read_only=True` streaming so scanning many workbooks skips heavy XML style loading.
+        and EVERY income-cycle worksheet (zero reliance on JSON sidecars!), returning both
+        discovered transaction headers AND every unreadable/corrupted workbook error.
+
+        Never silently skips corrupted canonical workbooks.
         """
         from .excel_engine import TX_TITLE_RE
 
         reg_wb = wb if wb is not None else self._load_wb()
         accounts = self._accounts_from_wb(reg_wb, include_closed=True)
         discovered: List[Dict[str, Any]] = []
+        scan_errors: List[str] = []
 
         for acc in accounts:
             acc_dir = self.paths.account_folder(acc.relative_folder)
@@ -532,6 +555,7 @@ class AccountRegistry:
                 wb_path = y_dir / f"{y_dir.name}.xlsx"
                 if not wb_path.exists():
                     continue
+                wb_rel = self.paths.to_relative_posix(wb_path)
                 acc_wb = None
                 try:
                     acc_wb = openpyxl.load_workbook(wb_path, data_only=False, read_only=True)
@@ -562,7 +586,7 @@ class AccountRegistry:
                                         "tx_type": "",
                                         "flow_direction": "outgoing",
                                         "counterparty_account_id": None,
-                                        "workbook_rel": self.paths.to_relative_posix(wb_path),
+                                        "workbook_rel": wb_rel,
                                         "_start_row": row_idx,
                                     }
                                     continue
@@ -588,8 +612,12 @@ class AccountRegistry:
                                             current["counterparty_account_id"] = parts[0].strip()
                         if current is not None:
                             discovered.append(current)
-                except Exception:
-                    continue
+                except Exception as exc:
+                    scan_errors.append(
+                        f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                        f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                        f"{type(exc).__name__}: {exc}"
+                    )
                 finally:
                     if acc_wb is not None:
                         try:
@@ -598,15 +626,35 @@ class AccountRegistry:
                             pass
         for item in discovered:
             item.pop("_start_row", None)
+        return discovered, scan_errors
+
+    def scan_all_canonical_transactions(
+        self, wb: Optional[openpyxl.Workbook] = None
+    ) -> List[Dict[str, Any]]:
+        """Independently scan EVERY canonical account workbook across EVERY accounting year
+        and EVERY income-cycle worksheet. Raises `CanonicalIntegrityError` if ANY canonical
+        workbook cannot be read so an incomplete scan is never treated as complete.
+        """
+        discovered, scan_errors = self.scan_all_canonical_transactions_detailed(wb)
+        if scan_errors:
+            raise CanonicalIntegrityError(
+                f"Incomplete canonical transaction scan ({len(scan_errors)} unreadable workbook(s)): "
+                + "; ".join(scan_errors),
+                errors=scan_errors,
+            )
         return discovered
 
     def find_canonical_duplicate_id_conflicts(
-        self, wb: Optional[openpyxl.Workbook] = None
+        self,
+        wb: Optional[openpyxl.Workbook] = None,
+        *,
+        occurrences: Optional[List[Dict[str, Any]]] = None,
     ) -> List[str]:
         """Detect ANY invalid duplicate transaction IDs across all canonical workbooks,
         accounts, and years. Only valid paired internal transfers/conversions may share an ID.
         """
-        occurrences = self.scan_all_canonical_transactions(wb)
+        if occurrences is None:
+            occurrences = self.scan_all_canonical_transactions(wb)
         by_key: Dict[str, List[Dict[str, Any]]] = {}
         for occ in occurrences:
             key = str(occ["tx_num"]) if occ["tx_num"] is not None else occ["tx_id"].upper()
@@ -666,13 +714,23 @@ class AccountRegistry:
             if raw_tid is None or str(raw_tid).strip() == "":
                 continue
             tid = str(raw_tid).strip()
-            raw_files = str(ws_res.cell(row=row_idx, column=8).value or "[]")
-            try:
-                parsed_files = json.loads(raw_files)
+            raw_files_cell = ws_res.cell(row=row_idx, column=8).value
+            raw_files = str(raw_files_cell).strip() if raw_files_cell is not None else ""
+            if not raw_files:
+                parsed_files: List[Any] = []
+            else:
+                try:
+                    parsed_files = json.loads(raw_files)
+                except json.JSONDecodeError as exc:
+                    raise CanonicalIntegrityError(
+                        f"Corrupted 'Original Filenames JSON' in Number Reservations row {row_idx} "
+                        f"(Tx {tid}): {exc}"
+                    ) from exc
                 if not isinstance(parsed_files, list):
-                    parsed_files = []
-            except Exception:
-                parsed_files = []
+                    raise CanonicalIntegrityError(
+                        f"Corrupted 'Original Filenames JSON' in Number Reservations row {row_idx} "
+                        f"(Tx {tid}): expected JSON list, got {type(parsed_files).__name__}."
+                    )
             rows.append(
                 {
                     "row_idx": row_idx,
@@ -709,10 +767,21 @@ class AccountRegistry:
         ws_state = wb["System State"]
         for row_idx in range(3, ws_state.max_row + 1):
             if ws_state.cell(row=row_idx, column=1).value == "Last Assigned Canonical Transaction Number":
-                try:
-                    curr = int(str(ws_state.cell(row=row_idx, column=2).value or "0"))
-                except ValueError:
+                raw_val = ws_state.cell(row=row_idx, column=2).value
+                raw_str = str(raw_val).strip() if raw_val is not None else ""
+                if not raw_str:
                     curr = 0
+                else:
+                    try:
+                        curr = int(raw_str)
+                    except ValueError as exc:
+                        raise CanonicalIntegrityError(
+                            f"Corrupted 'Last Assigned Canonical Transaction Number' in Account Registry: {raw_val!r}"
+                        ) from exc
+                    if curr < 0:
+                        raise CanonicalIntegrityError(
+                            f"Invalid negative 'Last Assigned Canonical Transaction Number' in Account Registry: {curr}"
+                        )
                 if new_num > curr:
                     ws_state.cell(row=row_idx, column=2, value=str(new_num))
                 return
@@ -722,7 +791,12 @@ class AccountRegistry:
         ws_state.cell(row=r, column=3, value="Global monotonic counter; never resets or reuses IDs.")
         _style_data_row(ws_state, r, 3, zebra=(r % 2 == 0))
 
-    def _highest_observed_tx_number(self, wb: openpyxl.Workbook) -> int:
+    def _highest_observed_tx_number(
+        self,
+        wb: openpyxl.Workbook,
+        *,
+        canonical_txs: Optional[List[Dict[str, Any]]] = None,
+    ) -> int:
         """Compute global highest canonical transaction number across:
         - System State counter,
         - ALL Number Reservations (active, committed, and retired), AND
@@ -732,16 +806,27 @@ class AccountRegistry:
         ws_state = wb["System State"]
         for row_idx in range(3, ws_state.max_row + 1):
             if ws_state.cell(row=row_idx, column=1).value == "Last Assigned Canonical Transaction Number":
-                try:
-                    highest = max(highest, int(str(ws_state.cell(row=row_idx, column=2).value or "0")))
-                except ValueError:
-                    pass
+                raw_val = ws_state.cell(row=row_idx, column=2).value
+                raw_str = str(raw_val).strip() if raw_val is not None else ""
+                if raw_str:
+                    try:
+                        val_int = int(raw_str)
+                    except ValueError as exc:
+                        raise CanonicalIntegrityError(
+                            f"Corrupted 'Last Assigned Canonical Transaction Number' in Account Registry: {raw_val!r}"
+                        ) from exc
+                    if val_int < 0:
+                        raise CanonicalIntegrityError(
+                            f"Invalid negative 'Last Assigned Canonical Transaction Number' in Account Registry: {val_int}"
+                        )
+                    highest = max(highest, val_int)
         ws_res = wb["Number Reservations"]
         for row_idx in range(3, ws_res.max_row + 1):
             num = parse_canonical_tx_number(str(ws_res.cell(row=row_idx, column=1).value or ""))
             if num is not None:
                 highest = max(highest, num)
-        for occ in self.scan_all_canonical_transactions(wb):
+        tx_list = canonical_txs if canonical_txs is not None else self.scan_all_canonical_transactions(wb)
+        for occ in tx_list:
             if occ["tx_num"] is not None:
                 highest = max(highest, occ["tx_num"])
         return highest
@@ -878,7 +963,12 @@ class AccountRegistry:
         - Rejects previously `COMMITTED` evidence fingerprints (never re-reserves committed evidence).
         - NEVER reactivates a retired ID (`*_RETIRED`): mints a fresh higher ID instead!
         """
+        from .recovery import assert_no_unresolved_recovery_state
+
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
+            assert_no_unresolved_recovery_state(
+                self.paths, operation=f"reserve transaction number for {account_id}"
+            )
             wb = self._load_wb()
             acc = next(
                 (a for a in self._accounts_from_wb(wb, include_closed=True) if a.account_id.upper() == account_id.strip().upper()),
@@ -914,7 +1004,7 @@ class AccountRegistry:
                         return r["normalized_tx_id"]
                 # 3) If all matching rows are RETIRED (*_RETIRED), fall through to mint a brand-new ID!
 
-            next_num = self._highest_observed_tx_number(wb) + 1
+            next_num = self._highest_observed_tx_number(wb, canonical_txs=canonical_txs) + 1
             tx_id = format_canonical_tx_id(next_num)
             self._set_counter_monotonic(wb, next_num)
 
@@ -1038,13 +1128,23 @@ class AccountRegistry:
                     if local_time_str and not str(ws_res.cell(row=row_idx, column=6).value or "").strip():
                         ws_res.cell(row=row_idx, column=6, value=local_time_str)
                     if original_filenames:
-                        existing_f = str(ws_res.cell(row=row_idx, column=8).value or "[]")
-                        try:
-                            cur_list = json.loads(existing_f)
+                        existing_cell = ws_res.cell(row=row_idx, column=8).value
+                        existing_f = str(existing_cell).strip() if existing_cell is not None else ""
+                        if not existing_f:
+                            cur_list: List[Any] = []
+                        else:
+                            try:
+                                cur_list = json.loads(existing_f)
+                            except json.JSONDecodeError as exc:
+                                raise CanonicalIntegrityError(
+                                    f"Corrupted 'Original Filenames JSON' in Number Reservations row {row_idx} "
+                                    f"(Tx {norm_id}): {exc}"
+                                ) from exc
                             if not isinstance(cur_list, list):
-                                cur_list = []
-                        except Exception:
-                            cur_list = []
+                                raise CanonicalIntegrityError(
+                                    f"Corrupted 'Original Filenames JSON' in Number Reservations row {row_idx} "
+                                    f"(Tx {norm_id}): expected JSON list."
+                                )
                         merged = list(dict.fromkeys([*cur_list, *original_filenames]))
                         ws_res.cell(row=row_idx, column=8, value=json.dumps(merged))
                     self._save_wb(wb)
@@ -1066,36 +1166,17 @@ class AccountRegistry:
             _style_data_row(ws_res, r, len(RESERVATION_HEADERS), zebra=(r % 2 == 0))
             self._save_wb(wb)
 
-    # --- Section 30 & Audit Round 2 Section 9: Account Management & Closing Reconciliation ---
+    # --- Section 30 & Audit Round 2/3: Account Management, Closing Reconciliation & Crash Recovery ---
 
-    def _snapshot_registry_temp(self) -> Path:
-        self.paths.temporary_dir.mkdir(parents=True, exist_ok=True)
-        snap = self.paths.temporary_dir / f".rollback_registry_{uuid.uuid4().hex[:8]}.xlsx"
-        shutil.copy2(self.registry_path, snap)
-        return snap
-
-    def _restore_registry_snapshot(self, snap: Path) -> None:
-        if snap.exists():
-            tmp_restore = self.registry_path.parent / f".restore_{uuid.uuid4().hex[:8]}.xlsx"
-            shutil.copy2(snap, tmp_restore)
-            os.replace(str(tmp_restore), str(self.registry_path))
-
-    def _provision_account_folders_and_workbook(
+    def _plan_account_provisioning(
         self, account: AccountRecord, year: int = 2026
-    ) -> Tuple[Path, Path, List[Path], List[Path]]:
-        """Create universal account folder structure & blank yearly workbook, tracking created paths for rollback."""
-        from .excel_engine import create_blank_account_workbook
-
-        acc_dir = self.paths.account_folder(account.relative_folder)
-        year_dir = self.paths.account_year_dir(account.relative_folder, year)
+    ) -> Tuple[List[Path], Optional[Path]]:
+        """Determine every new directory and workbook file that provisioning will create BEFORE mutating disk."""
         ev_dir = self.paths.account_evidence_dir(account.relative_folder, year)
         st_dir = self.paths.account_statements_dir(account.relative_folder, year)
         raw_dir = self.paths.account_raw_dir(account.relative_folder)
 
-        created_dirs: List[Path] = []
-        created_files: List[Path] = []
-
-        # Track every directory we create (bottom-up cleanup on rollback won't touch pre-existing dirs)
+        planned_dirs: List[Path] = []
         for target_d in (ev_dir, st_dir, raw_dir):
             chain: List[Path] = []
             cur = target_d
@@ -1103,9 +1184,26 @@ class AccountRegistry:
                 chain.append(cur)
                 cur = cur.parent
             for d in reversed(chain):
-                d.mkdir(exist_ok=True)
-                if d not in created_dirs:
-                    created_dirs.append(d)
+                if d not in planned_dirs:
+                    planned_dirs.append(d)
+
+        wb_path = self.paths.account_workbook(account.relative_folder, year)
+        planned_wb = wb_path if not wb_path.exists() else None
+        return planned_dirs, planned_wb
+
+    def _provision_account_folders_and_workbook(
+        self, account: AccountRecord, year: int = 2026
+    ) -> Tuple[Path, Path]:
+        """Create universal account folder structure & blank yearly workbook."""
+        from .excel_engine import create_blank_account_workbook
+
+        acc_dir = self.paths.account_folder(account.relative_folder)
+        ev_dir = self.paths.account_evidence_dir(account.relative_folder, year)
+        st_dir = self.paths.account_statements_dir(account.relative_folder, year)
+        raw_dir = self.paths.account_raw_dir(account.relative_folder)
+
+        for target_d in (ev_dir, st_dir, raw_dir):
+            target_d.mkdir(parents=True, exist_ok=True)
 
         wb_path = self.paths.account_workbook(account.relative_folder, year)
         if not wb_path.exists():
@@ -1115,22 +1213,7 @@ class AccountRegistry:
                 account_display=account.display_name,
                 currency=account.currency,
             )
-            created_files.append(wb_path)
-        return acc_dir, wb_path, created_files, created_dirs
-
-    def _cleanup_created_paths(self, created_files: List[Path], created_dirs: List[Path]) -> None:
-        for f in reversed(created_files):
-            try:
-                if f.exists():
-                    f.unlink()
-            except OSError:
-                pass
-        for d in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
-            try:
-                if d.exists():
-                    d.rmdir()
-            except OSError:
-                pass
+        return acc_dir, wb_path
 
     def add_account(
         self,
@@ -1146,6 +1229,7 @@ class AccountRegistry:
         approved: bool = False,
         allow_replacement_for_closed: bool = True,
         simulate_failure_stage: Optional[str] = None,
+        simulate_interrupt_stage: Optional[str] = None,
     ) -> AccountRecord:
         if not approved:
             raise PermissionError("Owner approval is required before adding a new account.")
@@ -1156,7 +1240,12 @@ class AccountRegistry:
         if not re.fullmatch(r"[A-Z]{3,5}", ccy):
             raise ValueError("Valid 3-5 letter currency code (e.g. SAR, MYR, PKR) is required.")
 
+        from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
+
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
+            assert_no_unresolved_recovery_state(
+                self.paths, operation=f"add account {inst} - {acc_name} ({ccy})"
+            )
             wb = self._load_wb()
             existing = self._accounts_from_wb(wb, include_closed=True)
             new_id = self.next_account_id(wb)
@@ -1235,19 +1324,35 @@ class AccountRegistry:
                 notes=notes or "Added via Account Management",
             )
 
-            snap = self._snapshot_registry_temp()
-            created_files: List[Path] = []
-            created_dirs: List[Path] = []
+            planned_dirs, planned_wb = self._plan_account_provisioning(record, year=year)
+            session = TemporaryRollbackSession(
+                self.paths,
+                tx_id=f"ACC_ADD_{new_id}",
+                account_id=new_id,
+                checkpoint_filename=f"checkpoint_account_add_{new_id}.json",
+                session_prefix=f"account_add_{new_id}",
+            )
+            session.operation_type = "account_management"
+            session.start(extra_meta={"account_action": "add", "account_id": new_id, "relative_folder": rel_folder})
             try:
+                session.snapshot_existing_file(self.registry_path)
+                for d in planned_dirs:
+                    session.register_planned_created_dir(d)
+                if planned_wb is not None:
+                    session.register_planned_created_file(planned_wb)
+                session.update_stage("STAGED")
+
                 if simulate_failure_stage == "BEFORE_PROVISION":
                     raise RuntimeError("Simulated failure before folder provisioning.")
+                if simulate_interrupt_stage == "BEFORE_PROVISION":
+                    raise InterruptedError("Simulated interruption before folder provisioning.")
 
-                _, _, created_files, created_dirs = self._provision_account_folders_and_workbook(
-                    record, year=year
-                )
+                self._provision_account_folders_and_workbook(record, year=year)
 
                 if simulate_failure_stage == "AFTER_PROVISION_BEFORE_REGISTRY":
                     raise RuntimeError("Simulated failure after folder provisioning before registry update.")
+                if simulate_interrupt_stage == "AFTER_PROVISION_BEFORE_REGISTRY":
+                    raise InterruptedError("Simulated interruption after folder provisioning before registry update.")
 
                 ws = wb["Accounts"]
                 next_row = ws.max_row + 1
@@ -1272,13 +1377,16 @@ class AccountRegistry:
 
                 if simulate_failure_stage == "AFTER_REGISTRY_SAVE":
                     raise RuntimeError("Simulated failure immediately after registry save.")
+                if simulate_interrupt_stage == "AFTER_REGISTRY_SAVE":
+                    raise InterruptedError("Simulated interruption immediately after registry save.")
 
-                snap.unlink(missing_ok=True)
+                session.update_stage("COMPLETED")
+                session.cleanup()
                 return record
+            except InterruptedError:
+                raise
             except Exception:
-                self._restore_registry_snapshot(snap)
-                self._cleanup_created_paths(created_files, created_dirs)
-                snap.unlink(missing_ok=True)
+                session.rollback()
                 raise
 
     def add_physical_cash_currency(
@@ -1474,6 +1582,7 @@ class AccountRegistry:
         allow_open_obligations: bool = False,
         allow_retained_raw: bool = False,
         confirm_close_physical_cash: bool = False,
+        simulate_interrupt_stage: Optional[str] = None,
     ) -> AccountRecord:
         """Independently reconcile canonical balance & closing position, then mark account Closed
         without ever deleting its folder or historical workbooks.
@@ -1483,7 +1592,10 @@ class AccountRegistry:
         if not approved:
             raise PermissionError("Owner approval is required before closing an account.")
 
+        from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
+
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
+            assert_no_unresolved_recovery_state(self.paths, operation=f"close account {account_id}")
             position = self.inspect_account_closing_position(account_id)
             acc_info = position["account"]
             if acc_info["status"].lower() == "closed":
@@ -1529,8 +1641,19 @@ class AccountRegistry:
                     "Resolve or explicitly acknowledge them before closing."
                 )
 
-            snap = self._snapshot_registry_temp()
+            acc_up = account_id.strip().upper()
+            session = TemporaryRollbackSession(
+                self.paths,
+                tx_id=f"ACC_CLOSE_{acc_up}",
+                account_id=acc_up,
+                checkpoint_filename=f"checkpoint_account_close_{acc_up}.json",
+                session_prefix=f"account_close_{acc_up}",
+            )
+            session.operation_type = "account_management"
+            session.start(extra_meta={"account_action": "close", "account_id": acc_up})
             try:
+                session.snapshot_existing_file(self.registry_path)
+                session.update_stage("STAGED")
                 wb = self._load_wb()
                 ws = wb["Accounts"]
                 close_dt = closing_date or date.today().isoformat()
@@ -1540,7 +1663,7 @@ class AccountRegistry:
                     else "Uninitialized (no transactions)"
                 )
                 for row_idx in range(3, ws.max_row + 1):
-                    if str(ws.cell(row=row_idx, column=1).value or "").strip().upper() == account_id.strip().upper():
+                    if str(ws.cell(row=row_idx, column=1).value or "").strip().upper() == acc_up:
                         ws.cell(row=row_idx, column=7, value="Closed")
                         ws.cell(row=row_idx, column=10, value=close_dt)
                         existing_note = str(ws.cell(row=row_idx, column=12).value or "").strip()
@@ -1551,29 +1674,52 @@ class AccountRegistry:
                         ws.cell(row=row_idx, column=12, value=f"{existing_note}; {extra}".strip("; "))
                         _style_data_row(ws, row_idx, len(ACCOUNT_HEADERS), closed=True)
                         self._save_wb(wb)
-                        snap.unlink(missing_ok=True)
+                        if simulate_interrupt_stage == "AFTER_REGISTRY_SAVE":
+                            raise InterruptedError("Simulated interruption immediately after closing account.")
+                        session.update_stage("COMPLETED")
+                        session.cleanup()
                         acc = self.get_account(account_id)
                         assert acc is not None
                         return acc
                 raise KeyError(f"Account ID not found: {account_id}")
+            except InterruptedError:
+                raise
             except Exception:
-                self._restore_registry_snapshot(snap)
-                snap.unlink(missing_ok=True)
+                session.rollback()
                 raise
 
     def reactivate_account(
-        self, account_id: str, reason: str = "", approved: bool = False
+        self,
+        account_id: str,
+        reason: str = "",
+        approved: bool = False,
+        *,
+        simulate_interrupt_stage: Optional[str] = None,
     ) -> AccountRecord:
         """Reactivate a genuinely same previously closed account."""
         if not approved:
             raise PermissionError("Owner approval is required before reactivating an account.")
+        from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
+
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
-            snap = self._snapshot_registry_temp()
+            assert_no_unresolved_recovery_state(self.paths, operation=f"reactivate account {account_id}")
+            acc_up = account_id.strip().upper()
+            session = TemporaryRollbackSession(
+                self.paths,
+                tx_id=f"ACC_REACTIVATE_{acc_up}",
+                account_id=acc_up,
+                checkpoint_filename=f"checkpoint_account_reactivate_{acc_up}.json",
+                session_prefix=f"account_reactivate_{acc_up}",
+            )
+            session.operation_type = "account_management"
+            session.start(extra_meta={"account_action": "reactivate", "account_id": acc_up})
             try:
+                session.snapshot_existing_file(self.registry_path)
+                session.update_stage("STAGED")
                 wb = self._load_wb()
                 ws = wb["Accounts"]
                 for row_idx in range(3, ws.max_row + 1):
-                    if str(ws.cell(row=row_idx, column=1).value or "").strip().upper() == account_id.strip().upper():
+                    if str(ws.cell(row=row_idx, column=1).value or "").strip().upper() == acc_up:
                         if str(ws.cell(row=row_idx, column=7).value or "").strip().lower() != "closed":
                             raise ValueError(f"Account {account_id} is not closed.")
                         ws.cell(row=row_idx, column=7, value="Active")
@@ -1585,14 +1731,18 @@ class AccountRegistry:
                         ws.cell(row=row_idx, column=12, value=f"{existing_note}; {extra}".strip("; "))
                         _style_data_row(ws, row_idx, len(ACCOUNT_HEADERS), zebra=(row_idx % 2 == 0))
                         self._save_wb(wb)
-                        snap.unlink(missing_ok=True)
+                        if simulate_interrupt_stage == "AFTER_REGISTRY_SAVE":
+                            raise InterruptedError("Simulated interruption immediately after reactivating account.")
+                        session.update_stage("COMPLETED")
+                        session.cleanup()
                         acc = self.get_account(account_id)
                         assert acc is not None
                         return acc
                 raise KeyError(f"Account ID not found: {account_id}")
+            except InterruptedError:
+                raise
             except Exception:
-                self._restore_registry_snapshot(snap)
-                snap.unlink(missing_ok=True)
+                session.rollback()
                 raise
 
     def rename_account(
@@ -1601,18 +1751,34 @@ class AccountRegistry:
         new_account_name: str,
         new_display_name: Optional[str] = None,
         approved: bool = False,
+        *,
+        simulate_interrupt_stage: Optional[str] = None,
     ) -> AccountRecord:
         """Rename account metadata while preserving permanent Account ID and folder history."""
         if not approved:
             raise PermissionError("Owner approval is required before renaming an account.")
         clean_name = _validate_safe_path_segment("New account name", new_account_name)
+        from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
+
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
-            snap = self._snapshot_registry_temp()
+            assert_no_unresolved_recovery_state(self.paths, operation=f"rename account {account_id}")
+            acc_up = account_id.strip().upper()
+            session = TemporaryRollbackSession(
+                self.paths,
+                tx_id=f"ACC_RENAME_{acc_up}",
+                account_id=acc_up,
+                checkpoint_filename=f"checkpoint_account_rename_{acc_up}.json",
+                session_prefix=f"account_rename_{acc_up}",
+            )
+            session.operation_type = "account_management"
+            session.start(extra_meta={"account_action": "rename", "account_id": acc_up})
             try:
+                session.snapshot_existing_file(self.registry_path)
+                session.update_stage("STAGED")
                 wb = self._load_wb()
                 ws = wb["Accounts"]
                 for row_idx in range(3, ws.max_row + 1):
-                    if str(ws.cell(row=row_idx, column=1).value or "").strip().upper() == account_id.strip().upper():
+                    if str(ws.cell(row=row_idx, column=1).value or "").strip().upper() == acc_up:
                         old_name = str(ws.cell(row=row_idx, column=3).value or "")
                         ws.cell(row=row_idx, column=3, value=clean_name)
                         if new_display_name:
@@ -1621,12 +1787,16 @@ class AccountRegistry:
                         extra = f"Renamed from '{old_name}' on {date.today().isoformat()}"
                         ws.cell(row=row_idx, column=12, value=f"{existing_note}; {extra}".strip("; "))
                         self._save_wb(wb)
-                        snap.unlink(missing_ok=True)
+                        if simulate_interrupt_stage == "AFTER_REGISTRY_SAVE":
+                            raise InterruptedError("Simulated interruption immediately after renaming account.")
+                        session.update_stage("COMPLETED")
+                        session.cleanup()
                         acc = self.get_account(account_id)
                         assert acc is not None
                         return acc
                 raise KeyError(f"Account ID not found: {account_id}")
+            except InterruptedError:
+                raise
             except Exception:
-                self._restore_registry_snapshot(snap)
-                snap.unlink(missing_ok=True)
+                session.rollback()
                 raise

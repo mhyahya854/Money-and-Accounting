@@ -44,8 +44,12 @@ from .json_records import (
 from .locking import ExecutionLock
 from .numbering import normalize_tx_id, tx_ids_equivalent
 from .paths import ProjectPaths
-from .recovery import TemporaryRollbackSession, verify_transaction_integrity
-from .registry import AccountRegistry
+from .recovery import (
+    TemporaryRollbackSession,
+    assert_no_unresolved_recovery_state,
+    verify_transaction_integrity,
+)
+from .registry import AccountRegistry, CanonicalIntegrityError
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
@@ -65,7 +69,7 @@ class CleanupRecoveryAnomalyError(RuntimeError):
 def _is_symlink_or_junction(path: Path) -> bool:
     try:
         st = os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
         return False
     if stat.S_ISLNK(st.st_mode):
         return True
@@ -123,12 +127,16 @@ def assert_safe_z_raw_target(
     )
 
 
-def discover_retained_raw_evidence(
+def discover_retained_raw_evidence_detailed(
     paths: ProjectPaths,
     registry: AccountRegistry,
-) -> List[Dict[str, Any]]:
-    """Discover already-committed raw evidence files still sitting in `Z-Raw/` for delayed cleanup."""
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Discover already-committed raw evidence files still sitting in `Z-Raw/` for delayed cleanup,
+    recording EVERY unreadable canonical workbook, missing HTML proof, or corrupted HTML proof
+    instead of silently skipping them.
+    """
     committed_by_hash: Dict[str, Dict[str, Any]] = {}
+    errors: List[str] = []
     for acc in registry.list_accounts(include_closed=True):
         acc_dir = paths.account_folder(acc.relative_folder)
         if not acc_dir.exists():
@@ -137,12 +145,25 @@ def discover_retained_raw_evidence(
             wb_path = y_dir / f"{y_dir.name}.xlsx"
             if not wb_path.exists():
                 continue
-            txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            wb_rel = paths.to_relative_posix(wb_path)
+            try:
+                txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            except Exception as exc:
+                errors.append(
+                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                continue
             for tx in txs:
                 if not tx.html_proof_relative_path:
                     continue
                 hp = paths.resolve_relative(tx.html_proof_relative_path)
                 if not hp.exists():
+                    errors.append(
+                        f"Missing finalized HTML proof '{tx.html_proof_relative_path}' "
+                        f"referenced by canonical Tx {tx.transaction_id} ({acc.display_name})."
+                    )
                     continue
                 try:
                     html_sha = sha256_file(hp)
@@ -157,8 +178,11 @@ def discover_retained_raw_evidence(
                             "html_proof_sha256": html_sha,
                             "standardized_filename": item["standardized_filename"],
                         }
-                except Exception:
-                    continue
+                except Exception as exc:
+                    errors.append(
+                        f"Corrupted/unreadable finalized HTML proof '{tx.html_proof_relative_path}' "
+                        f"(Tx {tx.transaction_id}, {acc.display_name}): {type(exc).__name__}: {exc}"
+                    )
 
     retained: List[Dict[str, Any]] = []
     for acc in registry.list_accounts(include_closed=True):
@@ -179,6 +203,24 @@ def discover_retained_raw_evidence(
                         **match,
                     }
                 )
+    return retained, errors
+
+
+def discover_retained_raw_evidence(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+) -> List[Dict[str, Any]]:
+    """Discover already-committed raw evidence files still sitting in `Z-Raw/` for delayed cleanup.
+
+    Raises `CanonicalIntegrityError` if any canonical workbook or linked finalized HTML proof
+    is missing or corrupted so an incomplete scan is never treated as complete.
+    """
+    retained, errors = discover_retained_raw_evidence_detailed(paths, registry)
+    if errors:
+        raise CanonicalIntegrityError(
+            f"Incomplete retained-evidence scan ({len(errors)} error(s)): " + "; ".join(errors),
+            errors=errors,
+        )
     return retained
 
 
@@ -317,12 +359,32 @@ def inspect_cleanup_journal_state(
     """Read-only inspection of a persisted cleanup journal classifying EVERY file and HTML state
     accurately after an interruption (Audit Round 2 Section 6).
     """
-    journal = json.loads(journal_path.read_text(encoding="utf-8"))
-    tx_id = str(journal["transaction_id"])
-    account_id = str(journal["account_id"])
-    approval_id = str(journal["approval_id"])
-    html_rel = str(journal["finalized_html_path"])
-    expected_html_sha = str(journal["finalized_html_sha256"])
+    try:
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        tx_id = str(journal["transaction_id"])
+        account_id = str(journal["account_id"])
+        approval_id = str(journal["approval_id"])
+        html_rel = str(journal["finalized_html_path"])
+        expected_html_sha = str(journal["finalized_html_sha256"])
+    except Exception as exc:
+        return {
+            "journal_rel": paths.to_relative_posix(journal_path),
+            "transaction_id": "",
+            "account_id": "",
+            "approval_id": "",
+            "stage": "CORRUPTED",
+            "html_status": "UNKNOWN",
+            "html_changed": False,
+            "approval_valid": False,
+            "awaiting_renewed_approval": True,
+            "already_deleted": [],
+            "present_unchanged": [],
+            "present_changed": [],
+            "unexpectedly_missing": [],
+            "unsafe_paths": [],
+            "can_resume_safely": False,
+            "reasons": [f"Corrupted or unreadable cleanup journal JSON: {exc}"],
+        }
 
     state: Dict[str, Any] = {
         "journal_rel": paths.to_relative_posix(journal_path),
@@ -483,6 +545,26 @@ def delete_approved_raw_evidence(
     with ExecutionLock(paths.temporary_dir, owner_script="evidence_cleanup.py", wait_timeout=5.0):
         j_path = cleanup_journal_path(paths, norm_tx, acc_up, approval_id)
         resuming_existing = j_path.exists()
+
+        # Block starting/running evidence cleanup if unrelated prior interruptions remain unresolved!
+        ignore_cps: set[Path] = set()
+        if active_session is not None:
+            ignore_cps.add(active_session.checkpoint_path)
+        elif resuming_existing:
+            matching_cp = paths.temporary_dir / f"checkpoint_{norm_tx}.json"
+            if matching_cp.exists():
+                try:
+                    cp_meta = json.loads(matching_cp.read_text(encoding="utf-8"))
+                    if cp_meta.get("stage") in ("EVIDENCE_APPROVED", "DELETING_RAW", "CLEANING_TEMP"):
+                        ignore_cps.add(matching_cp)
+                except Exception:
+                    pass
+        assert_no_unresolved_recovery_state(
+            paths,
+            operation=f"delete approved raw evidence for Tx {norm_tx}",
+            ignore_checkpoint_paths=ignore_cps or None,
+            ignore_cleanup_journal_paths=({j_path} if resuming_existing else None),
+        )
 
         # Check if already cleanly completed earlier (idempotent retry!)
         try:

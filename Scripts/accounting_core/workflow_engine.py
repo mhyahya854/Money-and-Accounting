@@ -79,21 +79,30 @@ from .numbering import (
     parse_canonical_tx_number,
 )
 from .paths import ProjectPaths
-from .recovery import TemporaryRollbackSession, verify_transaction_integrity
-from .registry import AccountRegistry
+from .recovery import (
+    TemporaryRollbackSession,
+    assert_no_unresolved_recovery_state,
+    inspect_unresolved_recovery_state,
+    verify_transaction_integrity,
+)
+from .registry import AccountRegistry, CanonicalIntegrityError
 from .settlements import apply_settlement_to_obligation, find_all_obligations
 from .sync_master import synchronize_master_workbook
 from .transfers import validate_transfer_pair
 from .travel import _resolve_verified_utc, lookup_travel_location_verified
 
 
-def collect_existing_evidence_hashes(
+def collect_existing_evidence_hashes_detailed(
     paths: ProjectPaths, registry: AccountRegistry
-) -> Dict[str, str]:
+) -> Tuple[Dict[str, str], List[str]]:
     """Discover all committed evidence SHA-256 hashes anchored directly to canonical Excel
-    workbooks + finalized HTML proof manifests (never depends solely on JSON!).
+    workbooks + finalized HTML proof manifests (never depends solely on JSON!), recording
+    EVERY unreadable canonical workbook, missing finalized HTML proof, or corrupted HTML proof.
     """
     known: Dict[str, str] = {}
+    errors: List[str] = []
+    visited_html: set[Path] = set()
+
     for acc in registry.list_accounts(include_closed=True):
         acc_dir = paths.account_folder(acc.relative_folder)
         if not acc_dir.exists():
@@ -101,32 +110,98 @@ def collect_existing_evidence_hashes(
         for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
             wb_path = y_dir / f"{y_dir.name}.xlsx"
             if wb_path.exists():
+                wb_rel = paths.to_relative_posix(wb_path)
                 try:
                     txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
-                except Exception:
+                except Exception as exc:
+                    errors.append(
+                        f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                        f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                        f"{type(exc).__name__}: {exc}"
+                    )
                     txs = []
                 for tx in txs:
                     if tx.html_proof_relative_path:
                         hp = paths.resolve_relative(tx.html_proof_relative_path)
-                        if hp.exists():
-                            try:
-                                for item in extract_embedded_files(hp):
-                                    known[item["actual_sha256"]] = (
-                                        f"Tx {tx.transaction_id} ({acc.display_name})"
+                        hp_res = hp.resolve()
+                        if not hp.exists():
+                            errors.append(
+                                f"Missing finalized HTML proof '{tx.html_proof_relative_path}' "
+                                f"referenced by canonical Tx {tx.transaction_id} ({acc.display_name})."
+                            )
+                            continue
+                        if hp_res in visited_html:
+                            continue
+                        visited_html.add(hp_res)
+                        try:
+                            extracted = extract_embedded_files(hp)
+                            if not extracted:
+                                errors.append(
+                                    f"Corrupted finalized HTML proof '{tx.html_proof_relative_path}' "
+                                    f"(Tx {tx.transaction_id}, {acc.display_name}): contains zero embedded files."
+                                )
+                            for item in extracted:
+                                if item["actual_sha256"] != item["expected_sha256"]:
+                                    errors.append(
+                                        f"Corrupted embedded evidence in HTML proof '{tx.html_proof_relative_path}' "
+                                        f"({item['standardized_filename']}): SHA-256 mismatch."
                                     )
-                            except Exception:
-                                pass
+                                known[item["actual_sha256"]] = (
+                                    f"Tx {tx.transaction_id} ({acc.display_name})"
+                                )
+                        except Exception as exc:
+                            errors.append(
+                                f"Corrupted/unreadable finalized HTML proof '{tx.html_proof_relative_path}' "
+                                f"(Tx {tx.transaction_id}, {acc.display_name}): {type(exc).__name__}: {exc}"
+                            )
             ev_dir = y_dir / "Transaction Evidence"
             if ev_dir.exists():
-                for hp in ev_dir.glob("*_Proof.html"):
+                for hp in sorted(ev_dir.glob("*_Proof.html")):
+                    hp_res = hp.resolve()
+                    if hp_res in visited_html:
+                        continue
+                    visited_html.add(hp_res)
+                    hp_rel = paths.to_relative_posix(hp)
                     try:
-                        for item in extract_embedded_files(hp):
+                        extracted = extract_embedded_files(hp)
+                        if not extracted:
+                            errors.append(
+                                f"Corrupted finalized HTML proof '{hp_rel}' ({acc.display_name}): "
+                                "contains zero embedded files."
+                            )
+                        for item in extracted:
+                            if item["actual_sha256"] != item["expected_sha256"]:
+                                errors.append(
+                                    f"Corrupted embedded evidence in HTML proof '{hp_rel}' "
+                                    f"({item['standardized_filename']}): SHA-256 mismatch."
+                                )
                             known.setdefault(
                                 item["actual_sha256"],
                                 f"{hp.name} ({acc.display_name})",
                             )
-                    except Exception:
-                        continue
+                    except Exception as exc:
+                        errors.append(
+                            f"Corrupted/unreadable finalized HTML proof '{hp_rel}' "
+                            f"({acc.display_name}): {type(exc).__name__}: {exc}"
+                        )
+    return known, errors
+
+
+def collect_existing_evidence_hashes(
+    paths: ProjectPaths, registry: AccountRegistry
+) -> Dict[str, str]:
+    """Discover all committed evidence SHA-256 hashes anchored directly to canonical Excel
+    workbooks + finalized HTML proofs. Raises `CanonicalIntegrityError` if ANY canonical
+    workbook or finalized HTML proof is missing or unreadable so duplicate detection can
+    never silently succeed on an incomplete scan.
+    """
+    known, errors = collect_existing_evidence_hashes_detailed(paths, registry)
+    if errors:
+        raise CanonicalIntegrityError(
+            f"Incomplete evidence scan ({len(errors)} canonical/proof integrity error(s)): "
+            + "; ".join(errors),
+            errors=errors,
+        )
     return known
 
 
@@ -228,10 +303,14 @@ def check_chronological_order_for_account(
         wb_path = y_dir / f"{y_dir.name}.xlsx"
         if not wb_path.exists():
             continue
+        wb_rel = paths.to_relative_posix(wb_path)
         try:
             existing_txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
-        except Exception:
-            continue
+        except Exception as exc:
+            raise CanonicalIntegrityError(
+                f"Cannot verify chronological order for {account.display_name} ({account.account_id}): "
+                f"canonical workbook '{wb_rel}' is unreadable/corrupted ({type(exc).__name__}: {exc})."
+            ) from exc
         for ex in existing_txs:
             ex_utc = _resolve_verified_utc(
                 local_date_val=ex.local_date,
@@ -310,14 +389,25 @@ def build_accounting_preview(
     *,
     counterparty_tx: Optional[TransactionRecord] = None,
     counterparty_opening_balance: Optional[Decimal] = None,
+    settlement_targets: Optional[List[Dict[str, Any]]] = None,
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Validate everything strictly (zero unsafe defaults, global ID availability, transfer pairs,
-    out-of-order protection) and build Stage 8 Accounting Preview.
+    """Validate everything strictly (zero unsafe defaults, unresolved recovery enforcement,
+    global ID availability, transfer pairs, settlement targets, out-of-order protection)
+    and build Stage 8 Accounting Preview.
     """
     report = ValidationReport()
     source_evidence_files = source_evidence_files or []
+
+    # 0. Block new financial mutations whenever a prior interruption remains unresolved!
+    recovery_state = inspect_unresolved_recovery_state(paths)
+    if recovery_state["has_unresolved"]:
+        report.add_error(
+            f"UNRESOLVED RECOVERY STATE: Resolve interrupted operation(s) before committing new "
+            f"transactions ({recovery_state['summary']}). Run `Transaction.py --command recover`."
+        )
+
     acc = registry.get_account(tx.account_id)
     if acc is None:
         report.add_error(f"Account '{tx.account_id}' not found in Account Registry.")
@@ -380,6 +470,9 @@ def build_accounting_preview(
                 source_fingerprint=ev_fp,
                 evidence_original_filenames=ev_orig_names,
             )
+        except CanonicalIntegrityError as exc:
+            for e in exc.errors:
+                report.add_error(e)
         except (ValueError, PermissionError) as exc:
             report.add_error(str(exc))
 
@@ -407,27 +500,40 @@ def build_accounting_preview(
 
     wb_path = paths.account_workbook(acc.relative_folder, tx.year)
     if wb_path.exists():
-        latest_bal, _, _ = get_latest_account_balance(wb_path, tx.income_cycle)
-        if latest_bal is not None and quantize_money(latest_bal) != quantize_money(tx.balance_before):
+        try:
+            latest_bal, _, _ = get_latest_account_balance(wb_path, tx.income_cycle)
+        except Exception as exc:
             report.add_error(
-                f"Balance continuity error for {acc.display_name}: canonical workbook latest balance is "
-                f"{quantize_money(latest_bal):.2f} {acc.currency}, but transaction balance_before is "
-                f"{quantize_money(tx.balance_before):.2f} {acc.currency}."
+                f"Cannot read canonical workbook '{paths.to_relative_posix(wb_path)}' for "
+                f"{acc.display_name}: {type(exc).__name__}: {exc}"
             )
-        elif latest_bal is None and opening_balance_if_uninitialized is None:
-            report.add_error(
-                f"Account {acc.display_name} ({acc.account_id}) opening balance is uninitialized. "
-                "Never default to 0.00 — provide an explicit verified opening balance."
-            )
+            latest_bal = None
+        else:
+            if latest_bal is not None and quantize_money(latest_bal) != quantize_money(tx.balance_before):
+                report.add_error(
+                    f"Balance continuity error for {acc.display_name}: canonical workbook latest balance is "
+                    f"{quantize_money(latest_bal):.2f} {acc.currency}, but transaction balance_before is "
+                    f"{quantize_money(tx.balance_before):.2f} {acc.currency}."
+                )
+            elif latest_bal is None and opening_balance_if_uninitialized is None:
+                report.add_error(
+                    f"Account {acc.display_name} ({acc.account_id}) opening balance is uninitialized. "
+                    "Never default to 0.00 — provide an explicit verified opening balance."
+                )
     elif opening_balance_if_uninitialized is None:
         report.add_error(
             f"Yearly workbook {wb_path.name} is uninitialized and no explicit opening balance was provided."
         )
 
     # Out-of-order / late-discovered transaction chronological safeguard (Section 10)
-    pending_resolution = check_chronological_order_for_account(paths, acc, tx)
-    if pending_resolution is not None:
-        report.add_error(pending_resolution["reason"])
+    pending_resolution: Optional[Dict[str, Any]] = None
+    try:
+        pending_resolution = check_chronological_order_for_account(paths, acc, tx)
+        if pending_resolution is not None:
+            report.add_error(pending_resolution["reason"])
+    except CanonicalIntegrityError as exc:
+        for e in exc.errors:
+            report.add_error(e)
 
     math_report = verify_transaction_math(tx)
     for err in math_report.errors:
@@ -449,26 +555,37 @@ def build_accounting_preview(
                 report.add_error(f"Counterparty item '{it.description}' classification error: {msg_ci}")
         cp_wb = paths.account_workbook(cp_acc.relative_folder, counterparty_tx.year)
         if cp_wb.exists():
-            cp_latest, _, _ = get_latest_account_balance(cp_wb, counterparty_tx.income_cycle)
-            if cp_latest is not None and quantize_money(cp_latest) != quantize_money(counterparty_tx.balance_before):
+            try:
+                cp_latest, _, _ = get_latest_account_balance(cp_wb, counterparty_tx.income_cycle)
+            except Exception as exc:
                 report.add_error(
-                    f"Counterparty balance continuity error for {cp_acc.display_name}: canonical workbook "
-                    f"latest balance is {quantize_money(cp_latest):.2f} {cp_acc.currency}, "
-                    f"but balance_before is {quantize_money(counterparty_tx.balance_before):.2f} {cp_acc.currency}."
+                    f"Cannot read counterparty canonical workbook '{paths.to_relative_posix(cp_wb)}' "
+                    f"for {cp_acc.display_name}: {type(exc).__name__}: {exc}"
                 )
-            elif cp_latest is None and counterparty_opening_balance is None:
-                report.add_error(
-                    f"Counterparty account {cp_acc.display_name} ({cp_acc.account_id}) opening balance is uninitialized."
-                )
+            else:
+                if cp_latest is not None and quantize_money(cp_latest) != quantize_money(counterparty_tx.balance_before):
+                    report.add_error(
+                        f"Counterparty balance continuity error for {cp_acc.display_name}: canonical workbook "
+                        f"latest balance is {quantize_money(cp_latest):.2f} {cp_acc.currency}, "
+                        f"but balance_before is {quantize_money(counterparty_tx.balance_before):.2f} {cp_acc.currency}."
+                    )
+                elif cp_latest is None and counterparty_opening_balance is None:
+                    report.add_error(
+                        f"Counterparty account {cp_acc.display_name} ({cp_acc.account_id}) opening balance is uninitialized."
+                    )
         elif counterparty_opening_balance is None:
             report.add_error(
                 f"Counterparty yearly workbook {cp_wb.name} is uninitialized and no explicit opening balance was provided."
             )
-        cp_ooo = check_chronological_order_for_account(paths, cp_acc, counterparty_tx)
-        if cp_ooo is not None:
-            report.add_error(cp_ooo["reason"])
-            if pending_resolution is None:
-                pending_resolution = cp_ooo
+        try:
+            cp_ooo = check_chronological_order_for_account(paths, cp_acc, counterparty_tx)
+            if cp_ooo is not None:
+                report.add_error(cp_ooo["reason"])
+                if pending_resolution is None:
+                    pending_resolution = cp_ooo
+        except CanonicalIntegrityError as exc:
+            for e in exc.errors:
+                report.add_error(e)
         cp_math = verify_transaction_math(counterparty_tx)
         for err in cp_math.errors:
             report.add_error(f"Counterparty leg math error: {err}")
@@ -481,8 +598,12 @@ def build_accounting_preview(
         }
 
     if source_evidence_files:
-        for dup in check_duplicate_evidence(paths, registry, source_evidence_files):
-            report.add_error(dup)
+        try:
+            for dup in check_duplicate_evidence(paths, registry, source_evidence_files):
+                report.add_error(dup)
+        except CanonicalIntegrityError as exc:
+            for e in exc.errors:
+                report.add_error(e)
 
     travel_hint = lookup_travel_location_verified(
         paths.journal_travel_timeline,
@@ -510,7 +631,55 @@ def build_accounting_preview(
                 "Verified transaction-specific evidence takes priority."
             )
 
-    open_obs = find_all_obligations(paths, registry, only_open=True)
+    open_obs: List[Dict[str, Any]] = []
+    try:
+        all_obs_preview = find_all_obligations(paths, registry, only_open=False)
+        open_obs = [
+            o for o in all_obs_preview
+            if o["obligation"].status not in ("RESOLVED", "FORFEITED", "WRITTEN OFF", "TREAT")
+        ]
+        if settlement_targets:
+            applied_by_ob: Dict[Tuple[str, str], Decimal] = {}
+            for st in settlement_targets:
+                orig_tid = normalize_tx_id(str(st.get("original_tx_id") or ""))
+                ob_id = str(st.get("obligation_id") or "").strip()
+                matched_ob = next(
+                    (
+                        o
+                        for o in all_obs_preview
+                        if normalize_tx_id(str(o["transaction_id"])) == orig_tid
+                        and o["obligation"].obligation_id == ob_id
+                    ),
+                    None,
+                )
+                if matched_ob is None:
+                    report.add_error(
+                        f"Settlement target obligation '{ob_id}' on Transaction '{orig_tid}' "
+                        "not found in canonical Excel workbooks."
+                    )
+                    continue
+                ob_obj = matched_ob["obligation"]
+                ob_obj.refresh_status()
+                amt = quantize_money(st.get("amount") or ZERO)
+                if amt <= ZERO:
+                    report.add_error(f"Settlement amount for {ob_id} must be positive, got {amt:.2f}.")
+                    continue
+                if ob_obj.currency.upper() != tx.currency.upper():
+                    report.add_error(
+                        f"Settlement currency mismatch for {ob_id}: obligation is {ob_obj.currency}, "
+                        f"settlement transaction is {tx.currency}."
+                    )
+                key = (orig_tid, ob_id)
+                applied_by_ob[key] = quantize_money(applied_by_ob.get(key, ZERO) + amt)
+                if applied_by_ob[key] > ob_obj.remaining_amount:
+                    report.add_error(
+                        f"Settlement amount ({applied_by_ob[key]:.2f} {ob_obj.currency}) exceeds "
+                        f"remaining balance ({ob_obj.remaining_amount:.2f} {ob_obj.currency}) on {ob_id}."
+                    )
+    except Exception as exc:
+        report.add_error(
+            f"Cannot scan canonical obligations across account workbooks: {type(exc).__name__}: {exc}"
+        )
     outstanding_summary = [
         {
             "tx_id": o["transaction_id"],
@@ -714,6 +883,9 @@ def commit_transaction(
             f"Only Regular Allowance may start a new income cycle; transaction type is '{tx.transaction_type}'."
         )
 
+    # Fast-fail pre-lock check: never commit while a prior interruption remains unresolved!
+    assert_no_unresolved_recovery_state(paths, operation=f"commit Transaction {tx.transaction_id}")
+
     # Fast-fail pre-lock approval digest check (full canonical state freshness & preview run inside ExecutionLock)
     verify_commit_approval(
         paths,
@@ -735,6 +907,9 @@ def commit_transaction(
             on_mutation_step(step_name)
 
     with ExecutionLock(paths.temporary_dir, owner_script="Transaction.py", wait_timeout=5.0):
+        # CRITICAL (Audit Round 3 Section 2): Re-verify zero unresolved recovery state INSIDE ExecutionLock!
+        assert_no_unresolved_recovery_state(paths, operation=f"commit Transaction {tx.transaction_id}")
+
         # CRITICAL (Audit Round 2 Section 1 & 3): Re-verify EVERYTHING inside ExecutionLock immediately
         # before performing ANY mutation (approval binding, evidence hashes, canonical state freshness,
         # global transaction ID availability, transfer pair, and chronological order)!
@@ -762,6 +937,7 @@ def commit_transaction(
             opening_balance_if_uninitialized=opening_balance_if_uninitialized,
             counterparty_tx=counterparty_tx,
             counterparty_opening_balance=counterparty_opening_balance,
+            settlement_targets=settlement_targets,
             start_new_income_cycle=start_new_income_cycle,
             previous_income_cycle=previous_income_cycle,
         )

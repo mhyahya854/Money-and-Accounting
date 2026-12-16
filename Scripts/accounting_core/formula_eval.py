@@ -419,8 +419,11 @@ def validate_workbook_formulas(
     plus headless LibreOffice recalculation cross-check when `soffice` is available.
     """
     wb = openpyxl.load_workbook(workbook_path, data_only=False)
-    evaluator = WorkbookFormulaEvaluator(wb)
-    result = evaluator.evaluate_all()
+    try:
+        evaluator = WorkbookFormulaEvaluator(wb)
+        result = evaluator.evaluate_all()
+    finally:
+        wb.close()
 
     soffice = find_libreoffice() if use_libreoffice_if_available else None
     result.libreoffice_path = soffice
@@ -444,22 +447,33 @@ def validate_workbook_formulas(
             if proc.returncode == 0 and recalc_path.exists():
                 result.libreoffice_checked = True
                 wb_calc = openpyxl.load_workbook(recalc_path, data_only=True)
-                for (sheet_name, coord), expected in result.evaluated_values.items():
-                    cached = wb_calc[sheet_name][coord].value
-                    if isinstance(cached, str) and cached.strip().upper() in EXCEL_ERROR_TOKENS:
-                        result.ok = False
-                        result.errors.append(
-                            f"LibreOffice evaluated {sheet_name}!{coord} to error {cached}"
-                        )
-                    elif isinstance(expected, Decimal) and cached is not None:
-                        try:
-                            cached_dec = Decimal(str(cached))
-                            if abs(cached_dec - expected) > Decimal("0.005"):
+                try:
+                    for (sheet_name, coord), expected in result.evaluated_values.items():
+                        cached = wb_calc[sheet_name][coord].value
+                        if isinstance(cached, str) and (
+                            cached.strip().upper() in EXCEL_ERROR_TOKENS
+                            or cached.strip().upper().startswith("ERR:")
+                        ):
+                            result.ok = False
+                            result.errors.append(
+                                f"LibreOffice evaluated {sheet_name}!{coord} to error {cached}"
+                            )
+                        elif isinstance(expected, Decimal) and cached is not None:
+                            try:
+                                cached_dec = Decimal(str(cached))
+                            except InvalidOperation:
                                 result.ok = False
                                 result.errors.append(
-                                    f"LibreOffice mismatch at {sheet_name}!{coord}: "
-                                    f"LibreOffice={cached_dec}, Python={expected}"
+                                    f"LibreOffice produced non-numeric value {cached!r} at "
+                                    f"{sheet_name}!{coord} (expected Decimal {expected})"
                                 )
-                        except InvalidOperation:
-                            pass
+                            else:
+                                if abs(cached_dec - expected) > Decimal("0.005"):
+                                    result.ok = False
+                                    result.errors.append(
+                                        f"LibreOffice mismatch at {sheet_name}!{coord}: "
+                                        f"LibreOffice={cached_dec}, Python={expected}"
+                                    )
+                finally:
+                    wb_calc.close()
     return result

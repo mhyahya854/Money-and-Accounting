@@ -80,8 +80,11 @@ from accounting_core.ocr_engine import (  # noqa: E402
     parse_evidence_text,
 )
 from accounting_core.paths import ProjectPaths, detect_os_family  # noqa: E402
-from accounting_core.recovery import ExecutionLock  # noqa: E402
-from accounting_core.registry import AccountRegistry  # noqa: E402
+from accounting_core.recovery import (  # noqa: E402
+    ExecutionLock,
+    assert_no_unresolved_recovery_state,
+)
+from accounting_core.registry import AccountRegistry, CanonicalIntegrityError  # noqa: E402
 from accounting_core.travel import lookup_travel_location_verified  # noqa: E402
 from accounting_core.workflow_engine import collect_existing_evidence_hashes  # noqa: E402
 
@@ -102,11 +105,15 @@ def _load_raw_metadata(raw_dir: Path) -> Dict[str, Any]:
         return {"files": {}, "updated_at": None}
     try:
         data = json.loads(meta_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("files"), dict):
-            return data
-    except Exception:
-        pass
-    return {"files": {}, "updated_at": None}
+    except Exception as exc:
+        raise CanonicalIntegrityError(
+            f"Corrupted Z-Raw metadata file '{meta_path}': {type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        raise CanonicalIntegrityError(
+            f"Malformed Z-Raw metadata file '{meta_path}': expected JSON object with 'files' dict."
+        )
+    return data
 
 
 def _save_raw_metadata(raw_dir: Path, metadata: Dict[str, Any]) -> None:
@@ -199,6 +206,10 @@ def process_raw_folders(
     rename_cp_path = paths.temporary_dir / "checkpoint_raw_rename.json"
 
     with ExecutionLock(paths.temporary_dir, owner_script="Raw.py"):
+        if not dry_run:
+            assert_no_unresolved_recovery_state(
+                paths, operation="Raw.py evidence triage and transaction number reservation"
+            )
         for acc in accounts:
             raw_dir = paths.account_raw_dir(acc.relative_folder)
             if not raw_dir.exists():
@@ -548,11 +559,14 @@ def process_raw_folders(
                         rename_cp_path,
                         json.dumps(
                             {
+                                "operation_type": "raw_rename",
                                 "stage": "RENAMING",
                                 "account_id": acc.account_id,
                                 "transaction_id": tx_id,
                                 "raw_dir_rel": paths.to_relative_posix(raw_dir),
                                 "pending_files": [c.file_path.name for c in unrenamed],
+                                "snapshots": [],
+                                "created_paths": [],
                                 "updated_at": datetime.now().isoformat(timespec="seconds"),
                             },
                             indent=2,
@@ -629,6 +643,7 @@ def process_raw_folders(
             if not dry_run and metadata["files"]:
                 _save_raw_metadata(raw_dir, metadata)
 
+    summary["ok"] = len(summary["errors"]) == 0
     return summary
 
 

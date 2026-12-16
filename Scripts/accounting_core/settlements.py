@@ -31,16 +31,19 @@ from .json_records import (
 from .models import AccountRecord, ObligationRecord, SettlementPaymentRecord, TransactionRecord
 from .money import ZERO, quantize_money
 from .paths import ProjectPaths
-from .registry import AccountRegistry
+from .registry import AccountRegistry, CanonicalIntegrityError
 
 
-def find_all_obligations(
+def find_all_obligations_detailed(
     paths: ProjectPaths,
     registry: AccountRegistry,
     only_open: bool = False,
-) -> List[Dict[str, Any]]:
-    """Scan ALL canonical account Excel workbooks (active & closed, all years) for obligations."""
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Scan ALL canonical account Excel workbooks (active & closed, all years) for obligations,
+    recording every unreadable/corrupted canonical workbook instead of silently skipping it.
+    """
     results: List[Dict[str, Any]] = []
+    errors: List[str] = []
     for acc in registry.list_accounts(include_closed=True):
         acc_dir = paths.account_folder(acc.relative_folder)
         if not acc_dir.exists():
@@ -50,7 +53,16 @@ def find_all_obligations(
             if not wb_path.exists():
                 continue
             ev_dir = year_dir / "Transaction Evidence"
-            txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            wb_rel = paths.to_relative_posix(wb_path)
+            try:
+                txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            except Exception as exc:
+                errors.append(
+                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                    f"({acc.account_id} {acc.display_name}, year {year_dir.name}): "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                continue
             for tx in txs:
                 for ob in tx.obligations:
                     ob.refresh_status()
@@ -70,6 +82,22 @@ def find_all_obligations(
                             "obligation": ob,
                         }
                     )
+    return results, errors
+
+
+def find_all_obligations(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    only_open: bool = False,
+) -> List[Dict[str, Any]]:
+    """Scan ALL canonical account Excel workbooks (active & closed, all years) for obligations."""
+    results, errors = find_all_obligations_detailed(paths, registry, only_open=only_open)
+    if errors:
+        raise CanonicalIntegrityError(
+            f"Incomplete canonical obligation scan ({len(errors)} unreadable workbook(s)): "
+            + "; ".join(errors),
+            errors=errors,
+        )
     return results
 
 

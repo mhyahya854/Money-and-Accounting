@@ -46,8 +46,16 @@ from .models import AccountRecord, TransactionRecord
 from .money import ZERO, quantize_money
 from .numbering import normalize_tx_id, parse_canonical_tx_number, tx_ids_equivalent
 from .paths import ProjectPaths
-from .registry import AccountRegistry
+from .registry import AccountRegistry, CanonicalIntegrityError
 from .transfers import validate_and_consolidate_same_id_legs, validate_transfer_pair
+
+
+class UnresolvedRecoveryStateError(RuntimeError):
+    """Raised when a financial mutation is attempted while a prior interruption remains unresolved."""
+
+    def __init__(self, message: str, recovery_state: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.recovery_state: Dict[str, Any] = recovery_state or {}
 
 CHECKPOINT_STAGES = [
     "RENAMING",
@@ -110,6 +118,7 @@ class TemporaryRollbackSession:
         )
         self.manifest_files: List[Dict[str, Any]] = []
         self.planned_created_paths: List[str] = []  # Registered BEFORE creation/publication!
+        self.planned_created_dirs: List[str] = []  # Newly created directories registered BEFORE mkdir!
         self.created_paths: List[str] = []  # Portable relative POSIX paths
         self.deleted_raw_files: List[str] = []  # Portable relative POSIX paths
         self.html_proof_rel_path: Optional[str] = None
@@ -169,6 +178,13 @@ class TemporaryRollbackSession:
     def register_created_file(self, path: Path, is_html_proof: bool = False) -> None:
         self.register_planned_created_file(path, is_html_proof=is_html_proof)
 
+    def register_planned_created_dir(self, path: Path) -> None:
+        """Register a planned newly created directory BEFORE creating it on disk."""
+        rel = self.paths.to_relative_posix(path)
+        if rel not in self.planned_created_dirs:
+            self.planned_created_dirs.append(rel)
+        self._write_checkpoint()
+
     def record_deleted_raw_file(self, rel_path: str) -> None:
         if rel_path not in self.deleted_raw_files:
             self.deleted_raw_files.append(rel_path)
@@ -198,6 +214,7 @@ class TemporaryRollbackSession:
             "session_dir_rel": self.paths.to_relative_posix(self.session_dir),
             "snapshots": self.manifest_files,
             "planned_created_paths": self.planned_created_paths,
+            "planned_created_dirs": self.planned_created_dirs,
             "created_paths": self.created_paths,
             "html_proof_rel_path": self.html_proof_rel_path,
             "deleted_raw_files": self.deleted_raw_files,
@@ -229,7 +246,9 @@ def _resolve_checkpoint_path(paths: ProjectPaths, entry_rel_or_abs: str) -> Path
 
 
 def _has_any_deleted_raw_evidence(paths: ProjectPaths, data: Dict[str, Any]) -> bool:
-    """Return True if irreversible raw evidence deletion has already started or removed any raw file."""
+    """Return True if irreversible raw evidence deletion has already started or removed any raw file,
+    or if a matching cleanup journal is unreadable/corrupted (fail-closed to protect finalized HTML!).
+    """
     if data.get("deleted_raw_files"):
         return True
     stage = str(data.get("stage") or "")
@@ -243,7 +262,8 @@ def _has_any_deleted_raw_evidence(paths: ProjectPaths, data: Dict[str, Any]) -> 
                     if f_entry.get("status") in ("DELETING", "DELETED"):
                         return True
             except Exception:
-                pass
+                # Fail-closed: unreadable cleanup journal could mean raw deletion already occurred!
+                return True
     raw_meta_files = list((data.get("meta") or {}).get("raw_files_rel") or [])
     if raw_meta_files and stage in ("EVIDENCE_APPROVED", "DELETING_RAW", "CLEANING_TEMP"):
         for r_rel in raw_meta_files:
@@ -374,6 +394,25 @@ def rollback_from_checkpoint(
             except Exception as exc:
                 errors.append(f"Failed removing created file {cp_rel}: {exc}")
 
+    planned_created_dirs = list(dict.fromkeys(list(data.get("planned_created_dirs") or [])))
+    if not errors and planned_created_dirs:
+        for dir_rel in sorted(planned_created_dirs, key=lambda s: len(Path(s).parts), reverse=True):
+            d_path = _resolve_checkpoint_path(paths, dir_rel)
+            try:
+                if on_restore_step is not None:
+                    on_restore_step(f"BEFORE_REMOVE_DIR:{dir_rel}")
+                if d_path.exists():
+                    d_path.rmdir()
+                    removed.append(dir_rel)
+                if on_restore_step is not None:
+                    on_restore_step(f"AFTER_REMOVE_DIR:{dir_rel}")
+            except InterruptedError:
+                data["rollback_interrupted_at"] = datetime.now().isoformat(timespec="seconds")
+                atomic_write_text(checkpoint_path, json.dumps(data, indent=2) + "\n")
+                raise
+            except Exception as exc:
+                errors.append(f"Failed removing created directory {dir_rel}: {exc}")
+
     # INDEPENDENT POST-ROLLBACK VERIFICATION before touching temporary rollback artifacts!
     if not errors:
         for entry in snapshots:
@@ -401,6 +440,12 @@ def rollback_from_checkpoint(
                 errors.append(
                     f"Post-rollback verification failed: created artifact still exists ({cp_rel})"
                 )
+        for dir_rel in planned_created_dirs:
+            d_path = _resolve_checkpoint_path(paths, dir_rel)
+            if d_path.exists():
+                errors.append(
+                    f"Post-rollback verification failed: created directory still exists ({dir_rel})"
+                )
 
     if errors:
         data["rollback_failed"] = True
@@ -424,8 +469,16 @@ def rollback_from_checkpoint(
             shutil.rmtree(sdir, ignore_errors=True)
     try:
         checkpoint_path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        return {
+            "ok": False,
+            "restored": restored,
+            "removed": removed,
+            "preserved_html": preserved_html,
+            "errors": [f"Restored state verified, but failed removing checkpoint {checkpoint_path.name}: {exc}"],
+            "recovery_files_retained": True,
+            "restored_state_verified": True,
+        }
 
     return {
         "ok": True,
@@ -438,11 +491,14 @@ def rollback_from_checkpoint(
     }
 
 
-def _find_all_committed_transactions(
+def scan_all_committed_transactions_detailed(
     paths: ProjectPaths, registry: AccountRegistry
-) -> Dict[str, List[Dict[str, Any]]]:
-    """Discover ALL committed transactions DIRECTLY from canonical account Excel workbooks (read-only)."""
+) -> Tuple[Dict[str, List[Dict[str, Any]]], List[str]]:
+    """Discover ALL committed transactions DIRECTLY from canonical account Excel workbooks (read-only),
+    recording EVERY unreadable/corrupted canonical workbook instead of silently skipping it.
+    """
     found: Dict[str, List[Dict[str, Any]]] = {}
+    scan_errors: List[str] = []
     for acc in registry.list_accounts(include_closed=True):
         acc_dir = paths.account_folder(acc.relative_folder)
         if not acc_dir.exists():
@@ -452,10 +508,21 @@ def _find_all_committed_transactions(
             if not wb_path.exists():
                 continue
             ev_dir = y_dir / "Transaction Evidence"
+            wb_rel = paths.to_relative_posix(wb_path)
             try:
-                txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
-            except Exception:
+                txs, formula_res = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            except Exception as exc:
+                scan_errors.append(
+                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                    f"{type(exc).__name__}: {exc}"
+                )
                 continue
+            if not formula_res.ok:
+                scan_errors.append(
+                    f"Formula error(s) in canonical workbook '{wb_rel}' "
+                    f"({acc.account_id} {acc.display_name}): {formula_res.errors}"
+                )
             for tx in txs:
                 norm_id = normalize_tx_id(tx.transaction_id)
                 jp = find_json_for_tx_id(ev_dir, tx.transaction_id)
@@ -468,6 +535,24 @@ def _find_all_committed_transactions(
                         "workbook_path": wb_path,
                     }
                 )
+    return found, scan_errors
+
+
+def _find_all_committed_transactions(
+    paths: ProjectPaths, registry: AccountRegistry
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Discover ALL committed transactions DIRECTLY from canonical account Excel workbooks (read-only).
+
+    Raises `CanonicalIntegrityError` if ANY canonical workbook cannot be read so an incomplete
+    scan is never silently mistaken for a complete scan.
+    """
+    found, scan_errors = scan_all_committed_transactions_detailed(paths, registry)
+    if scan_errors:
+        raise CanonicalIntegrityError(
+            f"Incomplete committed-transaction scan ({len(scan_errors)} workbook error(s)): "
+            + "; ".join(scan_errors),
+            errors=scan_errors,
+        )
     return found
 
 
@@ -716,6 +801,16 @@ def _compare_expected_vs_master_record(
                     f"Master obligation {eo.obligation_id} settled_amount mismatch: "
                     f"expected {quantize_money(eo.settled_amount):.2f}, found {mo['settled_amount']}."
                 )
+            if f"{quantize_money(eo.forfeited_amount):.2f}" != mo.get("forfeited_amount", "0.00"):
+                diffs.append(
+                    f"Master obligation {eo.obligation_id} forfeited_amount mismatch: "
+                    f"expected {quantize_money(eo.forfeited_amount):.2f}, found {mo.get('forfeited_amount', '0.00')}."
+                )
+            if f"{quantize_money(eo.written_off_amount):.2f}" != mo.get("written_off_amount", "0.00"):
+                diffs.append(
+                    f"Master obligation {eo.obligation_id} written_off_amount mismatch: "
+                    f"expected {quantize_money(eo.written_off_amount):.2f}, found {mo.get('written_off_amount', '0.00')}."
+                )
             if f"{quantize_money(eo.remaining_amount):.2f}" != mo["remaining_amount"]:
                 diffs.append(
                     f"Master obligation {eo.obligation_id} remaining_amount mismatch: "
@@ -735,14 +830,21 @@ def verify_transaction_integrity(
     errors: List[str] = []
     warnings: List[str] = []
     norm_id = normalize_tx_id(tx_id)
-    all_txs = _find_all_committed_transactions(paths, registry)
+    all_txs, scan_errors = scan_all_committed_transactions_detailed(paths, registry)
+    if scan_errors:
+        errors.extend([f"Incomplete canonical scan: {e}" for e in scan_errors])
     entries = all_txs.get(norm_id)
 
     if not entries:
+        not_found_msg = (
+            f"Transaction '{norm_id}' could not be verified because canonical workbook scan was incomplete."
+            if scan_errors
+            else f"Transaction '{norm_id}' not found in any canonical Excel workbook."
+        )
         return {
             "ok": False,
             "tx_id": norm_id,
-            "errors": [f"Transaction '{norm_id}' not found in any canonical Excel workbook."],
+            "errors": errors + [not_found_msg],
             "warnings": [],
         }
 
@@ -827,23 +929,33 @@ def verify_transaction_integrity(
 
         # 5. Verify ALL Excel proof hyperlinks (total row AND every item row) & HTML proof ownership/hashes
         wb_open = __import__("openpyxl").load_workbook(wb_path, data_only=False)
-        sheet_key = sanitize_sheet_title(tx.income_cycle)
-        excel_links: List[str] = []
-        if sheet_key in wb_open.sheetnames:
-            ws = wb_open[sheet_key]
-            from .excel_engine import find_transaction_blocks
+        try:
+            sheet_key = sanitize_sheet_title(tx.income_cycle)
+            excel_links: List[str] = []
+            if sheet_key in wb_open.sheetnames:
+                ws = wb_open[sheet_key]
+                from .excel_engine import find_transaction_blocks
 
-            for blk in find_transaction_blocks(ws):
-                if tx_ids_equivalent(blk["tx_id"], norm_id):
-                    for rr in range(blk["header_row"] + 1, blk["end_row"] + 1):
-                        b_v = str(ws.cell(rr, 2).value or "").strip()
-                        if b_v == "META" or b_v.startswith("OB-") or b_v.startswith("↳"):
-                            break
-                        c10 = ws.cell(rr, 10)
-                        if c10.hyperlink and c10.hyperlink.target:
-                            excel_links.append(c10.hyperlink.target)
+                for blk in find_transaction_blocks(ws):
+                    if tx_ids_equivalent(blk["tx_id"], norm_id):
+                        for rr in range(blk["header_row"] + 1, blk["end_row"] + 1):
+                            b_v = str(ws.cell(rr, 2).value or "").strip()
+                            if b_v == "META" or b_v.startswith("OB-") or b_v.startswith("↳"):
+                                break
+                            c10 = ws.cell(rr, 10)
+                            if c10.hyperlink and c10.hyperlink.target:
+                                excel_links.append(c10.hyperlink.target)
+        finally:
+            wb_open.close()
 
         html_rel = tx.html_proof_relative_path or (json_tx.html_proof_relative_path if json_tx else None)
+        if not html_rel and (
+            tx.evidence
+            or (json_tx is not None and (json_tx.evidence or json_tx.html_proof_sha256))
+        ):
+            errors.append(
+                f"Tx {norm_id} ({acc.display_name}) records evidence but is missing its finalized HTML proof path/hyperlink."
+            )
         if html_rel:
             proof_path = paths.resolve_relative(html_rel)
             # Verify placement inside expected account Transaction Evidence directory
@@ -973,6 +1085,82 @@ def list_pending_checkpoints(paths: ProjectPaths) -> List[Dict[str, Any]]:
     return pending
 
 
+def inspect_unresolved_recovery_state(
+    paths: ProjectPaths,
+    *,
+    ignore_checkpoint_paths: Optional[set[Path]] = None,
+    ignore_cleanup_journal_paths: Optional[set[Path]] = None,
+) -> Dict[str, Any]:
+    """Detect ALL unresolved interruption/recovery states in `Scripts/Z-Temporary/` across:
+    - Pending or corrupted checkpoints (`checkpoint_*.json`: transaction commits, Master sync,
+      account management, bank statements, raw renaming)
+    - Pending or corrupted raw-evidence cleanup journals (`cleanup_journal_*.json`)
+    - Orphaned legacy rollback snapshots (`.rollback_registry_*.xlsx`).
+    """
+    from .evidence_cleanup import list_pending_cleanup_journals
+
+    ignore_cp_res = {p.resolve() for p in (ignore_checkpoint_paths or set())}
+    ignore_cj_res = {p.resolve() for p in (ignore_cleanup_journal_paths or set())}
+
+    pending_checkpoints = [
+        cp
+        for cp in list_pending_checkpoints(paths)
+        if paths.resolve_relative(cp["_checkpoint_file_rel"]).resolve() not in ignore_cp_res
+    ]
+    pending_cleanup_journals = [
+        cj
+        for cj in list_pending_cleanup_journals(paths)
+        if paths.resolve_relative(cj["_journal_rel"]).resolve() not in ignore_cj_res
+    ]
+    orphaned_rollbacks: List[str] = []
+    if paths.temporary_dir.exists():
+        for fp in sorted(paths.temporary_dir.glob(".rollback_registry_*.xlsx")):
+            orphaned_rollbacks.append(paths.to_relative_posix(fp))
+
+    parts: List[str] = []
+    for cp in pending_checkpoints:
+        op = cp.get("operation_type") or "transaction_commit"
+        tid = cp.get("transaction_id") or "?"
+        st = cp.get("stage") or "UNKNOWN"
+        parts.append(f"checkpoint({op}, id={tid}, stage={st}, file={cp['_checkpoint_file_rel']})")
+    for cj in pending_cleanup_journals:
+        tid = cj.get("transaction_id") or "?"
+        st = cj.get("stage") or "UNKNOWN"
+        parts.append(f"cleanup_journal(tx={tid}, stage={st}, file={cj['_journal_rel']})")
+    for orb in orphaned_rollbacks:
+        parts.append(f"orphaned_rollback({orb})")
+
+    return {
+        "has_unresolved": bool(pending_checkpoints or pending_cleanup_journals or orphaned_rollbacks),
+        "pending_checkpoints": pending_checkpoints,
+        "pending_cleanup_journals": pending_cleanup_journals,
+        "orphaned_rollback_files": orphaned_rollbacks,
+        "summary": "; ".join(parts),
+    }
+
+
+def assert_no_unresolved_recovery_state(
+    paths: ProjectPaths,
+    *,
+    operation: str = "financial mutation",
+    ignore_checkpoint_paths: Optional[set[Path]] = None,
+    ignore_cleanup_journal_paths: Optional[set[Path]] = None,
+) -> None:
+    """Block ANY new financial mutation while a prior interruption remains unresolved."""
+    state = inspect_unresolved_recovery_state(
+        paths,
+        ignore_checkpoint_paths=ignore_checkpoint_paths,
+        ignore_cleanup_journal_paths=ignore_cleanup_journal_paths,
+    )
+    if state["has_unresolved"]:
+        raise UnresolvedRecoveryStateError(
+            f"UNRESOLVED RECOVERY STATE: Cannot {operation} while prior interrupted operation(s) "
+            f"remain unresolved: {state['summary']}. "
+            "Run recovery (`Transaction.py --command recover` / `--command resume-cleanup`) first.",
+            recovery_state=state,
+        )
+
+
 def inspect_and_recover_interruption(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -980,28 +1168,36 @@ def inspect_and_recover_interruption(
     *,
     allow_forward_recovery: bool = True,
 ) -> Dict[str, Any]:
-    """Execute Section 28 & Audit Round 2 Section 5/6/8 Interruption Recovery Protocol:
-
-    1. Verify immediately preceding transaction N-1 FIRST.
-    2. If N-1 fails verification, investigate earlier transactions to map the full
-       corrupted sequence AND HALT (`halt_required=True`, `ok=False`).
-    3. Handle standalone `sync_master` checkpoints safely via rollback.
-    4. For transaction commits interrupted AFTER commitment or once irreversible raw
-       evidence deletion has begun:
-       - NEVER roll back financial records while leaving an orphaned HTML proof!
-       - Prefer safe forward-recovery (reconciling approval consumption, Master sync,
-         or resuming cleanup journal, verifying full integrity before removing temp).
-       - If forward recovery is impossible, HALT and preserve every remaining record
-         and recovery artifact!
-    5. For pre-deletion incomplete commits, roll back atomically, verify restored state
-       before deleting temp files, and retire the interrupted Transaction ID permanently!
+    """Execute Section 28 & Audit Round 2/3 Interruption Recovery Protocol consistently across:
+    - Pending transaction commits (verifying immediately preceding Tx N-1 FIRST; halting on any
+      corrupted prior transaction OR unreadable canonical workbook)
+    - Interrupted Master synchronization (`sync_master`)
+    - Interrupted account management (`account_management`)
+    - Interrupted bank statement finalization (`bank_statement`)
+    - Interrupted raw renaming (`raw_rename`)
+    - Interrupted raw-evidence cleanup journals (`cleanup_journal_*.json`).
     """
+    from .evidence_cleanup import (
+        inspect_cleanup_journal_state,
+        list_pending_cleanup_journals,
+        resume_evidence_cleanup,
+    )
+
     with ExecutionLock(paths.temporary_dir, owner_script="recovery.py", wait_timeout=5.0):
         pending = list_pending_checkpoints(paths)
-        if not pending:
+        pending_journals = list_pending_cleanup_journals(paths)
+        orphaned_rollbacks = (
+            [
+                paths.to_relative_posix(fp)
+                for fp in sorted(paths.temporary_dir.glob(".rollback_registry_*.xlsx"))
+            ]
+            if paths.temporary_dir.exists()
+            else []
+        )
+        if not pending and not pending_journals and not orphaned_rollbacks:
             return {"ok": True, "interrupted_found": False, "halt_required": False, "reports": []}
 
-        all_committed = _find_all_committed_transactions(paths, registry)
+        all_committed, scan_errors = scan_all_committed_transactions_detailed(paths, registry)
         committed_nums = sorted(
             (parse_canonical_tx_number(tid), tid)
             for tid in all_committed
@@ -1011,12 +1207,32 @@ def inspect_and_recover_interruption(
         reports: List[Dict[str, Any]] = []
         overall_ok = True
         halt_required = False
+        handled_journal_rels: set[str] = set()
 
         for cp in pending:
             op_type = str(cp.get("operation_type") or "transaction_commit")
             tx_id = str(cp.get("transaction_id") or "")
             stage = str(cp.get("stage") or "UNKNOWN")
             cp_file = paths.resolve_relative(cp["_checkpoint_file_rel"])
+
+            # Corrupted checkpoint JSON -> HALT immediately regardless of filename prefix
+            if stage == "CORRUPTED":
+                overall_ok = False
+                halt_required = True
+                reports.append(
+                    {
+                        "operation_type": op_type,
+                        "interrupted_tx_id": tx_id,
+                        "stage": "CORRUPTED",
+                        "checkpoint_file_rel": cp["_checkpoint_file_rel"],
+                        "recommended_action": (
+                            f"HALT: Corrupted checkpoint file '{cp['_checkpoint_file_rel']}': "
+                            f"{cp.get('error', 'unreadable JSON')}. Manual inspection required."
+                        ),
+                        "action_result": None,
+                    }
+                )
+                continue
 
             # Standalone Master synchronization checkpoint recovery (Section 8)
             if op_type == "sync_master" or cp_file.name.startswith("checkpoint_sync_master_"):
@@ -1038,6 +1254,97 @@ def inspect_and_recover_interruption(
                         "checkpoint_file_rel": cp["_checkpoint_file_rel"],
                         "recommended_action": rec_action,
                         "action_result": act_res,
+                    }
+                )
+                continue
+
+            # Account-management checkpoint recovery (add/close/reactivate/rename account)
+            if op_type == "account_management" or cp_file.name.startswith("checkpoint_account_"):
+                acc_action = str((cp.get("meta") or {}).get("account_action") or "manage")
+                rec_action = (
+                    f"Interrupted account management operation ('{acc_action}', id='{tx_id}') at stage '{stage}'. "
+                    "Safe to roll back Account Registry and any newly provisioned folder/workbook atomically."
+                )
+                act_res = None
+                if auto_rollback_incomplete:
+                    act_res = rollback_from_checkpoint(paths, cp_file)
+                    if not act_res["ok"]:
+                        overall_ok = False
+                        halt_required = True
+                reports.append(
+                    {
+                        "operation_type": "account_management",
+                        "interrupted_tx_id": tx_id,
+                        "account_action": acc_action,
+                        "stage": stage,
+                        "checkpoint_file_rel": cp["_checkpoint_file_rel"],
+                        "recommended_action": rec_action,
+                        "action_result": act_res,
+                    }
+                )
+                continue
+
+            # Bank statement finalization checkpoint recovery
+            if op_type == "bank_statement" or cp_file.name.startswith("checkpoint_bank_statement_"):
+                raw_gone = _has_any_deleted_raw_evidence(paths, cp)
+                act_res = None
+                if raw_gone:
+                    rec_action = (
+                        f"Interrupted bank statement finalization ('{tx_id}') after source removal. "
+                        "Refusing rollback so sole finalized statement copy is preserved; forward-verify instead."
+                    )
+                    if allow_forward_recovery and auto_rollback_incomplete:
+                        from .bank_statements import verify_finalized_bank_statements
+
+                        st_chk = verify_finalized_bank_statements(paths, registry)
+                        if st_chk["ok"]:
+                            session_dir_key = cp.get("session_dir_rel") or cp.get("session_dir")
+                            if session_dir_key:
+                                shutil.rmtree(_resolve_checkpoint_path(paths, session_dir_key), ignore_errors=True)
+                            cp_file.unlink(missing_ok=True)
+                            act_res = {"ok": True, "action": "forward_recovery_bank_statement_verified"}
+                        else:
+                            overall_ok = False
+                            halt_required = True
+                            act_res = {"ok": False, "errors": st_chk["errors"], "recovery_files_retained": True}
+                else:
+                    rec_action = (
+                        f"Interrupted bank statement finalization ('{tx_id}') at stage '{stage}'. "
+                        "Safe to roll back partial destination file and statement registry atomically."
+                    )
+                    if auto_rollback_incomplete:
+                        act_res = rollback_from_checkpoint(paths, cp_file)
+                        if not act_res["ok"]:
+                            overall_ok = False
+                            halt_required = True
+                reports.append(
+                    {
+                        "operation_type": "bank_statement",
+                        "interrupted_tx_id": tx_id,
+                        "stage": stage,
+                        "checkpoint_file_rel": cp["_checkpoint_file_rel"],
+                        "recommended_action": rec_action,
+                        "action_result": act_res,
+                    }
+                )
+                continue
+
+            # If ANY canonical workbook was unreadable during scan, HALT before touching a transaction checkpoint!
+            if scan_errors:
+                overall_ok = False
+                halt_required = True
+                reports.append(
+                    {
+                        "operation_type": op_type,
+                        "interrupted_tx_id": tx_id,
+                        "stage": stage,
+                        "checkpoint_file_rel": cp["_checkpoint_file_rel"],
+                        "scan_errors": list(scan_errors),
+                        "recommended_action": (
+                            f"HALT: Cannot verify preceding transactions before recovering Tx '{tx_id}' "
+                            f"because canonical workbook scan was incomplete: {'; '.join(scan_errors)}"
+                        ),
+                        "action_result": None,
                     }
                 )
                 continue
@@ -1066,6 +1373,12 @@ def inspect_and_recover_interruption(
             deleted_raws = list(cp.get("deleted_raw_files") or [])
             approval_id = (cp.get("meta") or {}).get("commit_approval_id")
 
+            # Find any pending cleanup journals associated with this exact interrupted transaction
+            matching_journals = [
+                pj for pj in pending_journals
+                if pj.get("stage") != "CORRUPTED" and tx_id and tx_ids_equivalent(str(pj.get("transaction_id") or ""), tx_id)
+            ]
+
             recommended_action = ""
             action_result: Optional[Dict[str, Any]] = None
 
@@ -1085,34 +1398,60 @@ def inspect_and_recover_interruption(
                     "finalized HTML proof unconditionally."
                 )
                 if allow_forward_recovery and auto_rollback_incomplete:
-                    if approval_id and tx_check["ok"]:
-                        mark_approval_consumed(paths, approval_id, committed_tx_id=tx_id)
-                    if tx_check["ok"]:
-                        session_dir_key = cp.get("session_dir_rel") or cp.get("session_dir")
-                        if session_dir_key:
-                            shutil.rmtree(_resolve_checkpoint_path(paths, session_dir_key), ignore_errors=True)
-                        cp_file.unlink(missing_ok=True)
-                        action_result = {
-                            "ok": True,
-                            "action": "forward_recovery_completed_preserving_finalized_evidence",
-                            "tx_verified": True,
-                            "approval_replay_blocked": bool(approval_id),
-                        }
-                    else:
-                        # Forward recovery impossible -> HALT and preserve EVERY record & recovery artifact!
+                    cleanup_failed = False
+                    cleanup_errors: List[str] = []
+                    for pj in matching_journals:
+                        jp = paths.resolve_relative(pj["_journal_rel"])
+                        handled_journal_rels.add(pj["_journal_rel"])
+                        try:
+                            resume_evidence_cleanup(paths, registry, jp)
+                        except Exception as exc:
+                            cleanup_failed = True
+                            cleanup_errors.append(str(exc))
+                    if cleanup_failed:
                         overall_ok = False
                         halt_required = True
                         recommended_action = (
-                            f"HALT: Forward recovery impossible for Tx '{tx_id}' after raw evidence "
-                            f"deletion began (errors: {tx_check.get('errors')}). Preserving all remaining "
-                            "records, finalized HTML proof, snapshots, and checkpoint for manual inspection."
+                            f"HALT: Interrupted cleanup journal for Tx '{tx_id}' could not resume safely: "
+                            f"{'; '.join(cleanup_errors)}. Preserving all records & artifacts."
                         )
                         action_result = {
                             "ok": False,
-                            "action": "halted_forward_recovery_impossible",
+                            "action": "halted_cleanup_resume_failed",
                             "recovery_files_retained": True,
-                            "errors": tx_check.get("errors") or [],
+                            "errors": cleanup_errors,
                         }
+                    else:
+                        if matching_journals:
+                            tx_check = verify_transaction_integrity(paths, registry, tx_id, check_master=True)
+                        if approval_id and tx_check["ok"]:
+                            mark_approval_consumed(paths, approval_id, committed_tx_id=tx_id)
+                        if tx_check["ok"]:
+                            session_dir_key = cp.get("session_dir_rel") or cp.get("session_dir")
+                            if session_dir_key:
+                                shutil.rmtree(_resolve_checkpoint_path(paths, session_dir_key), ignore_errors=True)
+                            cp_file.unlink(missing_ok=True)
+                            action_result = {
+                                "ok": True,
+                                "action": "forward_recovery_completed_preserving_finalized_evidence",
+                                "tx_verified": True,
+                                "approval_replay_blocked": bool(approval_id),
+                            }
+                        else:
+                            # Forward recovery impossible -> HALT and preserve EVERY record & recovery artifact!
+                            overall_ok = False
+                            halt_required = True
+                            recommended_action = (
+                                f"HALT: Forward recovery impossible for Tx '{tx_id}' after raw evidence "
+                                f"deletion began (errors: {tx_check.get('errors')}). Preserving all remaining "
+                                "records, finalized HTML proof, snapshots, and checkpoint for manual inspection."
+                            )
+                            action_result = {
+                                "ok": False,
+                                "action": "halted_forward_recovery_impossible",
+                                "recovery_files_retained": True,
+                                "errors": tx_check.get("errors") or [],
+                            }
                 elif not tx_check["ok"]:
                     overall_ok = False
                     halt_required = True
@@ -1186,6 +1525,78 @@ def inspect_and_recover_interruption(
                     "interrupted_tx_integrity": tx_check,
                     "recommended_action": recommended_action,
                     "action_result": action_result,
+                }
+            )
+
+        # Standalone interrupted raw-evidence cleanup journals (consistent recovery handling!)
+        for pj in pending_journals:
+            j_rel = pj["_journal_rel"]
+            if j_rel in handled_journal_rels:
+                continue
+            jp = paths.resolve_relative(j_rel)
+            if pj.get("stage") == "CORRUPTED":
+                overall_ok = False
+                halt_required = True
+                reports.append(
+                    {
+                        "operation_type": "evidence_cleanup",
+                        "interrupted_tx_id": "",
+                        "stage": "CORRUPTED",
+                        "journal_file_rel": j_rel,
+                        "recommended_action": f"HALT: Corrupted evidence cleanup journal '{j_rel}': {pj.get('error')}",
+                        "action_result": None,
+                    }
+                )
+                continue
+
+            j_state = inspect_cleanup_journal_state(paths, registry, jp)
+            act_res = None
+            if not j_state["can_resume_safely"]:
+                overall_ok = False
+                halt_required = True
+                rec_action = (
+                    f"HALT: Interrupted evidence cleanup for Tx '{j_state['transaction_id']}' cannot resume "
+                    f"safely ({'; '.join(j_state['reasons'])}). Preserving journal, HTML proof, and raw files."
+                )
+            else:
+                rec_action = (
+                    f"Interrupted evidence cleanup for Tx '{j_state['transaction_id']}' ({j_state['account_id']}) "
+                    f"at stage '{j_state['stage']}'. Safe to resume idempotently without recommitting."
+                )
+                if allow_forward_recovery and auto_rollback_incomplete:
+                    try:
+                        act_res = resume_evidence_cleanup(paths, registry, jp)
+                    except Exception as exc:
+                        overall_ok = False
+                        halt_required = True
+                        act_res = {"ok": False, "error": str(exc), "recovery_files_retained": True}
+            reports.append(
+                {
+                    "operation_type": "evidence_cleanup",
+                    "interrupted_tx_id": j_state["transaction_id"],
+                    "account_id": j_state["account_id"],
+                    "stage": j_state["stage"],
+                    "journal_file_rel": j_rel,
+                    "cleanup_state": j_state,
+                    "recommended_action": rec_action,
+                    "action_result": act_res,
+                }
+            )
+
+        for orb in orphaned_rollbacks:
+            overall_ok = False
+            halt_required = True
+            reports.append(
+                {
+                    "operation_type": "orphaned_rollback",
+                    "interrupted_tx_id": "",
+                    "stage": "ORPHANED",
+                    "checkpoint_file_rel": orb,
+                    "recommended_action": (
+                        f"HALT: Orphaned registry rollback file '{orb}' found in Z-Temporary. "
+                        "Inspect Account Registry.xlsx consistency and remove the orphaned file manually before continuing."
+                    ),
+                    "action_result": None,
                 }
             )
 

@@ -277,8 +277,14 @@ class ObligationRecord:
             return f"RESOLVED — {self.counterparty} ({amt_str})."
 
         if self.status == "PARTIALLY RESOLVED":
+            extras: List[str] = []
+            if self.forfeited_amount > ZERO:
+                extras.append(f"forfeited: {quantize_money(self.forfeited_amount):.2f} {self.currency}")
+            if self.written_off_amount > ZERO:
+                extras.append(f"written off: {quantize_money(self.written_off_amount):.2f} {self.currency}")
+            extra_str = f" ({', '.join(extras)})" if extras else ""
             return (
-                f"PARTIALLY RESOLVED — {self.counterparty}: {set_str} settled of {amt_str}; "
+                f"PARTIALLY RESOLVED — {self.counterparty}: {set_str} settled of {amt_str}{extra_str}; "
                 f"{rem_str} remaining."
             )
 

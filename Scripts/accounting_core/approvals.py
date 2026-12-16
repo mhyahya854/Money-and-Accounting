@@ -418,7 +418,7 @@ def record_owner_commit_approval(
     return approval
 
 
-def _invalidate_approval_file(paths: ProjectPaths, approval_id: str, reason: str) -> None:
+def _invalidate_approval_file(paths: ProjectPaths, approval_id: str, reason: str) -> Optional[str]:
     target = approval_file_path(paths, approval_id)
     if target.exists():
         try:
@@ -427,8 +427,9 @@ def _invalidate_approval_file(paths: ProjectPaths, approval_id: str, reason: str
             data["invalidation_reason"] = reason
             data["invalidated_at"] = datetime.now().isoformat(timespec="seconds")
             atomic_write_text(target, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        except Exception as exc:
+            return f"Warning: could not persist invalidation to '{target.name}': {exc}"
+    return None
 
 
 def verify_commit_approval(
@@ -529,9 +530,10 @@ def verify_commit_approval(
                     "Canonical account balances, workbook state, target obligations, or active income "
                     "cycle changed since owner preview/approval."
                 )
-                _invalidate_approval_file(paths, approval_id, reason)
+                inv_warn = _invalidate_approval_file(paths, approval_id, reason)
+                suffix = f" ({inv_warn})" if inv_warn else ""
                 raise PermissionError(
-                    f"APPROVAL INVALIDATED: {reason} Regenerate preview and obtain fresh owner approval."
+                    f"APPROVAL INVALIDATED: {reason} Regenerate preview and obtain fresh owner approval.{suffix}"
                 )
 
     # Also verify raw payload dict when provided (CLI pre-check & backwards compatibility)

@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import openpyxl
 
-from .approvals import mark_approval_consumed, verify_master_overwrite_approval
+from .approvals import approval_file_path, mark_approval_consumed, verify_master_overwrite_approval
 from .excel_engine import (
     atomic_save_workbook,
     compute_workbook_financial_digest,
@@ -51,7 +51,7 @@ from .locking import ExecutionLock
 from .models import TransactionRecord
 from .numbering import normalize_tx_id, parse_canonical_tx_number
 from .paths import ProjectPaths
-from .recovery import TemporaryRollbackSession
+from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
 from .registry import AccountRegistry
 from .transfers import validate_and_consolidate_same_id_legs
 from .travel import _resolve_verified_utc
@@ -181,6 +181,13 @@ def synchronize_master_workbook(
     canonical account Excel workbooks.
     """
     with ExecutionLock(paths.temporary_dir, owner_script="sync_master.py", wait_timeout=5.0):
+        assert_no_unresolved_recovery_state(
+            paths,
+            operation=f"synchronize Master {year}",
+            ignore_checkpoint_paths=(
+                {active_session.checkpoint_path} if active_session is not None else None
+            ),
+        )
         master_path = paths.master_workbook(year)
         stored_hashes = registry.get_master_sync_hashes()
         expected_hash = stored_hashes.get(str(year))
@@ -350,6 +357,8 @@ def synchronize_master_workbook(
                 # Snapshot EVERY file about to be modified BEFORE mutating anything!
                 session.snapshot_existing_file(paths.account_registry)
                 session.snapshot_existing_file(master_path)
+                if verified_master_approval is not None and master_overwrite_approval_id:
+                    session.snapshot_existing_file(approval_file_path(paths, master_overwrite_approval_id))
                 for ev_dir, r_tx, target_jp in pending_json_writes:
                     existing_jp = find_json_for_tx_id(ev_dir, r_tx.transaction_id)
                     if existing_jp is not None and existing_jp.exists():

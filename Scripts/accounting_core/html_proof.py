@@ -70,22 +70,28 @@ def _render_pdf_preview_pngs(
     previews: List[str] = []
     try:
         import pymupdf as fitz
-
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        try:
-            total_pages = len(doc)
-            limit = total_pages if max_pages is None else min(total_pages, max_pages)
-            for idx in range(limit):
-                page = doc[idx]
-                pix = page.get_pixmap(dpi=130)
-                png_bytes = pix.tobytes("png")
-                previews.append(base64.b64encode(png_bytes).decode("ascii"))
-            skipped = max(0, total_pages - limit)
-            return previews, total_pages, skipped
-        finally:
-            doc.close()
-    except Exception:
+    except ImportError:
         return [], 0, 0
+
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as exc:
+        raise ValueError(f"Corrupted or unreadable PDF cannot be packaged into HTML proof: {exc}") from exc
+
+    try:
+        total_pages = len(doc)
+        if total_pages == 0:
+            raise ValueError("PDF evidence contains 0 pages and cannot be packaged into HTML proof.")
+        limit = total_pages if max_pages is None else min(total_pages, max_pages)
+        for idx in range(limit):
+            page = doc[idx]
+            pix = page.get_pixmap(dpi=130)
+            png_bytes = pix.tobytes("png")
+            previews.append(base64.b64encode(png_bytes).decode("ascii"))
+        skipped = max(0, total_pages - limit)
+        return previews, total_pages, skipped
+    finally:
+        doc.close()
 
 
 def _section_heading(evidence_type: str) -> str:
@@ -469,18 +475,17 @@ def verify_html_proof(
             f"actual {actual_html_sha}."
         )
 
-    content = html_path.read_text(encoding="utf-8")
-    if EXTERNAL_URL_RE.search(content):
-        errors.append("HTML proof contains external HTTP/HTTPS resource links (violates offline rule).")
-
     manifest: Optional[Dict[str, Any]] = None
     try:
+        content = html_path.read_text(encoding="utf-8")
+        if EXTERNAL_URL_RE.search(content):
+            errors.append("HTML proof contains external HTTP/HTTPS resource links (violates offline rule).")
         manifest = read_html_proof_manifest(html_path)
         extracted = extract_embedded_files(html_path)
     except Exception as exc:
         return {
             "ok": False,
-            "errors": errors + [f"Failed to extract embedded files: {exc}"],
+            "errors": errors + [f"Failed to read or extract embedded files from HTML proof: {exc}"],
             "html_sha256": actual_html_sha,
             "file_count": 0,
         }

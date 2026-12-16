@@ -1897,8 +1897,23 @@ def parse_canonical_workbook(
                 sum_rep = sum((s.amount for s in settlements_list), ZERO)
                 settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_rep)
                 extra_loss = max(ZERO, quantize_money(settled_tot_d - sum_rep))
-                forf_amt = extra_loss if status == "FORFEITED" else ZERO
-                wo_amt = extra_loss if status == "WRITTEN OFF" else ZERO
+                if status == "FORFEITED":
+                    forf_amt = extra_loss
+                    wo_amt = ZERO
+                elif status == "WRITTEN OFF":
+                    forf_amt = ZERO
+                    wo_amt = extra_loss
+                elif extra_loss > ZERO:
+                    # Preserve partial forfeiture or partial write-off on PARTIALLY RESOLVED obligations
+                    if "forfeit" in summary_txt.lower() or ob_type.startswith("deposit_"):
+                        forf_amt = extra_loss
+                        wo_amt = ZERO
+                    else:
+                        forf_amt = ZERO
+                        wo_amt = extra_loss
+                else:
+                    forf_amt = ZERO
+                    wo_amt = ZERO
 
                 ob_rec = ObligationRecord(
                     obligation_id=ob_id,
@@ -2205,6 +2220,7 @@ def parse_master_workbook(
                     counterparty = m_type.group(1).strip()
                     ob_type = m_type.group(2).strip()
                 status = str(ws.cell(ob_r, 4).value or "").strip()
+                summary_txt = str(ws.cell(ob_r, 5).value or "").strip()
                 orig_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{ob_r}") or ZERO)
                 rem_v = quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}") or ZERO)
                 set_v = quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}") or ZERO)
@@ -2219,6 +2235,26 @@ def parse_master_workbook(
                     s_amt = quantize_money(evaluator.get_cell_value(sheet_name, f"I{sr}") or ZERO)
                     settlements_list.append({"settlement_tx_id": s_tx_id, "amount": str(s_amt)})
                     sr += 1
+                sum_rep = quantize_money(
+                    sum((quantize_money(s["amount"]) for s in settlements_list), ZERO)
+                )
+                extra_loss = max(ZERO, quantize_money(set_v - sum_rep))
+                if status == "FORFEITED":
+                    forf_amt = extra_loss
+                    wo_amt = ZERO
+                elif status == "WRITTEN OFF":
+                    forf_amt = ZERO
+                    wo_amt = extra_loss
+                elif extra_loss > ZERO:
+                    if "forfeit" in summary_txt.lower() or ob_type.startswith("deposit_"):
+                        forf_amt = extra_loss
+                        wo_amt = ZERO
+                    else:
+                        forf_amt = ZERO
+                        wo_amt = extra_loss
+                else:
+                    forf_amt = ZERO
+                    wo_amt = ZERO
                 obligations.append(
                     {
                         "obligation_id": ob_id,
@@ -2226,7 +2262,10 @@ def parse_master_workbook(
                         "counterparty": counterparty,
                         "status": status,
                         "original_amount": str(orig_v),
-                        "settled_amount": str(set_v),
+                        "settled_amount": str(sum_rep),
+                        "forfeited_amount": str(forf_amt),
+                        "written_off_amount": str(wo_amt),
+                        "total_resolved_amount": str(set_v),
                         "remaining_amount": str(rem_v),
                         "settlements": settlements_list,
                     }
@@ -2518,11 +2557,8 @@ def compute_workbook_financial_digest(workbook_path: Path) -> str:
                     v_norm = v
                 eval_v = None
                 if isinstance(v, str) and v.startswith("="):
-                    try:
-                        ev = evaluator.get_cell_value(sheet_name, cell.coordinate)
-                        eval_v = str(ev) if ev is not None else None
-                    except Exception:
-                        eval_v = "ERR"
+                    ev = evaluator.get_cell_value(sheet_name, cell.coordinate)
+                    eval_v = str(ev) if ev is not None else None
                 if v_norm is not None or link is not None:
                     non_empty = True
                 row_vals.append([v_norm, eval_v, link, cell.number_format if v_norm is not None else None])

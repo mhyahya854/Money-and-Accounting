@@ -547,9 +547,15 @@ def merge_and_sync_json_from_excel(
     else:
         # JSON missing or corrupted: try recovering evidence hashes from linked HTML proof if one exists
         recovered_from_html = False
+        html_proof_error: Optional[str] = None
         if excel_tx.html_proof_relative_path:
             hp = paths.resolve_relative(excel_tx.html_proof_relative_path)
-            if hp.exists():
+            if not hp.exists():
+                html_proof_error = (
+                    f"Linked finalized HTML proof is missing: '{excel_tx.html_proof_relative_path}'."
+                )
+                report["discrepancies"].append(html_proof_error)
+            else:
                 try:
                     excel_tx.html_proof_sha256 = sha256_file(hp)
                     extracted = extract_embedded_files(hp)
@@ -567,8 +573,14 @@ def merge_and_sync_json_from_excel(
                         for e in extracted
                     ]
                     recovered_from_html = True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    html_proof_error = (
+                        f"Linked finalized HTML proof '{excel_tx.html_proof_relative_path}' is "
+                        f"corrupted/unreadable: {type(exc).__name__}: {exc}"
+                    )
+                    report["discrepancies"].append(html_proof_error)
+        if html_proof_error:
+            report["html_proof_error"] = html_proof_error
 
         excel_tx.ocr_verification = {
             "status": "unavailable — JSON sidecar reconstructed from canonical Excel",

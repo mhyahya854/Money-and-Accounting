@@ -25,9 +25,11 @@ from typing import Any, Dict, List, Optional
 from .constants import SUPPORTED_RAW_EXTENSIONS
 from .html_proof import sha256_file
 from .json_records import atomic_write_text
+from .locking import ExecutionLock
 from .ocr_engine import OCRRawResult, parse_evidence_text
 from .paths import ProjectPaths
-from .registry import AccountRegistry
+from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
+from .registry import AccountRegistry, CanonicalIntegrityError
 
 STATEMENT_REGISTRY_FILENAME = ".statement_registry.json"
 
@@ -100,11 +102,15 @@ def _load_statement_registry(account_folder: Path) -> Dict[str, Any]:
         return {"statements": []}
     try:
         data = json.loads(reg_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("statements"), list):
-            return data
-    except Exception:
-        pass
-    return {"statements": []}
+    except Exception as exc:
+        raise CanonicalIntegrityError(
+            f"Corrupted bank statement registry '{reg_path}': {type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("statements"), list):
+        raise CanonicalIntegrityError(
+            f"Malformed bank statement registry '{reg_path}': expected JSON object with 'statements' list."
+        )
+    return data
 
 
 def _save_statement_registry(account_folder: Path, data: Dict[str, Any]) -> None:
@@ -298,7 +304,6 @@ def finalize_bank_statement(
     acc = registry.get_account(inspection.account_id)
     assert acc is not None
     dest_dir = paths.account_statements_dir(acc.relative_folder, chosen_year)
-    dest_dir.mkdir(parents=True, exist_ok=True)
 
     ext = inspection.source_path.suffix.lower()
     if destination_filename:
@@ -310,45 +315,79 @@ def finalize_bank_statement(
             f"{inspection.period_start.isoformat()}_to_{inspection.period_end.isoformat()}{ext}"
         )
 
-    dest_path = dest_dir / fname
-    if dest_path.exists():
-        raise FileExistsError(
-            f"IMMUTABILITY VIOLATION: Bank statement already exists at '{dest_path}'. "
-            "Never silently overwrite finalized bank statements."
+    with ExecutionLock(paths.temporary_dir, owner_script="bank_statements.py", wait_timeout=5.0):
+        assert_no_unresolved_recovery_state(
+            paths, operation=f"finalize bank statement '{fname}' for {acc.account_id}"
         )
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / fname
+        if dest_path.exists():
+            raise FileExistsError(
+                f"IMMUTABILITY VIOLATION: Bank statement already exists at '{dest_path}'. "
+                "Never silently overwrite finalized bank statements."
+            )
 
-    # Copy first -> verify SHA-256 -> register -> remove raw source cleanly
-    shutil.copy2(inspection.source_path, dest_path)
-    final_sha = sha256_file(dest_path)
-    if final_sha != inspection.sha256:
-        dest_path.unlink(missing_ok=True)
-        raise RuntimeError("SHA-256 verification failed after copying bank statement.")
+        acc_dir = paths.account_folder(acc.relative_folder)
+        reg_path = acc_dir / STATEMENT_REGISTRY_FILENAME
+        stmt_reg = _load_statement_registry(acc_dir)
 
-    acc_dir = paths.account_folder(acc.relative_folder)
-    stmt_reg = _load_statement_registry(acc_dir)
-    entry = {
-        "account_id": acc.account_id,
-        "institution": acc.institution,
-        "original_filename": inspection.source_path.name,
-        "finalized_filename": fname,
-        "relative_path": paths.to_relative_posix(dest_path),
-        "primary_year": chosen_year,
-        "covered_years": list(inspection.covered_years),
-        "spans_multiple_years": inspection.spans_multiple_years,
-        "period_start": inspection.period_start.isoformat(),
-        "period_end": inspection.period_end.isoformat(),
-        "total_pages": inspection.total_pages,
-        "sha256": final_sha,
-        "finalized_at": datetime.now().isoformat(timespec="seconds"),
-        "immutable": True,
-    }
-    stmt_reg["statements"].append(entry)
-    _save_statement_registry(acc_dir, stmt_reg)
+        session = TemporaryRollbackSession(
+            paths,
+            tx_id=f"STMT_{acc.account_id}_{chosen_year}",
+            account_id=acc.account_id,
+            checkpoint_filename=f"checkpoint_bank_statement_{acc.account_id}_{chosen_year}.json",
+            session_prefix=f"bank_stmt_{acc.account_id}_{chosen_year}",
+        )
+        session.operation_type = "bank_statement"
+        session.start(
+            extra_meta={
+                "account_id": acc.account_id,
+                "primary_year": chosen_year,
+                "raw_files_rel": [paths.to_relative_posix(inspection.source_path)],
+            }
+        )
+        try:
+            session.snapshot_existing_file(reg_path)
+            session.register_planned_created_file(dest_path)
+            session.update_stage("STAGED")
 
-    # Delete source from Z-Raw only after immutable destination + registry verified
-    inspection.source_path.unlink()
+            # Copy first -> verify SHA-256 -> register -> remove raw source cleanly
+            shutil.copy2(inspection.source_path, dest_path)
+            final_sha = sha256_file(dest_path)
+            if final_sha != inspection.sha256:
+                raise RuntimeError("SHA-256 verification failed after copying bank statement.")
 
-    return {"ok": True, "statement": entry}
+            entry = {
+                "account_id": acc.account_id,
+                "institution": acc.institution,
+                "original_filename": inspection.source_path.name,
+                "finalized_filename": fname,
+                "relative_path": paths.to_relative_posix(dest_path),
+                "primary_year": chosen_year,
+                "covered_years": list(inspection.covered_years),
+                "spans_multiple_years": inspection.spans_multiple_years,
+                "period_start": inspection.period_start.isoformat(),
+                "period_end": inspection.period_end.isoformat(),
+                "total_pages": inspection.total_pages,
+                "sha256": final_sha,
+                "finalized_at": datetime.now().isoformat(timespec="seconds"),
+                "immutable": True,
+            }
+            stmt_reg["statements"].append(entry)
+            _save_statement_registry(acc_dir, stmt_reg)
+            session.update_stage("DELETING_RAW")
+
+            # Delete source from Z-Raw only after immutable destination + registry verified
+            inspection.source_path.unlink()
+            session.record_deleted_raw_file(paths.to_relative_posix(inspection.source_path))
+            session.update_stage("COMPLETED")
+            session.cleanup()
+            return {"ok": True, "statement": entry}
+        except InterruptedError:
+            raise
+        except Exception:
+            session.rollback()
+            raise
 
 
 def verify_finalized_bank_statements(
@@ -359,7 +398,11 @@ def verify_finalized_bank_statements(
     checked = 0
     for acc in registry.list_accounts(include_closed=True):
         acc_dir = paths.account_folder(acc.relative_folder)
-        stmt_reg = _load_statement_registry(acc_dir)
+        try:
+            stmt_reg = _load_statement_registry(acc_dir)
+        except CanonicalIntegrityError as exc:
+            errors.append(str(exc))
+            continue
         for rec in stmt_reg["statements"]:
             checked += 1
             rel = rec.get("relative_path")
