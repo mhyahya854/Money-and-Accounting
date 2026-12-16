@@ -6,7 +6,7 @@ import re
 from datetime import date, time
 from typing import Dict, List, Optional, Tuple
 
-from .constants import CANONICAL_START_DATE, EVIDENCE_TYPES
+from .constants import EVIDENCE_TYPES
 from .models import TransactionItem
 
 # Approved universal evidence filename pattern:
@@ -19,10 +19,6 @@ EVIDENCE_FILENAME_RE = re.compile(
     r"(?P<seq>\d{2})-"
     r"(?P<ev_type>[A-Za-z0-9]+)"
     r"(?P<ext>\.[A-Za-z0-9]+)$"
-)
-
-PROOF_BASE_RE = re.compile(
-    r"^(?P<tx_id>[A-Za-z0-9\-]+)_(?P<date>\d{4}-\d{2}-\d{2})_(?P<time>\d{6})_Transaction(?P<tx_id_repeat>[A-Za-z0-9\-]+)$"
 )
 
 
@@ -67,11 +63,6 @@ def tx_ids_equivalent(a: str, b: str) -> bool:
 def is_retired_reservation_status(status: str) -> bool:
     """Return True if a reservation status marks the transaction ID permanently retired."""
     return "RETIRED" in str(status or "").strip().upper()
-
-
-def is_canonical_date(tx_date: date) -> bool:
-    """Return True if local date is on or after 21 December 2026 inclusive."""
-    return tx_date >= CANONICAL_START_DATE
 
 
 def assign_item_ids(tx_id: str, items: List[TransactionItem]) -> List[TransactionItem]:

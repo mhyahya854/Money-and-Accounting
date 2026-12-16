@@ -6,7 +6,7 @@ Never uses IEEE-754 binary floats for accounting calculations.
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 TWO_PLACES = Decimal("0.01")
 ZERO = Decimal("0.00")
@@ -127,11 +127,3 @@ def compute_tax_exclusive(
     rate = to_decimal(tax_rate_percent) / Decimal("100")
     tax_amt = quantize_money(base * rate)
     return tax_amt, quantize_money(base + tax_amt)
-
-
-def sum_money(values: Iterable[Optional[Decimal | str | int | float]]) -> Decimal:
-    total = ZERO
-    for v in values:
-        if v is not None and v != "":
-            total += quantize_money(v)
-    return quantize_money(total)

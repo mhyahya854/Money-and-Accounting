@@ -25,7 +25,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .constants import EVIDENCE_TYPES
 from .numbering import evidence_sort_key, parse_evidence_filename
 from .ocr_engine import OCRRawResult, ParsedEvidenceInfo
 

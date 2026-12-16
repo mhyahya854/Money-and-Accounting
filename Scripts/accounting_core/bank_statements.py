@@ -14,7 +14,6 @@ Audit Round 1 fix (Section 9 — Bank Statements):
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 from dataclasses import dataclass, field
@@ -24,10 +23,9 @@ from typing import Any, Dict, List, Optional
 
 from .constants import SUPPORTED_RAW_EXTENSIONS
 from .html_proof import sha256_file
-from .json_records import atomic_write_text
 from .locking import ExecutionLock
 from .ocr_engine import OCRRawResult, parse_evidence_text
-from .paths import ProjectPaths
+from .paths import ProjectPaths, atomic_write_json
 from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
 from .registry import AccountRegistry, CanonicalIntegrityError
 
@@ -114,8 +112,7 @@ def _load_statement_registry(account_folder: Path) -> Dict[str, Any]:
 
 
 def _save_statement_registry(account_folder: Path, data: Dict[str, Any]) -> None:
-    reg_path = account_folder / STATEMENT_REGISTRY_FILENAME
-    atomic_write_text(reg_path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_json(account_folder / STATEMENT_REGISTRY_FILENAME, data)
 
 
 def _check_file_integrity(file_path: Path) -> tuple[bool, int, Optional[str]]:

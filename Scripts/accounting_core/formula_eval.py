@@ -22,7 +22,7 @@ import tempfile
 from dataclasses import dataclass, field
 from decimal import Decimal, DivisionByZero, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import openpyxl
 from openpyxl.utils import column_index_from_string, get_column_letter
@@ -413,17 +413,28 @@ def _get_isolated_libreoffice_profile() -> Path:
 
 
 def validate_workbook_formulas(
-    workbook_path: Path, use_libreoffice_if_available: bool = True
+    workbook_path: Path,
+    use_libreoffice_if_available: bool = True,
+    *,
+    pre_evaluated: Optional[FormulaValidationResult] = None,
 ) -> FormulaValidationResult:
     """Validate all formulas in an `.xlsx` file using deterministic Decimal evaluation,
     plus headless LibreOffice recalculation cross-check when `soffice` is available.
     """
-    wb = openpyxl.load_workbook(workbook_path, data_only=False)
-    try:
-        evaluator = WorkbookFormulaEvaluator(wb)
-        result = evaluator.evaluate_all()
-    finally:
-        wb.close()
+    if pre_evaluated is not None:
+        result = FormulaValidationResult(
+            ok=pre_evaluated.ok,
+            formula_count=pre_evaluated.formula_count,
+            evaluated_values=dict(pre_evaluated.evaluated_values),
+            errors=list(pre_evaluated.errors),
+        )
+    else:
+        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        try:
+            evaluator = WorkbookFormulaEvaluator(wb)
+            result = evaluator.evaluate_all()
+        finally:
+            wb.close()
 
     soffice = find_libreoffice() if use_libreoffice_if_available else None
     result.libreoffice_path = soffice

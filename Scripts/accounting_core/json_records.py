@@ -13,8 +13,6 @@ Audit Round 1 updates (Section 2 & 8):
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,139 +26,8 @@ from .models import (
     TransactionRecord,
 )
 from .money import ZERO, money_str, quantize_money, to_decimal
-from .numbering import build_transaction_artifact_stem
-from .paths import ProjectPaths
-
-
-def atomic_write_text(target_path: Path, content: str) -> None:
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target_path.name}.", suffix=".tmp", dir=str(target_path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, str(target_path))
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def create_transaction_json_template(target_path: Path) -> Path:
-    template = {
-        "schema_version": SCHEMA_VERSION,
-        "transaction_id": "01",
-        "account_id": "A006",
-        "account_display_name": "Maybank",
-        "transaction_type": "purchase",
-        "flow_direction": "outgoing",
-        "is_canonical": True,
-        "income_cycle": "[Confirmed Income Cycle]",
-        "title": "[Transaction Title]",
-        "summary_description": "[Transaction Summary Description]",
-        "primary_category": "Basic Needs",
-        "primary_subcategory": "Groceries",
-        "timestamps": {
-            "local_date": "2026-12-26",
-            "local_time": "16:30:00",
-            "local_timezone": None,
-            "utc_offset": None,
-            "bank_timestamp": None,
-            "bank_timezone": None,
-        },
-        "location": {
-            "country": "Malaysia",
-            "gps_coordinates": None,
-            "location_name": None,
-        },
-        "merchant": None,
-        "references": {
-            "receipt_number": None,
-            "bank_reference": None,
-        },
-        "currency": "MYR",
-        "foreign_currency": {
-            "purchase_currency": None,
-            "purchase_amount": None,
-            "exchange_rate": None,
-        },
-        "amounts": {
-            "receipt_subtotal": None,
-            "receipt_tax_total": None,
-            "receipt_final_total": None,
-            "receipt_discount_total": "0.00",
-            "receipt_service_charge": "0.00",
-            "receipt_rounding_adjustment": "0.00",
-            "verified_total": "0.00",
-            "bank_deduction": None,
-        },
-        "balances": {
-            "balance_before": "0.00",
-            "balance_after": "0.00",
-        },
-        "transfer": {
-            "counterparty_account_id": None,
-            "counterparty_account_display": None,
-            "counterparty_currency": None,
-            "counterparty_amount": None,
-            "canonical_evidence_account_id": None,
-        },
-        "items": [
-            {
-                "item_id": "01.01",
-                "description": "[Product Name, Brand, Size]",
-                "brand": None,
-                "size": None,
-                "category": "Basic Needs",
-                "subcategory": "Groceries",
-                "pre_tax_price": "0.00",
-                "tax_amount": None,
-                "tax_rate_percent": None,
-                "tax_mode": "unknown",
-                "discount_amount": "0.00",
-                "service_charge_amount": "0.00",
-                "final_price": "0.00",
-                "original_currency": None,
-                "original_amount": None,
-                "running_balance": "0.00",
-                "note": None,
-            }
-        ],
-        "related_transaction_ids": [],
-        "obligations": [],
-        "evidence": {
-            "html_proof_relative_path": None,
-            "html_proof_sha256": None,
-            "files": [],
-        },
-        "ocr_verification": {
-            "raw_ocr_engine": None,
-            "advanced_ocr_engine": None,
-            "verified_by_owner": False,
-            "raw_ocr_outputs": [],
-        },
-        "owner_approval": {
-            "commit_approved": False,
-            "commit_approved_at": None,
-            "commit_approval_id": None,
-            "raw_deletion_approved": False,
-            "raw_deletion_approved_at": None,
-            "raw_deletion_approval_id": None,
-            "operator_mode": "manual",
-        },
-        "metadata_provenance": {
-            "source": "canonical_excel",
-            "evidence_metadata_available": False,
-            "ocr_metadata_available": False,
-        },
-    }
-    atomic_write_text(target_path, json.dumps(template, indent=2, ensure_ascii=False) + "\n")
-    return target_path
+from .numbering import build_transaction_artifact_stem, tx_ids_equivalent
+from .paths import ProjectPaths, atomic_write_json, atomic_write_text
 
 
 def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
@@ -363,22 +230,13 @@ def transaction_json_path(evidence_dir: Path, tx: TransactionRecord) -> Path:
 def write_transaction_json(evidence_dir: Path, tx: TransactionRecord) -> Path:
     evidence_dir.mkdir(parents=True, exist_ok=True)
     target = transaction_json_path(evidence_dir, tx)
-    payload = serialize_transaction(tx)
-    atomic_write_text(target, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_json(target, serialize_transaction(tx))
     return target
 
 
 def read_transaction_json(json_path: Path) -> TransactionRecord:
     data = json.loads(json_path.read_text(encoding="utf-8"))
     return deserialize_transaction(data)
-
-
-def list_account_transaction_jsons(evidence_dir: Path) -> List[Path]:
-    if not evidence_dir.exists():
-        return []
-    return sorted(
-        p for p in evidence_dir.glob("*.json") if not p.name.startswith(".")
-    )
 
 
 def find_json_for_tx_id(evidence_dir: Path, tx_id: str) -> Optional[Path]:
@@ -393,40 +251,86 @@ def find_json_for_tx_id(evidence_dir: Path, tx_id: str) -> Optional[Path]:
     return None
 
 
-def _compare_excel_vs_json_financials(
-    excel_tx: TransactionRecord, json_tx: TransactionRecord
+def compare_excel_vs_json(
+    excel_tx: TransactionRecord, json_tx: TransactionRecord, *, full: bool = False
 ) -> List[str]:
-    """Compare every financial field between canonical Excel and JSON sidecar."""
+    """Compare canonical Excel transaction record against its derived JSON sidecar.
+
+    When `full=True`, also verifies identity, time, receipt/bank META totals,
+    counterparty link, HTML proof link, item IDs/running balances, and settlement lists.
+    """
     diffs: List[str] = []
-    if quantize_money(excel_tx.verified_total) != quantize_money(json_tx.verified_total):
-        diffs.append(
-            f"verified_total: Excel={quantize_money(excel_tx.verified_total):.2f} vs JSON={quantize_money(json_tx.verified_total):.2f}"
-        )
-    if quantize_money(excel_tx.balance_before) != quantize_money(json_tx.balance_before):
-        diffs.append(
-            f"balance_before: Excel={quantize_money(excel_tx.balance_before):.2f} vs JSON={quantize_money(json_tx.balance_before):.2f}"
-        )
-    if quantize_money(excel_tx.balance_after) != quantize_money(json_tx.balance_after):
-        diffs.append(
-            f"balance_after: Excel={quantize_money(excel_tx.balance_after):.2f} vs JSON={quantize_money(json_tx.balance_after):.2f}"
-        )
+    if full:
+        if not tx_ids_equivalent(excel_tx.transaction_id, json_tx.transaction_id):
+            diffs.append(f"transaction_id: Excel={excel_tx.transaction_id} vs JSON={json_tx.transaction_id}")
+        if excel_tx.account_id != json_tx.account_id:
+            diffs.append(f"account_id: Excel={excel_tx.account_id} vs JSON={json_tx.account_id}")
+        if excel_tx.currency.upper() != json_tx.currency.upper():
+            diffs.append(f"currency: Excel={excel_tx.currency} vs JSON={json_tx.currency}")
+
+    for field_name in ("verified_total", "balance_before", "balance_after"):
+        ev = quantize_money(getattr(excel_tx, field_name))
+        jv = quantize_money(getattr(json_tx, field_name))
+        if ev != jv:
+            diffs.append(f"{field_name}: Excel={ev:.2f} vs JSON={jv:.2f}")
+
     if excel_tx.local_date != json_tx.local_date:
         diffs.append(f"local_date: Excel={excel_tx.local_date} vs JSON={json_tx.local_date}")
+    if full and excel_tx.local_time.replace(second=0) != json_tx.local_time.replace(second=0):
+        diffs.append(f"local_time: Excel={excel_tx.local_time} vs JSON={json_tx.local_time}")
     if excel_tx.country != json_tx.country:
         diffs.append(f"country: Excel={excel_tx.country!r} vs JSON={json_tx.country!r}")
     if excel_tx.flow_direction != json_tx.flow_direction:
         diffs.append(f"flow_direction: Excel={excel_tx.flow_direction!r} vs JSON={json_tx.flow_direction!r}")
+    if excel_tx.primary_category != json_tx.primary_category or excel_tx.primary_subcategory != json_tx.primary_subcategory:
+        label = "primary_category" if full else "primary_classification"
+        diffs.append(
+            f"{label}: Excel=({excel_tx.primary_category}/{excel_tx.primary_subcategory}) "
+            f"vs JSON=({json_tx.primary_category}/{json_tx.primary_subcategory})"
+        )
+
+    if full:
+        for field_name in ("receipt_subtotal", "receipt_tax_total", "receipt_final_total", "bank_deduction"):
+            ev = getattr(excel_tx, field_name)
+            jv = getattr(json_tx, field_name)
+            if ev is not None and (jv is None or quantize_money(ev) != quantize_money(jv)):
+                diffs.append(f"{field_name}: Excel={ev} vs JSON={jv}")
+
     if sorted(set(excel_tx.related_transaction_ids)) != sorted(set(json_tx.related_transaction_ids)):
         diffs.append(
             f"related_transaction_ids: Excel={excel_tx.related_transaction_ids} vs JSON={json_tx.related_transaction_ids}"
         )
+    if full:
+        if (excel_tx.counterparty_account_id or None) != (json_tx.counterparty_account_id or None):
+            diffs.append(
+                f"counterparty_account_id: Excel={excel_tx.counterparty_account_id} vs JSON={json_tx.counterparty_account_id}"
+            )
+        if (excel_tx.html_proof_relative_path or None) != (json_tx.html_proof_relative_path or None):
+            diffs.append(
+                f"html_proof_relative_path: Excel={excel_tx.html_proof_relative_path} vs JSON={json_tx.html_proof_relative_path}"
+            )
+
     if len(excel_tx.obligations) != len(json_tx.obligations):
         diffs.append(f"obligations_count: Excel={len(excel_tx.obligations)} vs JSON={len(json_tx.obligations)}")
     else:
         for eo, jo in zip(excel_tx.obligations, json_tx.obligations):
             eo.refresh_status()
             jo.refresh_status()
-            if (
+            if full:
+                if eo.obligation_id != jo.obligation_id:
+                    diffs.append(f"obligation_id: Excel={eo.obligation_id} vs JSON={jo.obligation_id}")
+                if eo.status != jo.status:
+                    diffs.append(f"obligation {eo.obligation_id} status: Excel={eo.status} vs JSON={jo.status}")
+                for ob_f in ("original_amount", "settled_amount", "remaining_amount"):
+                    if quantize_money(getattr(eo, ob_f)) != quantize_money(getattr(jo, ob_f)):
+                        diffs.append(
+                            f"obligation {eo.obligation_id} {ob_f}: Excel={getattr(eo, ob_f)} vs JSON={getattr(jo, ob_f)}"
+                        )
+                e_set = [(s.settlement_tx_id, str(quantize_money(s.amount))) for s in eo.settlements]
+                j_set = [(s.settlement_tx_id, str(quantize_money(s.amount))) for s in jo.settlements]
+                if e_set != j_set:
+                    diffs.append(f"obligation {eo.obligation_id} settlements: Excel={e_set} vs JSON={j_set}")
+            elif (
                 eo.obligation_id != jo.obligation_id
                 or eo.status != jo.status
                 or quantize_money(eo.original_amount) != quantize_money(jo.original_amount)
@@ -437,15 +341,13 @@ def _compare_excel_vs_json_financials(
                     f"obligation {eo.obligation_id}: Excel=({eo.status}, rem={eo.remaining_amount}) "
                     f"vs JSON=({jo.status}, rem={jo.remaining_amount})"
                 )
-    if excel_tx.primary_category != json_tx.primary_category or excel_tx.primary_subcategory != json_tx.primary_subcategory:
-        diffs.append(
-            f"primary_classification: Excel=({excel_tx.primary_category}/{excel_tx.primary_subcategory}) "
-            f"vs JSON=({json_tx.primary_category}/{json_tx.primary_subcategory})"
-        )
+
     if len(excel_tx.items) != len(json_tx.items):
         diffs.append(f"item_count: Excel={len(excel_tx.items)} vs JSON={len(json_tx.items)}")
     else:
         for ei, ji in zip(excel_tx.items, json_tx.items):
+            if full and ei.item_id != ji.item_id:
+                diffs.append(f"item_id: Excel={ei.item_id} vs JSON={ji.item_id}")
             if ei.description != ji.description:
                 diffs.append(f"item {ei.item_id} description: Excel={ei.description!r} vs JSON={ji.description!r}")
             if ei.category != ji.category or ei.subcategory != ji.subcategory:
@@ -456,17 +358,16 @@ def _compare_excel_vs_json_financials(
                 diffs.append(
                     f"item {ei.item_id} final_price: Excel={quantize_money(ei.final_price):.2f} vs JSON={quantize_money(ji.final_price):.2f}"
                 )
-            if (ei.pre_tax_price is not None) != (ji.pre_tax_price is not None) or (
-                ei.pre_tax_price is not None and quantize_money(ei.pre_tax_price) != quantize_money(ji.pre_tax_price)
+            for opt_f in ("pre_tax_price", "tax_amount"):
+                ev = getattr(ei, opt_f)
+                jv = getattr(ji, opt_f)
+                if (ev is not None) != (jv is not None) or (ev is not None and quantize_money(ev) != quantize_money(jv)):
+                    diffs.append(f"item {ei.item_id} {opt_f}: Excel={ev} vs JSON={jv}")
+            if full and (ei.running_balance is not None and ji.running_balance is not None) and (
+                quantize_money(ei.running_balance) != quantize_money(ji.running_balance)
             ):
                 diffs.append(
-                    f"item {ei.item_id} pre_tax_price: Excel={ei.pre_tax_price} vs JSON={ji.pre_tax_price}"
-                )
-            if (ei.tax_amount is not None) != (ji.tax_amount is not None) or (
-                ei.tax_amount is not None and quantize_money(ei.tax_amount) != quantize_money(ji.tax_amount)
-            ):
-                diffs.append(
-                    f"item {ei.item_id} tax_amount: Excel={ei.tax_amount} vs JSON={ji.tax_amount}"
+                    f"item {ei.item_id} running_balance: Excel={ei.running_balance} vs JSON={ji.running_balance}"
                 )
     return diffs
 
@@ -507,7 +408,7 @@ def merge_and_sync_json_from_excel(
             )
 
     if existing_json_tx is not None:
-        diffs = _compare_excel_vs_json_financials(excel_tx, existing_json_tx)
+        diffs = compare_excel_vs_json(excel_tx, existing_json_tx, full=False)
         if diffs:
             report["json_status"] = "reconciled_from_excel"
             report["discrepancies"].extend(diffs)

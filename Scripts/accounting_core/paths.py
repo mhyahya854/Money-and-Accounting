@@ -7,11 +7,18 @@ working transparently.
 
 from __future__ import annotations
 
+import json
 import os
 import platform
+import stat
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Iterable, Iterator, Optional, Tuple
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 
 def detect_os_family() -> str:
@@ -22,6 +29,84 @@ def detect_os_family() -> str:
     if sys_name == "Linux":
         return "CachyOS/Linux"
     return sys_name
+
+
+def is_symlink_or_junction(path: Path) -> bool:
+    """Return True if `path` is a POSIX symlink or Windows NTFS reparse point/junction."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def atomic_write_text(target_path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via sibling temp file + fsync + `os.replace()`."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target_path.name}.", suffix=".tmp", dir=str(target_path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, str(target_path))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(target_path: Path, data: Any, *, ensure_ascii: bool = False) -> None:
+    """Atomically serialize and write a pretty-printed UTF-8 JSON file."""
+    atomic_write_text(
+        target_path, json.dumps(data, indent=2, ensure_ascii=ensure_ascii) + "\n"
+    )
+
+
+def reexec_in_local_venv(script_file: str | Path) -> None:
+    """Re-exec `script_file` inside the bundled OS-specific virtual environment if available."""
+    if os.environ.get("MONEY_ACCOUNTING_NO_REEXEC") == "1":
+        return
+    script_path = Path(script_file).resolve()
+    deps_dir = script_path.parent / "PaddleOCR Dependencies"
+    if platform.system() == "Windows":
+        venv_py = deps_dir / "Windows Dependencies" / ".venv" / "Scripts" / "python.exe"
+    else:
+        venv_py = deps_dir / "CachyOS Dependencies" / ".venv" / "bin" / "python"
+
+    if venv_py.exists():
+        try:
+            if Path(sys.executable).resolve() != venv_py.resolve():
+                env = dict(os.environ)
+                env["MONEY_ACCOUNTING_NO_REEXEC"] = "1"
+                rc = subprocess.call([str(venv_py), str(script_path), *sys.argv[1:]], env=env)
+                sys.exit(rc)
+        except Exception:
+            pass
+
+
+def iter_account_workbooks(
+    paths: "ProjectPaths", accounts: Iterable[Any]
+) -> Iterator[Tuple[Any, int, Path, Path]]:
+    """Yield `(account, year, year_dir, workbook_path)` for every existing account yearly workbook."""
+    for acc in accounts:
+        acc_dir = paths.account_folder(acc.relative_folder)
+        if not acc_dir.exists():
+            continue
+        year_dirs = sorted(
+            (p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()),
+            key=lambda p: (int(p.name), p.name),
+        )
+        for y_dir in year_dirs:
+            wb_path = y_dir / f"{y_dir.name}.xlsx"
+            if wb_path.exists():
+                yield acc, int(y_dir.name), y_dir, wb_path
 
 
 @dataclass(frozen=True)

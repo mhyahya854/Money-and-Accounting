@@ -26,14 +26,6 @@ SAME_CURRENCY_TRANSFER_TYPES = frozenset(
     }
 )
 
-RETIRED_RESERVATION_STATUSES = frozenset(
-    {
-        "CANCELLED_ID_RETIRED",
-        "ROLLED_BACK_ID_RETIRED",
-        "RETIRED",
-    }
-)
-
 SUPPORTED_IMAGE_EXTENSIONS = {
     ".jpg",
     ".jpeg",
@@ -317,19 +309,6 @@ TRANSACTION_TYPES = {
         "default_category": "Basic Needs",
     },
 }
-
-# Section 22 incoming classification menu
-INCOMING_CLASSIFICATION_MENU = [
-    (1, "Regular Allowance", "income_regular_allowance"),
-    (2, "Additional Allowance", "income_additional_allowance"),
-    (3, "Gift", "gift_monetary_received"),
-    (4, "Reimbursement", "shared_payment_reimbursement"),
-    (5, "Advance Payment", "shared_payment_advance_received"),
-    (6, "Loan Received", "loan_borrowed"),
-    (7, "Refund", "refund_full"),
-    (8, "Internal Transfer", "internal_transfer"),
-    (9, "Deposit Returned", "deposit_returned"),
-]
 
 # Subdued, readable Excel color palettes (HEX without # for OpenPyXL)
 TABLE_THEMES = {

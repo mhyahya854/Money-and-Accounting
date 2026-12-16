@@ -14,16 +14,12 @@ Audit Round 2 fix (Section 4 — Strengthen Transfer Validation):
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 from .constants import SAME_CURRENCY_TRANSFER_TYPES, TRANSFER_TRANSACTION_TYPES
 from .models import AccountRecord, TransactionItem, TransactionRecord
 from .money import ZERO, quantize_money
 from .numbering import tx_ids_equivalent
-
-
-def is_transfer_type(transaction_type: str) -> bool:
-    return str(transaction_type or "").strip() in TRANSFER_TRANSACTION_TYPES
 
 
 def validate_transfer_pair(

@@ -227,16 +227,3 @@ def lookup_travel_location_verified(
         resolution_mode="date_only_calendar",
         candidate_countries=distinct_countries,
     )
-
-
-def lookup_travel_location(
-    timeline_path: Path, query_timestamp_iso: str
-) -> Optional[TravelLocationHint]:
-    """Backwards-compatible wrapper that strictly requires explicit timezone/offset for UTC lookup
-    and falls back to date-only boundary lookup for naive timestamps (never assuming naive == UTC).
-    """
-    aware = _parse_iso_aware_to_utc(query_timestamp_iso)
-    if aware is not None:
-        return lookup_travel_location_verified(timeline_path, utc_timestamp=query_timestamp_iso)
-    d = _extract_period_date(query_timestamp_iso)
-    return lookup_travel_location_verified(timeline_path, local_date_val=d)

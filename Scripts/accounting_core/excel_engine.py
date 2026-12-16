@@ -25,7 +25,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
 
 from .constants import (
     CANONICAL_START_DATE,
@@ -37,7 +36,7 @@ from .constants import (
     TABLE_THEMES,
     TRANSACTION_TYPES,
 )
-from .formula_eval import FormulaValidationResult, WorkbookFormulaEvaluator, validate_workbook_formulas
+from .formula_eval import FormulaValidationResult, WorkbookFormulaEvaluator
 from .models import (
     AccountRecord,
     EvidenceItem,
@@ -85,7 +84,6 @@ DISC_NOTE_RE = re.compile(r"Discount:\s*-?([0-9,]+\.\d{2})")
 SVC_NOTE_RE = re.compile(r"Service:\s*\+?([0-9,]+\.\d{2})")
 TAX_RATE_NOTE_RE = re.compile(r"Tax\s+([0-9.]+)%(?:\s*(incl\.))?")
 REP_TX_RE = re.compile(r"Tx\s+([A-Za-z0-9\-]+)")
-OB_AMT_RE = re.compile(r"([0-9,]+\.\d{2})\s+([A-Z]{3,5})")
 
 
 _DETERMINISTIC_XLSX_DT = datetime(2026, 12, 21, 0, 0, 0)
@@ -291,99 +289,6 @@ def create_blank_master_workbook(
     return target_path
 
 
-def create_transaction_template_workbook(target_path: Path) -> Path:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Income Cycle Template"
-    _setup_sheet_layout(
-        ws=ws,
-        year=2026,
-        cycle_title="[Income Cycle Dates — Confirmed by Owner]",
-        account_display="[Account Name]",
-        currency="MYR",
-        opening_balance=None,
-        is_master=False,
-    )
-
-    theme = TABLE_THEMES["outgoing"]
-    thin = Side(style="thin", color=theme["border"])
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
-
-    r = 7
-    ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=6)
-    ws.cell(r, 2, "TRANSACTION [ID] — [TRANSACTION TITLE]").font = Font(
-        name="Calibri", size=11, bold=True, color=theme["title_text"]
-    )
-    ws.cell(r, 7, 0.00).number_format = currency_number_format("MYR")
-    ws.merge_cells(start_row=r, start_column=8, end_row=r, end_column=10)
-    ws.cell(r, 8, "[Verified Total]").font = Font(name="Calibri", size=9, italic=True, color="546E7A")
-    for c in range(2, 11):
-        ws.cell(r, c).fill = PatternFill("solid", fgColor=theme["title_fill"])
-        ws.cell(r, c).border = border
-
-    ws.merge_cells(start_row=r + 1, start_column=2, end_row=r + 1, end_column=7)
-    ws.cell(r + 1, 2, "Balance Before Transaction").font = Font(name="Calibri", size=10, bold=True)
-    ws.cell(r + 1, 8, "=H4").number_format = currency_number_format("MYR")
-    for c in range(2, 11):
-        ws.cell(r + 1, c).fill = PatternFill("solid", fgColor=theme["heading_fill"])
-        ws.cell(r + 1, c).border = border
-
-    ws.merge_cells(start_row=r + 2, start_column=2, end_row=r + 2, end_column=7)
-    ws.cell(r + 2, 2, "Balance After Transaction").font = Font(name="Calibri", size=10, bold=True)
-    ws.cell(r + 2, 8, f"=H{r + 1}-G{r}").number_format = currency_number_format("MYR")
-    for c in range(2, 11):
-        ws.cell(r + 2, c).fill = PatternFill("solid", fgColor=theme["heading_fill"])
-        ws.cell(r + 2, c).border = border
-
-    hdr_row = r + 3
-    for offset, label in enumerate(COLUMN_HEADERS):
-        cell = ws.cell(hdr_row, 2 + offset, label)
-        cell.font = Font(name="Calibri", size=10, bold=True, color=theme["title_text"])
-        cell.fill = PatternFill("solid", fgColor=theme["col_header_fill"])
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-        cell.border = border
-
-    ir = hdr_row + 1
-    ws.cell(ir, 2, "[ID].01")
-    ws.cell(ir, 3, "[Date: dd/mm/yyyy]")
-    ws.cell(ir + 1, 3, "[Time: h:mm AM/PM]")
-    ws.cell(ir + 2, 3, "[Country]")
-    ws.cell(ir, 4, "[Account]")
-    ws.cell(ir, 5, "[Main Category]")
-    ws.cell(ir + 1, 5, "[Subcategory]")
-    ws.cell(ir, 6, "[Product Name, Brand, Size]")
-    ws.cell(ir, 7, f"=G{ir + 1}+G{ir + 2}").number_format = currency_number_format("MYR")
-    ws.cell(ir + 1, 7, 0.00).number_format = currency_number_format("MYR")
-    ws.cell(ir + 2, 7, 0.00).number_format = currency_number_format("MYR")
-    ws.cell(ir, 8, f"=H{r + 1}-G{ir}").number_format = currency_number_format("MYR")
-    ws.cell(ir, 9, "[GPS Coordinates]")
-    ws.cell(ir + 1, 9, "[Location Name]")
-    ws.cell(ir, 10, "[Receipt, Bank Screenshot, SMS]")
-    for rr in range(ir, ir + 3):
-        for cc in range(2, 11):
-            ws.cell(rr, cc).fill = PatternFill("solid", fgColor=theme["body_fill"])
-            ws.cell(rr, cc).border = border
-
-    tr = ir + 3
-    ws.cell(tr, 2, "[ID]").font = Font(name="Calibri", size=10, bold=True)
-    ws.cell(tr, 6, "[Total description]").font = Font(name="Calibri", size=10, bold=True)
-    ws.cell(tr, 7, f"=SUM(G{ir})").number_format = currency_number_format("MYR")
-    ws.cell(tr, 7).font = Font(name="Calibri", size=10, bold=True)
-    ws.cell(tr + 1, 7, f"=SUM(G{ir + 1})").number_format = currency_number_format("MYR")
-    ws.cell(tr + 1, 7).font = Font(name="Calibri", size=10, bold=True)
-    ws.cell(tr + 2, 7, f"=SUM(G{ir + 2})").number_format = currency_number_format("MYR")
-    ws.cell(tr + 2, 7).font = Font(name="Calibri", size=10, bold=True)
-    ws.cell(tr, 8, f"=H{ir}").number_format = currency_number_format("MYR")
-    ws.cell(tr, 8).font = Font(name="Calibri", size=10, bold=True)
-    for rr in range(tr, tr + 3):
-        for cc in range(2, 11):
-            ws.cell(rr, cc).fill = PatternFill("solid", fgColor=theme["total_fill"])
-            ws.cell(rr, cc).border = border
-
-    atomic_save_workbook(wb, target_path)
-    return target_path
-
-
 def _is_row_empty(ws, row_idx: int) -> bool:
     for col in range(2, 11):
         v = ws.cell(row=row_idx, column=col).value
@@ -447,6 +352,16 @@ def find_transaction_blocks(ws) -> List[Dict[str, Any]]:
     return blocks
 
 
+def _build_carry_formula(
+    wb: openpyxl.Workbook, carry_from_sheet: Optional[str], is_master: bool
+) -> Optional[str]:
+    if is_master or not carry_from_sheet or carry_from_sheet not in wb.sheetnames:
+        return None
+    prev_blocks = find_transaction_blocks(wb[carry_from_sheet])
+    target_row = prev_blocks[-1]["bal_after_row"] if prev_blocks else 4
+    return f"={quote_sheet_name(carry_from_sheet)}!H{target_row}"
+
+
 def ensure_cycle_worksheet(
     wb: openpyxl.Workbook,
     year: int,
@@ -485,15 +400,7 @@ def ensure_cycle_worksheet(
         )
         return ws
 
-    carry_formula: Optional[str] = None
-    if not is_master and carry_from_sheet and carry_from_sheet in wb.sheetnames:
-        prev_ws = wb[carry_from_sheet]
-        prev_blocks = find_transaction_blocks(prev_ws)
-        if prev_blocks:
-            last_bal_row = prev_blocks[-1]["bal_after_row"]
-            carry_formula = f"={quote_sheet_name(carry_from_sheet)}!H{last_bal_row}"
-        else:
-            carry_formula = f"={quote_sheet_name(carry_from_sheet)}!H4"
+    carry_formula = _build_carry_formula(wb, carry_from_sheet, is_master)
 
     ws = wb.create_sheet(title=sheet_name)
     _setup_sheet_layout(
@@ -515,25 +422,28 @@ def get_latest_account_balance(
     if not workbook_path.exists():
         return None, None, None
     wb = openpyxl.load_workbook(workbook_path, data_only=False)
-    evaluator = WorkbookFormulaEvaluator(wb)
+    try:
+        evaluator = WorkbookFormulaEvaluator(wb)
 
-    target_sheet = None
-    if cycle_title:
-        s_name = sanitize_sheet_title(cycle_title)
-        if s_name in wb.sheetnames:
-            target_sheet = s_name
-    if target_sheet is None:
-        target_sheet = wb.sheetnames[-1]
+        target_sheet = None
+        if cycle_title:
+            s_name = sanitize_sheet_title(cycle_title)
+            if s_name in wb.sheetnames:
+                target_sheet = s_name
+        if target_sheet is None:
+            target_sheet = wb.sheetnames[-1]
 
-    ws = wb[target_sheet]
-    blocks = find_transaction_blocks(ws)
-    if blocks:
-        last_row = blocks[-1]["bal_after_row"]
-        val = evaluator.get_cell_value(target_sheet, f"H{last_row}")
-        return (quantize_money(val) if val is not None else None), target_sheet, last_row
+        ws = wb[target_sheet]
+        blocks = find_transaction_blocks(ws)
+        if blocks:
+            last_row = blocks[-1]["bal_after_row"]
+            val = evaluator.get_cell_value(target_sheet, f"H{last_row}")
+            return (quantize_money(val) if val is not None else None), target_sheet, last_row
 
-    h4 = evaluator.get_cell_value(target_sheet, "H4")
-    return (quantize_money(h4) if h4 is not None else None), target_sheet, 4
+        h4 = evaluator.get_cell_value(target_sheet, "H4")
+        return (quantize_money(h4) if h4 is not None else None), target_sheet, 4
+    finally:
+        wb.close()
 
 
 def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
@@ -754,50 +664,20 @@ def _item_secondary_note(tx: TransactionRecord, item: TransactionItem) -> Option
     return " | ".join(parts) if parts else None
 
 
-def append_transaction_to_sheet(
+def _write_tx_heading_rows(
     ws,
+    start_row: int,
     tx: TransactionRecord,
-    proof_hyperlink: Optional[str] = None,
-    balance_before_formula_override: Optional[str] = None,
-    is_master: bool = False,
-    prev_balance_override: Optional[Decimal] = None,
-) -> Dict[str, Any]:
-    assign_item_ids(tx.transaction_id, tx.items)
-    existing_blocks = find_transaction_blocks(ws)
-
-    for blk in existing_blocks:
-        if blk["tx_id"] == tx.transaction_id and not is_master:
-            raise ValueError(
-                f"Duplicate transaction ID '{tx.transaction_id}' already exists on sheet '{ws.title}'."
-            )
-
-    if existing_blocks:
-        start_row = existing_blocks[-1]["end_row"] + 3
-        prev_bal_ref = f"=H{existing_blocks[-1]['bal_after_row']}"
-    else:
-        start_row = 7
-        prev_bal_ref = "=H4"
-
-    theme = TABLE_THEMES.get(tx.table_theme, TABLE_THEMES["outgoing"])
-    curr_fmt = currency_number_format(tx.currency)
-
-    thin = Side(style="thin", color=theme["border"])
-    med = Side(style="medium", color=theme["border"])
-    cell_border = Border(left=thin, right=thin, top=thin, bottom=thin)
-    top_border = Border(left=thin, right=thin, top=med, bottom=thin)
-    total_top_border = Border(left=thin, right=thin, top=med, bottom=thin)
-    total_bot_border = Border(left=thin, right=thin, top=thin, bottom=med)
-
-    title_fill = PatternFill("solid", fgColor=theme["title_fill"])
-    heading_fill = PatternFill("solid", fgColor=theme["heading_fill"])
-    col_hdr_fill = PatternFill("solid", fgColor=theme["col_header_fill"])
-    body_fill = PatternFill("solid", fgColor=theme["body_fill"])
-    total_fill = PatternFill("solid", fgColor=theme["total_fill"])
-
-    # --- 3 Heading Rows ---
-    r_title = start_row
-    r_before = start_row + 1
-    r_after = start_row + 2
+    prev_bal_ref: str,
+    balance_before_formula_override: Optional[str],
+    is_master: bool,
+    prev_balance_override: Optional[Decimal],
+    theme: Dict[str, str],
+    curr_fmt: str,
+    styles: Dict[str, Any],
+) -> Tuple[int, int, int, int]:
+    """Write the 3 heading rows (title, balance before, balance after) + column header row."""
+    r_title, r_before, r_after, r_hdr = start_row, start_row + 1, start_row + 2, start_row + 3
 
     ws.merge_cells(start_row=r_title, start_column=2, end_row=r_title, end_column=6)
     t_cell = ws.cell(r_title, 2, f"TRANSACTION {tx.transaction_id} — {tx.title.upper()}")
@@ -830,8 +710,8 @@ def append_transaction_to_sheet(
     meta_cell.alignment = Alignment(horizontal="right", vertical="center")
 
     for c in range(2, 11):
-        ws.cell(r_title, c).fill = title_fill
-        ws.cell(r_title, c).border = top_border
+        ws.cell(r_title, c).fill = styles["title_fill"]
+        ws.cell(r_title, c).border = styles["top_border"]
     ws.row_dimensions[r_title].height = 23
 
     ws.merge_cells(start_row=r_before, start_column=2, end_row=r_before, end_column=7)
@@ -856,8 +736,8 @@ def append_transaction_to_sheet(
     ws.cell(r_before, 9).alignment = Alignment(horizontal="right", vertical="center")
 
     for c in range(2, 11):
-        ws.cell(r_before, c).fill = heading_fill
-        ws.cell(r_before, c).border = cell_border
+        ws.cell(r_before, c).fill = styles["heading_fill"]
+        ws.cell(r_before, c).border = styles["cell_border"]
     ws.row_dimensions[r_before].height = 20
 
     ws.merge_cells(start_row=r_after, start_column=2, end_row=r_after, end_column=7)
@@ -886,30 +766,38 @@ def append_transaction_to_sheet(
     ws.cell(r_after, 9).alignment = Alignment(horizontal="right", vertical="center")
 
     for c in range(2, 11):
-        ws.cell(r_after, c).fill = heading_fill
-        ws.cell(r_after, c).border = cell_border
+        ws.cell(r_after, c).fill = styles["heading_fill"]
+        ws.cell(r_after, c).border = styles["cell_border"]
     ws.row_dimensions[r_after].height = 20
 
-    # --- Column Header Row ---
-    r_hdr = start_row + 3
     headers = list(COLUMN_HEADERS)
     headers[5] = _price_header_label(tx)
     for idx, text in enumerate(headers):
         col = 2 + idx
         c = ws.cell(r_hdr, col, text)
         c.font = Font(name="Calibri", size=10, bold=True, color=theme["title_text"])
-        c.fill = col_hdr_fill
+        c.fill = styles["col_hdr_fill"]
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        c.border = cell_border
+        c.border = styles["cell_border"]
     ws.row_dimensions[r_hdr].height = 22
+    return r_title, r_before, r_after, r_hdr
 
-    # --- Individual 3-Row Item Blocks ---
+
+def _write_tx_item_rows(
+    ws,
+    curr_row: int,
+    r_before: int,
+    tx: TransactionRecord,
+    proof_hyperlink: Optional[str],
+    curr_fmt: str,
+    styles: Dict[str, Any],
+) -> Tuple[int, List[int], List[int], List[int]]:
+    """Write every 3-row item block and return `(next_row, first_rows, pretax_rows, tax_rows)`."""
     item_first_rows: List[int] = []
     item_pretax_rows: List[int] = []
     item_tax_rows: List[int] = []
-
-    curr_row = r_hdr + 1
     proof_text = tx.proof_display_text
+    thin = styles["thin"]
 
     transfer_amt_fill = None
     if tx.table_theme == "transfer":
@@ -919,9 +807,7 @@ def append_transaction_to_sheet(
             transfer_amt_fill = PatternFill("solid", fgColor="FBE9E7")
 
     for item_idx, item in enumerate(tx.items):
-        r1 = curr_row
-        r2 = curr_row + 1
-        r3 = curr_row + 2
+        r1, r2, r3 = curr_row, curr_row + 1, curr_row + 2
         item_first_rows.append(r1)
         item_pretax_rows.append(r2)
         item_tax_rows.append(r3)
@@ -943,10 +829,7 @@ def append_transaction_to_sheet(
         ws.cell(r1, 6, item.description).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
         ws.cell(r1, 6).font = Font(name="Calibri", size=10, color="102A43")
 
-        p_final = ws.cell(r1, 7)
-        p_pre = ws.cell(r2, 7)
-        p_tax = ws.cell(r3, 7)
-
+        p_final, p_pre, p_tax = ws.cell(r1, 7), ws.cell(r2, 7), ws.cell(r3, 7)
         if item.pre_tax_price is not None:
             p_pre.value = float(quantize_money(item.pre_tax_price))
             p_pre.number_format = curr_fmt
@@ -1019,7 +902,7 @@ def append_transaction_to_sheet(
             ws.row_dimensions[rr].height = 19 if rr == r1 else 17
             for cc in range(2, 11):
                 cell = ws.cell(rr, cc)
-                cell.fill = body_fill
+                cell.fill = styles["body_fill"]
                 side_top = thin if rr == r1 else Side(style=None)
                 side_bot = thin if rr == r3 else Side(style=None)
                 cell.border = Border(left=thin, right=thin, top=side_top, bottom=side_bot)
@@ -1027,11 +910,26 @@ def append_transaction_to_sheet(
                 ws.cell(rr, 7).fill = transfer_amt_fill
 
         curr_row += 3
+    return curr_row, item_first_rows, item_pretax_rows, item_tax_rows
 
-    # --- Bold 3-Row Transaction Total Block at Bottom ---
-    tr1 = curr_row
-    tr2 = curr_row + 1
-    tr3 = curr_row + 2
+
+def _write_tx_total_rows(
+    ws,
+    tr1: int,
+    r_after: int,
+    tx: TransactionRecord,
+    item_first_rows: List[int],
+    item_pretax_rows: List[int],
+    item_tax_rows: List[int],
+    proof_hyperlink: Optional[str],
+    theme: Dict[str, str],
+    curr_fmt: str,
+    styles: Dict[str, Any],
+) -> int:
+    """Write the bold 3-row transaction total block and return the third total row index."""
+    tr2, tr3 = tr1 + 1, tr1 + 2
+    proof_text = tx.proof_display_text
+    thin = styles["thin"]
 
     ws.cell(tr1, 2, tx.transaction_id).alignment = Alignment(horizontal="center", vertical="center")
     ws.cell(tr1, 2).font = Font(name="Calibri", size=10, bold=True, color=theme["title_text"])
@@ -1108,16 +1006,18 @@ def append_transaction_to_sheet(
         ws.row_dimensions[rr].height = 20 if rr == tr1 else 18
         for cc in range(2, 11):
             c = ws.cell(rr, cc)
-            c.fill = total_fill
+            c.fill = styles["total_fill"]
             if rr == tr1:
-                c.border = total_top_border
+                c.border = styles["total_top_border"]
             elif rr == tr3:
-                c.border = total_bot_border
+                c.border = styles["total_bot_border"]
             else:
                 c.border = Border(left=thin, right=thin)
+    return tr3
 
-    # --- Compact Structured Supplementary META Row (Audit #2 — makes Excel 100% self-sufficient) ---
-    mr = tr3 + 1
+
+def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, thin: Side) -> None:
+    """Write compact structured supplementary META row making Excel 100% self-sufficient."""
     meta_fill = PatternFill("solid", fgColor="F1F5F9")
     meta_font = Font(name="Calibri", size=8, italic=True, color="486581")
     meta_border = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -1140,7 +1040,6 @@ def append_transaction_to_sheet(
         f_meta_parts.append(f"fx={quantize_money(tx.purchase_amount):.2f} {tx.purchase_currency}{rate_s}")
     ws.cell(mr, 6, " | ".join(f_meta_parts))
 
-    # Independent receipt final total (Col G) & independent bank deduction (Col H) stored numerically!
     if tx.receipt_final_total is not None:
         rg = ws.cell(mr, 7, float(quantize_money(tx.receipt_final_total)))
         rg.number_format = currency_number_format(tx.purchase_currency or tx.currency)
@@ -1188,17 +1087,79 @@ def append_transaction_to_sheet(
             )
     ws.row_dimensions[mr].height = 16
 
-    end_row = mr
 
-    # --- Supplementary Settlement / Obligation Rows ---
+def append_transaction_to_sheet(
+    ws,
+    tx: TransactionRecord,
+    proof_hyperlink: Optional[str] = None,
+    balance_before_formula_override: Optional[str] = None,
+    is_master: bool = False,
+    prev_balance_override: Optional[Decimal] = None,
+    *,
+    _prev_block: Optional[Dict[str, Any]] = None,
+    _skip_block_scan: bool = False,
+) -> Dict[str, Any]:
+    assign_item_ids(tx.transaction_id, tx.items)
+    if _skip_block_scan:
+        if _prev_block is not None:
+            start_row = _prev_block["end_row"] + 3
+            prev_bal_ref = f"=H{_prev_block['bal_after_row']}"
+        else:
+            start_row = 7
+            prev_bal_ref = "=H4"
+    else:
+        existing_blocks = find_transaction_blocks(ws)
+        for blk in existing_blocks:
+            if blk["tx_id"] == tx.transaction_id and not is_master:
+                raise ValueError(
+                    f"Duplicate transaction ID '{tx.transaction_id}' already exists on sheet '{ws.title}'."
+                )
+        if existing_blocks:
+            start_row = existing_blocks[-1]["end_row"] + 3
+            prev_bal_ref = f"=H{existing_blocks[-1]['bal_after_row']}"
+        else:
+            start_row = 7
+            prev_bal_ref = "=H4"
+
+    theme = TABLE_THEMES.get(tx.table_theme, TABLE_THEMES["outgoing"])
+    curr_fmt = currency_number_format(tx.currency)
+    thin = Side(style="thin", color=theme["border"])
+    med = Side(style="medium", color=theme["border"])
+    styles = {
+        "thin": thin,
+        "cell_border": Border(left=thin, right=thin, top=thin, bottom=thin),
+        "top_border": Border(left=thin, right=thin, top=med, bottom=thin),
+        "total_top_border": Border(left=thin, right=thin, top=med, bottom=thin),
+        "total_bot_border": Border(left=thin, right=thin, top=thin, bottom=med),
+        "title_fill": PatternFill("solid", fgColor=theme["title_fill"]),
+        "heading_fill": PatternFill("solid", fgColor=theme["heading_fill"]),
+        "col_hdr_fill": PatternFill("solid", fgColor=theme["col_header_fill"]),
+        "body_fill": PatternFill("solid", fgColor=theme["body_fill"]),
+        "total_fill": PatternFill("solid", fgColor=theme["total_fill"]),
+    }
+
+    r_title, r_before, r_after, r_hdr = _write_tx_heading_rows(
+        ws, start_row, tx, prev_bal_ref, balance_before_formula_override,
+        is_master, prev_balance_override, theme, curr_fmt, styles,
+    )
+    tr1, item_first_rows, item_pretax_rows, item_tax_rows = _write_tx_item_rows(
+        ws, r_hdr + 1, r_before, tx, proof_hyperlink, curr_fmt, styles
+    )
+    tr3 = _write_tx_total_rows(
+        ws, tr1, r_after, tx, item_first_rows, item_pretax_rows, item_tax_rows,
+        proof_hyperlink, theme, curr_fmt, styles,
+    )
+    mr = tr3 + 1
+    _write_tx_meta_row(ws, mr, tx, curr_fmt, thin)
+
+    end_row = mr
     obligation_row_map: Dict[str, int] = {}
     if tx.obligations:
         ob_cursor = mr + 1
         for ob in tx.obligations:
             ob.refresh_status()
-            ob_row = ob_cursor
-            obligation_row_map[ob.obligation_id] = ob_row
-            ob_cursor = _write_obligation_block(ws, ob_row, ob)
+            obligation_row_map[ob.obligation_id] = ob_cursor
+            ob_cursor = _write_obligation_block(ws, ob_cursor, ob)
             end_row = ob_cursor - 1
 
     ws.row_dimensions[end_row + 1].height = 12
@@ -1206,7 +1167,7 @@ def append_transaction_to_sheet(
 
     return {
         "tx_id": tx.transaction_id,
-        "start_row": start_row,
+        "start_row": r_title,
         "bal_before_row": r_before,
         "bal_after_row": r_after,
         "header_row": r_hdr,
@@ -1337,9 +1298,11 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
 def draw_visual_connections(
     ws,
     relationship_groups: List[List[str]],
+    *,
+    _blocks: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """Draw native Excel cell borders in Column A connecting related transactions."""
-    blocks = find_transaction_blocks(ws)
+    blocks = _blocks if _blocks is not None else find_transaction_blocks(ws)
     tx_to_row = {blk["tx_id"]: blk["start_row"] for blk in blocks}
 
     empty_border = Border()
@@ -1395,14 +1358,7 @@ def rebuild_sheet_with_transactions(
         existing_idx = wb.sheetnames.index(sheet_name)
         del wb[sheet_name]
 
-    carry_formula: Optional[str] = None
-    if not is_master and carry_from_sheet and carry_from_sheet in wb.sheetnames:
-        prev_ws = wb[carry_from_sheet]
-        prev_blocks = find_transaction_blocks(prev_ws)
-        if prev_blocks:
-            carry_formula = f"={quote_sheet_name(carry_from_sheet)}!H{prev_blocks[-1]['bal_after_row']}"
-        else:
-            carry_formula = f"={quote_sheet_name(carry_from_sheet)}!H4"
+    carry_formula = _build_carry_formula(wb, carry_from_sheet, is_master)
 
     ws = wb.create_sheet(title=sheet_name, index=existing_idx)
     _setup_sheet_layout(
@@ -1417,18 +1373,29 @@ def rebuild_sheet_with_transactions(
     )
 
     rel_groups: List[List[str]] = []
+    written_blocks: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    prev_blk: Optional[Dict[str, Any]] = None
     for tx in transactions:
+        if not is_master and tx.transaction_id in seen_ids:
+            raise ValueError(
+                f"Duplicate transaction ID '{tx.transaction_id}' already exists on sheet '{ws.title}'."
+            )
+        seen_ids.add(tx.transaction_id)
         key = (tx.transaction_id, tx.account_id)
         prev_override = (
             master_balance_overrides.get(key) if master_balance_overrides else None
         )
-        append_transaction_to_sheet(
+        prev_blk = append_transaction_to_sheet(
             ws=ws,
             tx=tx,
             proof_hyperlink=proof_hyperlinks.get(tx.transaction_id),
             is_master=is_master,
             prev_balance_override=prev_override,
+            _prev_block=prev_blk,
+            _skip_block_scan=True,
         )
+        written_blocks.append(prev_blk)
         linked = set(tx.related_transaction_ids)
         for ob in tx.obligations:
             for s in ob.settlements:
@@ -1437,7 +1404,7 @@ def rebuild_sheet_with_transactions(
             rel_groups.append([tx.transaction_id, *sorted(linked)])
 
     if rel_groups:
-        draw_visual_connections(ws, rel_groups)
+        draw_visual_connections(ws, rel_groups, _blocks=written_blocks)
 
     return ws
 
@@ -1561,19 +1528,8 @@ def _parse_proof_labels_to_evidence(
     return items
 
 
-def parse_canonical_workbook(
-    workbook_path: Path,
-    account: AccountRecord,
-    project_root: Optional[Path] = None,
-) -> Tuple[List[TransactionRecord], FormulaValidationResult]:
-    """Parse ALL canonical financial transactions directly from an account's `.xlsx` workbook.
-
-    Works completely independently of JSON sidecars — including manually hand-authored
-    canonical Excel transactions with or without a `META` row.
-    """
-    # Fast read-only pre-check: skip heavy XML stylesheet parsing on blank/empty workbooks
-    has_tx_blocks = False
-    has_formula_or_err = False
+def workbook_has_content_or_formulas(workbook_path: Path) -> bool:
+    """Fast read-only check whether a workbook contains any transaction blocks or formulas/errors."""
     ro_wb = openpyxl.load_workbook(workbook_path, data_only=False, read_only=True)
     try:
         for sn in ro_wb.sheetnames:
@@ -1581,450 +1537,550 @@ def parse_canonical_workbook(
             for r_vals in rws.iter_rows(min_row=1, max_col=10, values_only=True):
                 b_val = r_vals[1] if len(r_vals) > 1 else None
                 if isinstance(b_val, str) and b_val.strip().startswith("TRANSACTION "):
-                    has_tx_blocks = True
-                    break
+                    return True
                 for v in r_vals:
                     if isinstance(v, str) and (v.startswith("=") or v.strip().startswith("#")):
-                        has_formula_or_err = True
-            if has_tx_blocks:
-                break
+                        return True
+        return False
     finally:
         ro_wb.close()
 
-    if not has_tx_blocks and not has_formula_or_err:
-        return [], FormulaValidationResult(ok=True, formula_count=0)
 
-    wb = openpyxl.load_workbook(workbook_path, data_only=False)
-    evaluator = WorkbookFormulaEvaluator(wb)
-    formula_res = evaluator.evaluate_all()
+def _parse_item_note(note_text: Optional[str], default_tax_mode: str) -> Dict[str, Any]:
+    """Parse structured pipe-separated tokens from an item's note cell (Row 2 Col F)."""
+    res: Dict[str, Any] = {
+        "orig_ccy": None,
+        "orig_amt": None,
+        "disc_amt": ZERO,
+        "svc_amt": ZERO,
+        "tax_rate": None,
+        "tax_mode": default_tax_mode,
+        "clean_note": None,
+    }
+    if not note_text:
+        return res
+    user_parts: List[str] = []
+    for seg in note_text.split("|"):
+        s = seg.strip()
+        if not s:
+            continue
+        m_fx = FX_NOTE_RE.fullmatch(s)
+        if m_fx:
+            res["orig_amt"] = quantize_money(m_fx.group(1))
+            res["orig_ccy"] = m_fx.group(2)
+            continue
+        m_d = DISC_NOTE_RE.match(s)
+        if m_d:
+            res["disc_amt"] = quantize_money(m_d.group(1))
+            continue
+        m_s = SVC_NOTE_RE.match(s)
+        if m_s:
+            res["svc_amt"] = quantize_money(m_s.group(1))
+            continue
+        m_t = TAX_RATE_NOTE_RE.fullmatch(s)
+        if m_t:
+            res["tax_rate"] = to_decimal(m_t.group(1))
+            res["tax_mode"] = "inclusive" if m_t.group(2) else "exclusive"
+            continue
+        if s == "Tax-exempt":
+            res["tax_mode"] = "exempt"
+            continue
+        if s == "Tax unknown":
+            res["tax_mode"] = "unknown"
+            continue
+        user_parts.append(s)
+    res["clean_note"] = " | ".join(user_parts) if user_parts else None
+    return res
+
+
+def _resolve_hyperlink_relative(
+    workbook_path: Path, link: Optional[str], project_root: Optional[Path]
+) -> Optional[str]:
+    if not link or project_root is None:
+        return None
+    try:
+        resolved = (workbook_path.parent / link).resolve()
+        return Path(os.path.relpath(resolved, project_root.resolve())).as_posix()
+    except Exception:
+        return link
+
+
+def _parse_meta_row(
+    ws: Worksheet, evaluator: WorkbookFormulaEvaluator, sheet_name: str, mr: int
+) -> Dict[str, Any]:
+    """Parse structured fields from a transaction block's META row."""
+    meta: Dict[str, Any] = {
+        "tx_type": None,
+        "flow_direction": None,
+        "related_ids": [],
+        "merchant": None,
+        "receipt_no": None,
+        "bank_ref": None,
+        "purchase_amt": None,
+        "purchase_ccy": None,
+        "exch_rate": None,
+        "receipt_final": None,
+        "bank_ded": None,
+        "receipt_sub": None,
+        "receipt_tax": None,
+        "receipt_rnd": ZERO,
+        "cp_acc_id": None,
+        "cp_acc_disp": None,
+        "cp_amt": None,
+        "cp_ccy": None,
+        "local_tz": None,
+        "utc_off": None,
+        "bank_ts": None,
+        "bank_tz": None,
+        "appr_id": None,
+    }
+    c_val = str(ws.cell(mr, 3).value or "")
+    if c_val.startswith("type:"):
+        meta["tx_type"] = c_val[5:].strip()
+    d_val = str(ws.cell(mr, 4).value or "")
+    if d_val.startswith("flow:"):
+        meta["flow_direction"] = d_val[5:].strip()
+    e_val = str(ws.cell(mr, 5).value or "")
+    if e_val.startswith("related:"):
+        meta["related_ids"] = [x.strip() for x in e_val[8:].split(",") if x.strip()]
+
+    for part in str(ws.cell(mr, 6).value or "").split("|"):
+        p = part.strip()
+        if p.startswith("merchant="):
+            meta["merchant"] = p[9:].strip() or None
+        elif p.startswith("receipt_no="):
+            meta["receipt_no"] = p[11:].strip() or None
+        elif p.startswith("bank_ref="):
+            meta["bank_ref"] = p[9:].strip() or None
+        elif p.startswith("fx="):
+            fx_body = p[3:].strip()
+            if "@" in fx_body:
+                left_fx, rate_part = fx_body.split("@", 1)
+                meta["exch_rate"] = to_decimal(rate_part.strip())
+            else:
+                left_fx = fx_body
+            tokens = left_fx.strip().split()
+            if len(tokens) >= 2:
+                meta["purchase_amt"] = quantize_money(tokens[0])
+                meta["purchase_ccy"] = tokens[1].upper()
+
+    g_meta = evaluator.get_cell_value(sheet_name, f"G{mr}")
+    if g_meta is not None and str(g_meta).strip() != "":
+        meta["receipt_final"] = quantize_money(g_meta)
+    h_meta = evaluator.get_cell_value(sheet_name, f"H{mr}")
+    if h_meta is not None and str(h_meta).strip() != "":
+        meta["bank_ded"] = quantize_money(h_meta)
+
+    for part in str(ws.cell(mr, 9).value or "").split("|"):
+        p = part.strip()
+        if p.startswith("sub="):
+            meta["receipt_sub"] = quantize_money(p[4:])
+        elif p.startswith("tax="):
+            meta["receipt_tax"] = quantize_money(p[4:])
+        elif p.startswith("rnd="):
+            meta["receipt_rnd"] = quantize_money(p[4:])
+
+    for part in str(ws.cell(mr, 10).value or "").split(";"):
+        p = part.strip()
+        if p.startswith("cp="):
+            segs = p[3:].split("|")
+            if len(segs) >= 1 and segs[0]:
+                meta["cp_acc_id"] = segs[0]
+            if len(segs) >= 2 and segs[1]:
+                meta["cp_acc_disp"] = segs[1]
+            if len(segs) >= 3 and segs[2]:
+                meta["cp_amt"] = quantize_money(segs[2])
+            if len(segs) >= 4 and segs[3]:
+                meta["cp_ccy"] = segs[3]
+        elif p.startswith("tz="):
+            meta["local_tz"] = p[3:].strip() or None
+        elif p.startswith("utc="):
+            meta["utc_off"] = p[4:].strip() or None
+        elif p.startswith("bank_ts="):
+            meta["bank_ts"] = p[8:].strip() or None
+        elif p.startswith("bank_tz="):
+            meta["bank_tz"] = p[8:].strip() or None
+        elif p.startswith("appr="):
+            meta["appr_id"] = p[5:].strip() or None
+    return meta
+
+
+def _parse_block_obligations(
+    ws: Worksheet, evaluator: WorkbookFormulaEvaluator, sheet_name: str, blk: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """Parse all `OB-...` obligation rows and their `↳` settlement sub-rows in one block."""
+    end_r = blk["end_row"]
+    parsed: List[Dict[str, Any]] = []
+    for ob_id, ob_r in blk["obligation_rows"]:
+        c_raw = str(ws.cell(ob_r, 3).value or "").strip()
+        ob_type = "receivable_shared"
+        counterparty = c_raw
+        m_type = re.match(r"^(.*)\s+\[([a-z_]+)\]$", c_raw)
+        if m_type:
+            counterparty = m_type.group(1).strip()
+            ob_type = m_type.group(2).strip()
+        status = str(ws.cell(ob_r, 4).value or "").strip()
+        summary_txt = str(ws.cell(ob_r, 5).value or "").strip()
+        orig_amt_v = evaluator.get_cell_value(sheet_name, f"G{ob_r}")
+        rem_amt_v = evaluator.get_cell_value(sheet_name, f"H{ob_r}")
+        settled_v = evaluator.get_cell_value(sheet_name, f"I{ob_r}")
+        orig_amt_d = quantize_money(orig_amt_v if orig_amt_v is not None else ZERO)
+        rem_amt_d = quantize_money(rem_amt_v if rem_amt_v is not None else ZERO)
+
+        settlements_list: List[SettlementPaymentRecord] = []
+        sr = ob_r + 1
+        while sr <= end_r:
+            sb = str(ws.cell(sr, 2).value or "").strip()
+            if not sb.startswith("↳"):
+                break
+            m_stx = REP_TX_RE.search(sb)
+            s_tx_id = m_stx.group(1) if m_stx else sb.lstrip("↳").strip()
+            dt_tm = str(ws.cell(sr, 3).value or "").strip().split()
+            s_date = dt_tm[0] if len(dt_tm) >= 1 else ""
+            s_time = dt_tm[1] if len(dt_tm) >= 2 else ""
+            s_country = str(ws.cell(sr, 4).value or "").strip()
+            s_note = str(ws.cell(sr, 5).value or "").strip()
+            s_amt_v = evaluator.get_cell_value(sheet_name, f"I{sr}")
+            s_amt_d = quantize_money(s_amt_v if s_amt_v is not None else ZERO)
+            s_link = ws.cell(sr, 10).hyperlink.target if ws.cell(sr, 10).hyperlink else None
+            t_wb = None
+            t_sh = None
+            if s_link and "#" in s_link:
+                left_l, right_l = s_link.split("#", 1)
+                t_wb = left_l or None
+                t_sh = right_l.split("!", 1)[0].strip("'")
+            settlements_list.append(
+                SettlementPaymentRecord(
+                    settlement_tx_id=s_tx_id,
+                    amount=s_amt_d,
+                    local_date=s_date,
+                    local_time=s_time,
+                    country=s_country,
+                    target_sheet=t_sh,
+                    target_workbook_rel=t_wb,
+                    note=s_note,
+                )
+            )
+            sr += 1
+
+        sum_rep = quantize_money(sum((s.amount for s in settlements_list), ZERO))
+        settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_rep)
+        extra_loss = max(ZERO, quantize_money(settled_tot_d - sum_rep))
+        if status == "FORFEITED":
+            forf_amt, wo_amt = extra_loss, ZERO
+        elif status == "WRITTEN OFF":
+            forf_amt, wo_amt = ZERO, extra_loss
+        elif extra_loss > ZERO:
+            if "forfeit" in summary_txt.lower() or ob_type.startswith("deposit_"):
+                forf_amt, wo_amt = extra_loss, ZERO
+            else:
+                forf_amt, wo_amt = ZERO, extra_loss
+        else:
+            forf_amt, wo_amt = ZERO, ZERO
+
+        parsed.append(
+            {
+                "obligation_id": ob_id,
+                "obligation_type": ob_type,
+                "counterparty": counterparty,
+                "status": status,
+                "summary_text": summary_txt,
+                "original_amount": orig_amt_d,
+                "remaining_amount": rem_amt_d,
+                "settled_total": settled_tot_d,
+                "sum_repayments": sum_rep,
+                "forfeited_amount": forf_amt,
+                "written_off_amount": wo_amt,
+                "settlements": settlements_list,
+            }
+        )
+    return parsed
+
+
+def collect_workbook_proof_hyperlinks(wb: openpyxl.Workbook) -> Dict[str, List[Optional[str]]]:
+    """Collect column-J proof hyperlinks for every item/total row in every transaction block."""
+    by_tx: Dict[str, List[Optional[str]]] = {}
+    for sn in wb.sheetnames:
+        ws = wb[sn]
+        for blk in find_transaction_blocks(ws):
+            tid = blk["tx_id"]
+            links: List[Optional[str]] = []
+            for rr in range(blk["header_row"] + 1, blk["end_row"] + 1):
+                b_val = str(ws.cell(rr, 2).value or "").strip()
+                if b_val == tid or b_val.startswith(f"{tid}."):
+                    c_j = ws.cell(rr, 10)
+                    links.append(c_j.hyperlink.target if c_j.hyperlink else None)
+            by_tx[tid] = links
+    return by_tx
+
+
+def parse_canonical_workbook(
+    workbook_path: Path,
+    account: AccountRecord,
+    project_root: Optional[Path] = None,
+    *,
+    _preloaded: Optional[Tuple[openpyxl.Workbook, WorkbookFormulaEvaluator, FormulaValidationResult]] = None,
+) -> Tuple[List[TransactionRecord], FormulaValidationResult]:
+    """Parse ALL canonical financial transactions directly from an account's `.xlsx` workbook.
+
+    Works completely independently of JSON sidecars — including manually hand-authored
+    canonical Excel transactions with or without a `META` row.
+    """
+    owns_wb = _preloaded is None
+    if owns_wb:
+        if not workbook_has_content_or_formulas(workbook_path):
+            return [], FormulaValidationResult(ok=True, formula_count=0)
+        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        evaluator = WorkbookFormulaEvaluator(wb)
+        formula_res = evaluator.evaluate_all()
+    else:
+        wb, evaluator, formula_res = _preloaded
 
     records: List[TransactionRecord] = []
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            blocks = find_transaction_blocks(ws)
+            if not blocks:
+                continue
 
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
-        blocks = find_transaction_blocks(ws)
-        if not blocks:
-            continue
+            cycle_heading = str(ws["B2"].value or "").strip()
+            if not cycle_heading or "Uninitialized" in cycle_heading:
+                cycle_heading = sheet_name
 
-        # Read full income cycle title from Row 2 heading (falls back to sheet_name)
-        cycle_heading = str(ws["B2"].value or "").strip()
-        if not cycle_heading or "Uninitialized" in cycle_heading:
-            cycle_heading = sheet_name
+            for blk in blocks:
+                tx_id = blk["tx_id"]
+                r_title = blk["start_row"]
+                r_before = blk["bal_before_row"]
+                r_after = blk["bal_after_row"]
+                r_hdr = blk["header_row"]
+                end_r = blk["end_row"]
 
-        for blk in blocks:
-            tx_id = blk["tx_id"]
-            r_title = blk["start_row"]
-            r_before = blk["bal_before_row"]
-            r_after = blk["bal_after_row"]
-            r_hdr = blk["header_row"]
-            end_r = blk["end_row"]
+                verified_amt_raw = evaluator.get_cell_value(sheet_name, f"G{r_title}")
+                bal_before_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
+                bal_after_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
 
-            verified_amt_raw = evaluator.get_cell_value(sheet_name, f"G{r_title}")
-            bal_before_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
-            bal_after_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
+                verified_total = quantize_money(verified_amt_raw if verified_amt_raw is not None else ZERO)
+                bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO)
+                bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before)
+                flow_direction = _infer_flow_from_formula(ws.cell(r_after, 8).value)
 
-            verified_total = quantize_money(verified_amt_raw if verified_amt_raw is not None else ZERO)
-            bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO)
-            bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before)
-
-            flow_direction = _infer_flow_from_formula(ws.cell(r_after, 8).value)
-
-            # Parse item rows and bottom total row
-            items: List[TransactionItem] = []
-            total_row: Optional[int] = None
-            rr = r_hdr + 1
-            while rr <= end_r:
-                b_val = str(ws.cell(rr, 2).value or "").strip()
-                if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
-                    break
-                if b_val == tx_id:
-                    total_row = rr
-                    break
-                if ITEM_ID_RE.match(b_val):
-                    r1, r2, r3 = rr, rr + 1, rr + 2
-                    final_v = evaluator.get_cell_value(sheet_name, f"G{r1}")
-                    pre_v = evaluator.get_cell_value(sheet_name, f"G{r2}")
-                    tax_v = evaluator.get_cell_value(sheet_name, f"G{r3}")
-                    run_bal_v = evaluator.get_cell_value(sheet_name, f"H{r1}")
-
-                    note_text = str(ws.cell(r2, 6).value or "").strip() or None
-                    orig_ccy = None
-                    orig_amt = None
-                    disc_amt = ZERO
-                    svc_amt = ZERO
-                    tax_rate = None
-                    tax_mode = "unknown" if tax_v is None else ("exempt" if quantize_money(tax_v) == ZERO else "exclusive")
-                    user_note_parts: List[str] = []
-
-                    if note_text:
-                        for seg in note_text.split("|"):
-                            s = seg.strip()
-                            if not s:
-                                continue
-                            m_fx = FX_NOTE_RE.fullmatch(s)
-                            if m_fx:
-                                orig_amt = quantize_money(m_fx.group(1))
-                                orig_ccy = m_fx.group(2)
-                                continue
-                            m_d = DISC_NOTE_RE.match(s)
-                            if m_d:
-                                disc_amt = quantize_money(m_d.group(1))
-                                continue
-                            m_s = SVC_NOTE_RE.match(s)
-                            if m_s:
-                                svc_amt = quantize_money(m_s.group(1))
-                                continue
-                            m_t = TAX_RATE_NOTE_RE.fullmatch(s)
-                            if m_t:
-                                tax_rate = to_decimal(m_t.group(1))
-                                tax_mode = "inclusive" if m_t.group(2) else "exclusive"
-                                continue
-                            if s == "Tax-exempt":
-                                tax_mode = "exempt"
-                                continue
-                            if s == "Tax unknown":
-                                tax_mode = "unknown"
-                                continue
-                            user_note_parts.append(s)
-                    clean_user_note = " | ".join(user_note_parts) if user_note_parts else None
-
-                    items.append(
-                        TransactionItem(
-                            item_id=b_val,
-                            description=str(ws.cell(r1, 6).value or "").strip(),
-                            category=str(ws.cell(r1, 5).value or "").strip(),
-                            subcategory=str(ws.cell(r2, 5).value or "").strip(),
-                            pre_tax_price=quantize_money(pre_v) if pre_v is not None else None,
-                            tax_amount=quantize_money(tax_v) if tax_v is not None else None,
-                            tax_rate_percent=tax_rate,
-                            tax_mode=tax_mode,
-                            discount_amount=disc_amt,
-                            service_charge_amount=svc_amt,
-                            final_price=quantize_money(final_v if final_v is not None else ZERO),
-                            original_currency=orig_ccy,
-                            original_amount=orig_amt,
-                            running_balance=quantize_money(run_bal_v) if run_bal_v is not None else None,
-                            note=clean_user_note,
-                        )
-                    )
-                    rr += 3
-                    continue
-                rr += 1
-
-            # Extract date, time, country, category, location, proof from total row (or item 1 fallback)
-            anchor_r = total_row if total_row is not None else (r_hdr + 1)
-            local_dt = _coerce_excel_date(ws.cell(anchor_r, 3).value) or _coerce_excel_date(ws.cell(r_hdr + 1, 3).value)
-            local_tm = _coerce_excel_time(ws.cell(anchor_r + 1, 3).value) or _coerce_excel_time(ws.cell(r_hdr + 2, 3).value)
-            country = str(ws.cell(anchor_r + 2, 3).value or ws.cell(r_hdr + 3, 3).value or "").strip()
-            primary_cat = str(ws.cell(anchor_r, 5).value or (items[0].category if items else "")).strip()
-            primary_sub = str(ws.cell(anchor_r + 1, 5).value or (items[0].subcategory if items else "")).strip()
-            summary_desc = str(ws.cell(anchor_r, 6).value or blk["title"]).strip()
-            gps = str(ws.cell(anchor_r, 9).value or "").strip() or None
-            loc_name = str(ws.cell(anchor_r + 1, 9).value or "").strip() or None
-
-            proof_cell = ws.cell(anchor_r, 10)
-            proof_text = str(proof_cell.value or "").strip()
-            proof_link = proof_cell.hyperlink.target if proof_cell.hyperlink else None
-            proof_rel_from_root: Optional[str] = None
-            if proof_link and project_root is not None:
-                try:
-                    resolved = (workbook_path.parent / proof_link).resolve()
-                    proof_rel_from_root = Path(os.path.relpath(resolved, project_root.resolve())).as_posix()
-                except Exception:
-                    proof_rel_from_root = proof_link
-
-            # Defaults inferred from Excel layout; enriched by META row if present
-            tx_type = _infer_tx_type(primary_cat, primary_sub, flow_direction)
-            related_ids: List[str] = []
-            merchant: Optional[str] = None
-            receipt_no: Optional[str] = None
-            bank_ref: Optional[str] = None
-            receipt_sub: Optional[Decimal] = None
-            receipt_tax: Optional[Decimal] = None
-            receipt_final: Optional[Decimal] = None
-            receipt_rnd: Decimal = ZERO
-            bank_ded: Optional[Decimal] = None
-            purchase_ccy: Optional[str] = None
-            purchase_amt: Optional[Decimal] = None
-            exch_rate: Optional[Decimal] = None
-            cp_acc_id: Optional[str] = None
-            cp_acc_disp: Optional[str] = None
-            cp_amt: Optional[Decimal] = None
-            cp_ccy: Optional[str] = None
-            local_tz: Optional[str] = None
-            utc_off: Optional[str] = None
-            bank_ts: Optional[str] = None
-            bank_tz: Optional[str] = None
-            meta_appr_id: Optional[str] = None
-
-            # Parse heading meta badge if no META row exists (e.g. manually entered transaction)
-            title_badge = str(ws.cell(r_title, 8).value or "")
-            if "Merchant:" in title_badge:
-                merchant = title_badge.split("Merchant:", 1)[1].split("|")[0].strip() or None
-            after_ref = str(ws.cell(r_after, 9).value or "")
-            if after_ref.startswith("Ref:"):
-                bank_ref = after_ref[4:].strip() or None
-            elif after_ref.startswith("Receipt:"):
-                receipt_no = after_ref[8:].strip() or None
-
-            # Parse structured META row if present
-            if blk["meta_row"] is not None:
-                mr = blk["meta_row"]
-                c_val = str(ws.cell(mr, 3).value or "")
-                if c_val.startswith("type:") and c_val[5:] in TRANSACTION_TYPES:
-                    tx_type = c_val[5:]
-                d_val = str(ws.cell(mr, 4).value or "")
-                if d_val.startswith("flow:") and d_val[5:] in ("outgoing", "incoming", "non_monetary"):
-                    flow_direction = d_val[5:]
-                e_val = str(ws.cell(mr, 5).value or "")
-                if e_val.startswith("related:"):
-                    related_ids = [x.strip() for x in e_val[8:].split(",") if x.strip()]
-                f_val = str(ws.cell(mr, 6).value or "")
-                for part in f_val.split("|"):
-                    p = part.strip()
-                    if p.startswith("merchant="):
-                        merchant = p[9:].strip() or None
-                    elif p.startswith("receipt_no="):
-                        receipt_no = p[11:].strip() or None
-                    elif p.startswith("bank_ref="):
-                        bank_ref = p[9:].strip() or None
-                    elif p.startswith("fx="):
-                        fx_body = p[3:].strip()
-                        if "@" in fx_body:
-                            left_fx, rate_part = fx_body.split("@", 1)
-                            exch_rate = to_decimal(rate_part.strip())
-                        else:
-                            left_fx = fx_body
-                        tokens = left_fx.strip().split()
-                        if len(tokens) >= 2:
-                            purchase_amt = quantize_money(tokens[0])
-                            purchase_ccy = tokens[1].upper()
-
-                g_meta = evaluator.get_cell_value(sheet_name, f"G{mr}")
-                if g_meta is not None and str(g_meta).strip() != "":
-                    receipt_final = quantize_money(g_meta)
-                h_meta = evaluator.get_cell_value(sheet_name, f"H{mr}")
-                if h_meta is not None and str(h_meta).strip() != "":
-                    bank_ded = quantize_money(h_meta)
-
-                i_val = str(ws.cell(mr, 9).value or "")
-                for part in i_val.split("|"):
-                    p = part.strip()
-                    if p.startswith("sub="):
-                        receipt_sub = quantize_money(p[4:])
-                    elif p.startswith("tax="):
-                        receipt_tax = quantize_money(p[4:])
-                    elif p.startswith("rnd="):
-                        receipt_rnd = quantize_money(p[4:])
-
-                j_val = str(ws.cell(mr, 10).value or "")
-                for part in j_val.split(";"):
-                    p = part.strip()
-                    if p.startswith("cp="):
-                        segs = p[3:].split("|")
-                        if len(segs) >= 1 and segs[0]:
-                            cp_acc_id = segs[0]
-                        if len(segs) >= 2 and segs[1]:
-                            cp_acc_disp = segs[1]
-                        if len(segs) >= 3 and segs[2]:
-                            cp_amt = quantize_money(segs[2])
-                        if len(segs) >= 4 and segs[3]:
-                            cp_ccy = segs[3]
-                    elif p.startswith("tz="):
-                        local_tz = p[3:].strip() or None
-                    elif p.startswith("utc="):
-                        utc_off = p[4:].strip() or None
-                    elif p.startswith("bank_ts="):
-                        bank_ts = p[8:].strip() or None
-                    elif p.startswith("bank_tz="):
-                        bank_tz = p[8:].strip() or None
-                    elif p.startswith("appr="):
-                        meta_appr_id = p[5:].strip() or None
-
-            # Parse all obligation blocks (`OB-...`) and their `↳ Tx ...` settlement sub-rows!
-            obligations: List[ObligationRecord] = []
-            for ob_id, ob_r in blk["obligation_rows"]:
-                c_raw = str(ws.cell(ob_r, 3).value or "").strip()
-                ob_type = "receivable_shared"
-                counterparty = c_raw
-                m_type = re.match(r"^(.*)\s+\[([a-z_]+)\]$", c_raw)
-                if m_type:
-                    counterparty = m_type.group(1).strip()
-                    ob_type = m_type.group(2).strip()
-                status = str(ws.cell(ob_r, 4).value or "UNRESOLVED").strip()
-                summary_txt = str(ws.cell(ob_r, 5).value or "").strip()
-                orig_amt_v = evaluator.get_cell_value(sheet_name, f"G{ob_r}")
-                settled_v = evaluator.get_cell_value(sheet_name, f"I{ob_r}")
-                orig_amt_d = quantize_money(orig_amt_v if orig_amt_v is not None else ZERO)
-
-                settlements_list: List[SettlementPaymentRecord] = []
-                sr = ob_r + 1
-                while sr <= end_r:
-                    sb = str(ws.cell(sr, 2).value or "").strip()
-                    if not sb.startswith("↳"):
+                items: List[TransactionItem] = []
+                total_row: Optional[int] = None
+                rr = r_hdr + 1
+                while rr <= end_r:
+                    b_val = str(ws.cell(rr, 2).value or "").strip()
+                    if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
                         break
-                    m_stx = REP_TX_RE.search(sb)
-                    s_tx_id = m_stx.group(1) if m_stx else sb.lstrip("↳").strip()
-                    dt_tm = str(ws.cell(sr, 3).value or "").strip().split()
-                    s_date = dt_tm[0] if len(dt_tm) >= 1 else ""
-                    s_time = dt_tm[1] if len(dt_tm) >= 2 else ""
-                    s_country = str(ws.cell(sr, 4).value or "").strip()
-                    s_note = str(ws.cell(sr, 5).value or "").strip()
-                    s_amt_v = evaluator.get_cell_value(sheet_name, f"I{sr}")
-                    s_amt_d = quantize_money(s_amt_v if s_amt_v is not None else ZERO)
-                    s_link = ws.cell(sr, 10).hyperlink.target if ws.cell(sr, 10).hyperlink else None
-                    t_wb = None
-                    t_sh = None
-                    if s_link:
-                        if "#" in s_link:
-                            left_l, right_l = s_link.split("#", 1)
-                            t_wb = left_l or None
-                            t_sh = right_l.split("!", 1)[0].strip("'")
-                    settlements_list.append(
-                        SettlementPaymentRecord(
-                            settlement_tx_id=s_tx_id,
-                            amount=s_amt_d,
-                            local_date=s_date,
-                            local_time=s_time,
-                            country=s_country,
-                            target_sheet=t_sh,
-                            target_workbook_rel=t_wb,
-                            note=s_note,
+                    if b_val == tx_id:
+                        total_row = rr
+                        break
+                    if ITEM_ID_RE.match(b_val):
+                        r1, r2, r3 = rr, rr + 1, rr + 2
+                        final_v = evaluator.get_cell_value(sheet_name, f"G{r1}")
+                        pre_v = evaluator.get_cell_value(sheet_name, f"G{r2}")
+                        tax_v = evaluator.get_cell_value(sheet_name, f"G{r3}")
+                        run_bal_v = evaluator.get_cell_value(sheet_name, f"H{r1}")
+
+                        default_tax_mode = (
+                            "unknown" if tax_v is None
+                            else ("exempt" if quantize_money(tax_v) == ZERO else "exclusive")
                         )
+                        note_info = _parse_item_note(
+                            str(ws.cell(r2, 6).value or "").strip() or None,
+                            default_tax_mode,
+                        )
+                        items.append(
+                            TransactionItem(
+                                item_id=b_val,
+                                description=str(ws.cell(r1, 6).value or "").strip(),
+                                category=str(ws.cell(r1, 5).value or "").strip(),
+                                subcategory=str(ws.cell(r2, 5).value or "").strip(),
+                                pre_tax_price=quantize_money(pre_v) if pre_v is not None else None,
+                                tax_amount=quantize_money(tax_v) if tax_v is not None else None,
+                                tax_rate_percent=note_info["tax_rate"],
+                                tax_mode=note_info["tax_mode"],
+                                discount_amount=note_info["disc_amt"],
+                                service_charge_amount=note_info["svc_amt"],
+                                final_price=quantize_money(final_v if final_v is not None else ZERO),
+                                original_currency=note_info["orig_ccy"],
+                                original_amount=note_info["orig_amt"],
+                                running_balance=quantize_money(run_bal_v) if run_bal_v is not None else None,
+                                note=note_info["clean_note"],
+                            )
+                        )
+                        rr += 3
+                        continue
+                    rr += 1
+
+                anchor_r = total_row if total_row is not None else (r_hdr + 1)
+                local_dt = _coerce_excel_date(ws.cell(anchor_r, 3).value) or _coerce_excel_date(ws.cell(r_hdr + 1, 3).value)
+                local_tm = _coerce_excel_time(ws.cell(anchor_r + 1, 3).value) or _coerce_excel_time(ws.cell(r_hdr + 2, 3).value)
+                country = str(ws.cell(anchor_r + 2, 3).value or ws.cell(r_hdr + 3, 3).value or "").strip()
+                primary_cat = str(ws.cell(anchor_r, 5).value or (items[0].category if items else "")).strip()
+                primary_sub = str(ws.cell(anchor_r + 1, 5).value or (items[0].subcategory if items else "")).strip()
+                summary_desc = str(ws.cell(anchor_r, 6).value or blk["title"]).strip()
+                gps = str(ws.cell(anchor_r, 9).value or "").strip() or None
+                loc_name = str(ws.cell(anchor_r + 1, 9).value or "").strip() or None
+
+                proof_cell = ws.cell(anchor_r, 10)
+                proof_text = str(proof_cell.value or "").strip()
+                proof_link = proof_cell.hyperlink.target if proof_cell.hyperlink else None
+                proof_rel_from_root = _resolve_hyperlink_relative(workbook_path, proof_link, project_root)
+
+                tx_type = _infer_tx_type(primary_cat, primary_sub, flow_direction)
+                merchant: Optional[str] = None
+                receipt_no: Optional[str] = None
+                bank_ref: Optional[str] = None
+
+                title_badge = str(ws.cell(r_title, 8).value or "")
+                if "Merchant:" in title_badge:
+                    merchant = title_badge.split("Merchant:", 1)[1].split("|")[0].strip() or None
+                after_ref = str(ws.cell(r_after, 9).value or "")
+                if after_ref.startswith("Ref:"):
+                    bank_ref = after_ref[4:].strip() or None
+                elif after_ref.startswith("Receipt:"):
+                    receipt_no = after_ref[8:].strip() or None
+
+                meta = (
+                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"])
+                    if blk["meta_row"] is not None
+                    else {}
+                )
+                if meta.get("tx_type") in TRANSACTION_TYPES:
+                    tx_type = meta["tx_type"]
+                if meta.get("flow_direction") in ("outgoing", "incoming", "non_monetary"):
+                    flow_direction = meta["flow_direction"]
+                if meta.get("merchant") is not None:
+                    merchant = meta["merchant"]
+                if meta.get("receipt_no") is not None:
+                    receipt_no = meta["receipt_no"]
+                if meta.get("bank_ref") is not None:
+                    bank_ref = meta["bank_ref"]
+
+                obligations: List[ObligationRecord] = []
+                for ob_d in _parse_block_obligations(ws, evaluator, sheet_name, blk):
+                    ob_rec = ObligationRecord(
+                        obligation_id=ob_d["obligation_id"],
+                        obligation_type=ob_d["obligation_type"],
+                        counterparty=ob_d["counterparty"],
+                        currency=account.currency,
+                        original_amount=ob_d["original_amount"],
+                        status=ob_d["status"] or "UNRESOLVED",
+                        summary_text=ob_d["summary_text"],
+                        settlements=ob_d["settlements"],
+                        forfeited_amount=ob_d["forfeited_amount"],
+                        written_off_amount=ob_d["written_off_amount"],
                     )
-                    sr += 1
+                    ob_rec.refresh_status()
+                    obligations.append(ob_rec)
 
-                sum_rep = sum((s.amount for s in settlements_list), ZERO)
-                settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_rep)
-                extra_loss = max(ZERO, quantize_money(settled_tot_d - sum_rep))
-                if status == "FORFEITED":
-                    forf_amt = extra_loss
-                    wo_amt = ZERO
-                elif status == "WRITTEN OFF":
-                    forf_amt = ZERO
-                    wo_amt = extra_loss
-                elif extra_loss > ZERO:
-                    # Preserve partial forfeiture or partial write-off on PARTIALLY RESOLVED obligations
-                    if "forfeit" in summary_txt.lower() or ob_type.startswith("deposit_"):
-                        forf_amt = extra_loss
-                        wo_amt = ZERO
-                    else:
-                        forf_amt = ZERO
-                        wo_amt = extra_loss
-                else:
-                    forf_amt = ZERO
-                    wo_amt = ZERO
+                if local_dt is None or local_tm is None:
+                    raise ValueError(
+                        f"Canonical Excel transaction '{tx_id}' in {workbook_path.name} sheet '{sheet_name}' "
+                        f"is missing a valid date ({local_dt}) or time ({local_tm})."
+                    )
 
-                ob_rec = ObligationRecord(
-                    obligation_id=ob_id,
-                    obligation_type=ob_type,
-                    counterparty=counterparty,
-                    currency=account.currency,
-                    original_amount=orig_amt_d,
-                    status=status,
-                    summary_text=summary_txt,
-                    settlements=settlements_list,
-                    forfeited_amount=forf_amt,
-                    written_off_amount=wo_amt,
+                meta_appr_id = meta.get("appr_id")
+                records.append(
+                    TransactionRecord(
+                        transaction_id=tx_id,
+                        account_id=account.account_id,
+                        account_display_name=account.display_name,
+                        currency=account.currency,
+                        transaction_type=tx_type,
+                        title=blk["title"],
+                        summary_description=summary_desc,
+                        primary_category=primary_cat,
+                        primary_subcategory=primary_sub,
+                        local_date=local_dt,
+                        local_time=local_tm,
+                        country=country,
+                        income_cycle=cycle_heading,
+                        items=items,
+                        verified_total=verified_total,
+                        balance_before=bal_before,
+                        balance_after=bal_after,
+                        local_timezone=meta.get("local_tz"),
+                        utc_offset=meta.get("utc_off"),
+                        bank_timestamp=meta.get("bank_ts"),
+                        bank_timezone=meta.get("bank_tz"),
+                        gps_coordinates=gps,
+                        location_name=loc_name,
+                        merchant=merchant,
+                        receipt_number=receipt_no,
+                        bank_reference=bank_ref,
+                        receipt_subtotal=meta.get("receipt_sub"),
+                        receipt_tax_total=meta.get("receipt_tax"),
+                        receipt_final_total=meta.get("receipt_final"),
+                        receipt_rounding_adjustment=meta.get("receipt_rnd", ZERO),
+                        bank_deduction=meta.get("bank_ded"),
+                        purchase_currency=meta.get("purchase_ccy"),
+                        purchase_amount=meta.get("purchase_amt"),
+                        exchange_rate=meta.get("exch_rate"),
+                        flow_direction=flow_direction,
+                        counterparty_account_id=meta.get("cp_acc_id"),
+                        counterparty_account_display=meta.get("cp_acc_disp"),
+                        counterparty_currency=meta.get("cp_ccy"),
+                        counterparty_amount=meta.get("cp_amt"),
+                        related_transaction_ids=list(meta.get("related_ids", [])),
+                        obligations=obligations,
+                        evidence=_parse_proof_labels_to_evidence(proof_text, proof_link),
+                        html_proof_relative_path=proof_rel_from_root,
+                        owner_approval=({"commit_approval_id": meta_appr_id} if meta_appr_id else {}),
+                        is_canonical=local_dt >= CANONICAL_START_DATE,
+                    )
                 )
-                ob_rec.refresh_status()
-                obligations.append(ob_rec)
-
-            if local_dt is None or local_tm is None:
-                # Raise clear error rather than fabricating date/time on malformed Excel
-                raise ValueError(
-                    f"Canonical Excel transaction '{tx_id}' in {workbook_path.name} sheet '{sheet_name}' "
-                    f"is missing a valid date ({local_dt}) or time ({local_tm})."
-                )
-
-            tx = TransactionRecord(
-                transaction_id=tx_id,
-                account_id=account.account_id,
-                account_display_name=account.display_name,
-                currency=account.currency,
-                transaction_type=tx_type,
-                title=blk["title"],
-                summary_description=summary_desc,
-                primary_category=primary_cat,
-                primary_subcategory=primary_sub,
-                local_date=local_dt,
-                local_time=local_tm,
-                country=country,
-                income_cycle=cycle_heading,
-                items=items,
-                verified_total=verified_total,
-                balance_before=bal_before,
-                balance_after=bal_after,
-                local_timezone=local_tz,
-                utc_offset=utc_off,
-                bank_timestamp=bank_ts,
-                bank_timezone=bank_tz,
-                gps_coordinates=gps,
-                location_name=loc_name,
-                merchant=merchant,
-                receipt_number=receipt_no,
-                bank_reference=bank_ref,
-                receipt_subtotal=receipt_sub,
-                receipt_tax_total=receipt_tax,
-                receipt_final_total=receipt_final,
-                receipt_rounding_adjustment=receipt_rnd,
-                bank_deduction=bank_ded,
-                purchase_currency=purchase_ccy,
-                purchase_amount=purchase_amt,
-                exchange_rate=exch_rate,
-                flow_direction=flow_direction,
-                counterparty_account_id=cp_acc_id,
-                counterparty_account_display=cp_acc_disp,
-                counterparty_currency=cp_ccy,
-                counterparty_amount=cp_amt,
-                related_transaction_ids=related_ids,
-                obligations=obligations,
-                evidence=_parse_proof_labels_to_evidence(proof_text, proof_link),
-                html_proof_relative_path=proof_rel_from_root,
-                owner_approval=({"commit_approval_id": meta_appr_id} if meta_appr_id else {}),
-                is_canonical=local_dt >= CANONICAL_START_DATE,
-            )
-            records.append(tx)
+    finally:
+        if owns_wb:
+            wb.close()
 
     return records, formula_res
 
 
-def read_canonical_workbook_summary(workbook_path: Path) -> Dict[str, Any]:
-    wb = openpyxl.load_workbook(workbook_path, data_only=False)
-    evaluator = WorkbookFormulaEvaluator(wb)
-    eval_res = evaluator.evaluate_all()
+def read_canonical_workbook_summary(
+    workbook_path: Path,
+    *,
+    _preloaded: Optional[Tuple[openpyxl.Workbook, WorkbookFormulaEvaluator, FormulaValidationResult]] = None,
+) -> Dict[str, Any]:
+    owns_wb = _preloaded is None
+    if owns_wb:
+        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        evaluator = WorkbookFormulaEvaluator(wb)
+        eval_res = evaluator.evaluate_all()
+    else:
+        wb, evaluator, eval_res = _preloaded
 
     sheets_out: List[Dict[str, Any]] = []
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
-        blocks = find_transaction_blocks(ws)
-        opening_val = evaluator.get_cell_value(sheet_name, "H4")
-        tx_list: List[Dict[str, Any]] = []
-        for blk in blocks:
-            r_title = blk["start_row"]
-            r_before = blk["bal_before_row"]
-            r_after = blk["bal_after_row"]
-            verified_amt = evaluator.get_cell_value(sheet_name, f"G{r_title}")
-            bal_before = evaluator.get_cell_value(sheet_name, f"H{r_before}")
-            bal_after = evaluator.get_cell_value(sheet_name, f"H{r_after}")
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            blocks = find_transaction_blocks(ws)
+            opening_val = evaluator.get_cell_value(sheet_name, "H4")
+            tx_list: List[Dict[str, Any]] = []
+            for blk in blocks:
+                r_title = blk["start_row"]
+                r_before = blk["bal_before_row"]
+                r_after = blk["bal_after_row"]
+                verified_amt = evaluator.get_cell_value(sheet_name, f"G{r_title}")
+                bal_before = evaluator.get_cell_value(sheet_name, f"H{r_before}")
+                bal_after = evaluator.get_cell_value(sheet_name, f"H{r_after}")
 
-            total_row = None
-            for rr in range(blk["header_row"] + 1, blk["end_row"] + 1):
-                if str(ws.cell(rr, 2).value or "").strip() == blk["tx_id"]:
-                    total_row = rr
-                    break
+                total_row = None
+                for rr in range(blk["header_row"] + 1, blk["end_row"] + 1):
+                    if str(ws.cell(rr, 2).value or "").strip() == blk["tx_id"]:
+                        total_row = rr
+                        break
 
-            tot_final = evaluator.get_cell_value(sheet_name, f"G{total_row}") if total_row else None
-            tot_bal = evaluator.get_cell_value(sheet_name, f"H{total_row}") if total_row else None
-            proof_cell = ws.cell(total_row, 10) if total_row else None
+                tot_final = evaluator.get_cell_value(sheet_name, f"G{total_row}") if total_row else None
+                tot_bal = evaluator.get_cell_value(sheet_name, f"H{total_row}") if total_row else None
+                proof_cell = ws.cell(total_row, 10) if total_row else None
 
-            tx_date_val = ws.cell(total_row, 3).value if total_row else None
-            tx_time_val = ws.cell(total_row + 1, 3).value if total_row else None
-            tx_country = ws.cell(total_row + 2, 3).value if total_row else None
+                tx_date_val = ws.cell(total_row, 3).value if total_row else None
+                tx_time_val = ws.cell(total_row + 1, 3).value if total_row else None
+                tx_country = ws.cell(total_row + 2, 3).value if total_row else None
 
-            obs: List[Dict[str, Any]] = []
-            for ob_id, ob_r in blk["obligation_rows"]:
-                obs.append(
+                obs: List[Dict[str, Any]] = [
                     {
                         "obligation_id": ob_id,
                         "counterparty": ws.cell(ob_r, 3).value,
@@ -2033,44 +2089,48 @@ def read_canonical_workbook_summary(workbook_path: Path) -> Dict[str, Any]:
                         "remaining_amount": str(quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}"))),
                         "settled_amount": str(quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}"))),
                     }
-                )
+                    for ob_id, ob_r in blk["obligation_rows"]
+                ]
 
-            tx_list.append(
+                tx_list.append(
+                    {
+                        "tx_id": blk["tx_id"],
+                        "title": blk["title"],
+                        "start_row": r_title,
+                        "end_row": blk["end_row"],
+                        "verified_total": str(quantize_money(verified_amt)) if verified_amt is not None else None,
+                        "calculated_total": str(quantize_money(tot_final)) if tot_final is not None else None,
+                        "balance_before": str(quantize_money(bal_before)) if bal_before is not None else None,
+                        "balance_after": str(quantize_money(bal_after)) if bal_after is not None else None,
+                        "total_row_balance": str(quantize_money(tot_bal)) if tot_bal is not None else None,
+                        "local_date": (
+                            tx_date_val.strftime("%Y-%m-%d")
+                            if isinstance(tx_date_val, (date, datetime))
+                            else str(tx_date_val or "")
+                        ),
+                        "local_time": (
+                            tx_time_val.strftime("%H:%M:%S")
+                            if isinstance(tx_time_val, (time, datetime))
+                            else str(tx_time_val or "")
+                        ),
+                        "country": str(tx_country or ""),
+                        "proof_text": str(proof_cell.value or "") if proof_cell else "",
+                        "proof_hyperlink": (
+                            proof_cell.hyperlink.target if (proof_cell and proof_cell.hyperlink) else None
+                        ),
+                        "obligations": obs,
+                    }
+                )
+            sheets_out.append(
                 {
-                    "tx_id": blk["tx_id"],
-                    "title": blk["title"],
-                    "start_row": r_title,
-                    "end_row": blk["end_row"],
-                    "verified_total": str(quantize_money(verified_amt)) if verified_amt is not None else None,
-                    "calculated_total": str(quantize_money(tot_final)) if tot_final is not None else None,
-                    "balance_before": str(quantize_money(bal_before)) if bal_before is not None else None,
-                    "balance_after": str(quantize_money(bal_after)) if bal_after is not None else None,
-                    "total_row_balance": str(quantize_money(tot_bal)) if tot_bal is not None else None,
-                    "local_date": (
-                        tx_date_val.strftime("%Y-%m-%d")
-                        if isinstance(tx_date_val, (date, datetime))
-                        else str(tx_date_val or "")
-                    ),
-                    "local_time": (
-                        tx_time_val.strftime("%H:%M:%S")
-                        if isinstance(tx_time_val, (time, datetime))
-                        else str(tx_time_val or "")
-                    ),
-                    "country": str(tx_country or ""),
-                    "proof_text": str(proof_cell.value or "") if proof_cell else "",
-                    "proof_hyperlink": (
-                        proof_cell.hyperlink.target if (proof_cell and proof_cell.hyperlink) else None
-                    ),
-                    "obligations": obs,
+                    "sheet_name": sheet_name,
+                    "opening_balance": str(quantize_money(opening_val)) if opening_val is not None else None,
+                    "transactions": tx_list,
                 }
             )
-        sheets_out.append(
-            {
-                "sheet_name": sheet_name,
-                "opening_balance": str(quantize_money(opening_val)) if opening_val is not None else None,
-                "transactions": tx_list,
-            }
-        )
+    finally:
+        if owns_wb:
+            wb.close()
 
     return {
         "workbook": str(workbook_path),
@@ -2093,216 +2153,161 @@ def _extract_currency_from_num_format(num_fmt: Optional[str]) -> str:
 def parse_master_workbook(
     master_path: Path,
     project_root: Optional[Path] = None,
+    *,
+    _preloaded: Optional[Tuple[openpyxl.Workbook, WorkbookFormulaEvaluator, FormulaValidationResult]] = None,
 ) -> Tuple[List[Dict[str, Any]], FormulaValidationResult]:
     """Read-only full financial parser for Master workbooks (handles mixed accounts & currencies)."""
-    wb = openpyxl.load_workbook(master_path, data_only=False)
-    evaluator = WorkbookFormulaEvaluator(wb)
-    formula_res = evaluator.evaluate_all()
+    owns_wb = _preloaded is None
+    if owns_wb:
+        wb = openpyxl.load_workbook(master_path, data_only=False)
+        evaluator = WorkbookFormulaEvaluator(wb)
+        formula_res = evaluator.evaluate_all()
+    else:
+        wb, evaluator, formula_res = _preloaded
 
     records: List[Dict[str, Any]] = []
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
-        blocks = find_transaction_blocks(ws)
-        if not blocks:
-            continue
-        cycle_heading = str(ws["B2"].value or "").strip()
-        if not cycle_heading or "Uninitialized" in cycle_heading:
-            cycle_heading = sheet_name
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            blocks = find_transaction_blocks(ws)
+            if not blocks:
+                continue
+            cycle_heading = str(ws["B2"].value or "").strip()
+            if not cycle_heading or "Uninitialized" in cycle_heading:
+                cycle_heading = sheet_name
 
-        for blk in blocks:
-            tx_id = blk["tx_id"]
-            r_title = blk["start_row"]
-            r_before = blk["bal_before_row"]
-            r_after = blk["bal_after_row"]
-            r_hdr = blk["header_row"]
-            end_r = blk["end_row"]
+            for blk in blocks:
+                tx_id = blk["tx_id"]
+                r_title = blk["start_row"]
+                r_before = blk["bal_before_row"]
+                r_after = blk["bal_after_row"]
+                r_hdr = blk["header_row"]
+                end_r = blk["end_row"]
 
-            currency = _extract_currency_from_num_format(ws.cell(r_title, 7).number_format)
-            verified_raw = evaluator.get_cell_value(sheet_name, f"G{r_title}")
-            bal_before_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
-            bal_after_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
-            verified_total = quantize_money(verified_raw if verified_raw is not None else ZERO)
-            bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO)
-            bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before)
-            flow_direction = _infer_flow_from_formula(ws.cell(r_after, 8).value)
+                currency = _extract_currency_from_num_format(ws.cell(r_title, 7).number_format)
+                verified_raw = evaluator.get_cell_value(sheet_name, f"G{r_title}")
+                bal_before_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
+                bal_after_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
+                verified_total = quantize_money(verified_raw if verified_raw is not None else ZERO)
+                bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO)
+                bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before)
+                flow_direction = _infer_flow_from_formula(ws.cell(r_after, 8).value)
 
-            items: List[Dict[str, Any]] = []
-            total_row: Optional[int] = None
-            rr = r_hdr + 1
-            while rr <= end_r:
-                b_val = str(ws.cell(rr, 2).value or "").strip()
-                if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
-                    break
-                if b_val == tx_id:
-                    total_row = rr
-                    break
-                if ITEM_ID_RE.match(b_val):
-                    r1, r2, r3 = rr, rr + 1, rr + 2
-                    final_v = evaluator.get_cell_value(sheet_name, f"G{r1}")
-                    pre_v = evaluator.get_cell_value(sheet_name, f"G{r2}")
-                    tax_v = evaluator.get_cell_value(sheet_name, f"G{r3}")
-                    run_bal_v = evaluator.get_cell_value(sheet_name, f"H{r1}")
-                    item_link = ws.cell(r1, 10).hyperlink.target if ws.cell(r1, 10).hyperlink else None
-                    items.append(
-                        {
-                            "item_id": b_val,
-                            "description": str(ws.cell(r1, 6).value or "").strip(),
-                            "category": str(ws.cell(r1, 5).value or "").strip(),
-                            "subcategory": str(ws.cell(r2, 5).value or "").strip(),
-                            "pre_tax_price": str(quantize_money(pre_v)) if pre_v is not None else None,
-                            "tax_amount": str(quantize_money(tax_v)) if tax_v is not None else None,
-                            "final_price": str(quantize_money(final_v if final_v is not None else ZERO)),
-                            "running_balance": str(quantize_money(run_bal_v)) if run_bal_v is not None else None,
-                            "proof_hyperlink": item_link,
-                        }
-                    )
-                    rr += 3
-                    continue
-                rr += 1
-
-            anchor_r = total_row if total_row is not None else (r_hdr + 1)
-            local_dt = _coerce_excel_date(ws.cell(anchor_r, 3).value)
-            local_tm = _coerce_excel_time(ws.cell(anchor_r + 1, 3).value)
-            country = str(ws.cell(anchor_r + 2, 3).value or "").strip()
-            acc_display = str(ws.cell(anchor_r, 4).value or ws.cell(r_before, 9).value or "").strip()
-            primary_cat = str(ws.cell(anchor_r, 5).value or "").strip()
-            primary_sub = str(ws.cell(anchor_r + 1, 5).value or "").strip()
-            summary_desc = str(ws.cell(anchor_r, 6).value or "").strip()
-            tot_final = evaluator.get_cell_value(sheet_name, f"G{anchor_r}") if total_row else None
-            tot_bal = evaluator.get_cell_value(sheet_name, f"H{anchor_r}") if total_row else None
-
-            proof_cell = ws.cell(anchor_r, 10)
-            proof_text = str(proof_cell.value or "").strip()
-            proof_link = proof_cell.hyperlink.target if proof_cell.hyperlink else None
-            proof_rel_root: Optional[str] = None
-            if proof_link and project_root is not None:
-                try:
-                    resolved = (master_path.parent / proof_link).resolve()
-                    proof_rel_root = Path(os.path.relpath(resolved, project_root.resolve())).as_posix()
-                except Exception:
-                    proof_rel_root = proof_link
-
-            tx_type = ""
-            related_ids: List[str] = []
-            cp_acc_id: Optional[str] = None
-            cp_amt: Optional[str] = None
-            cp_ccy: Optional[str] = None
-            if blk.get("meta_row") is not None:
-                mr = blk["meta_row"]
-                c_val = str(ws.cell(mr, 3).value or "")
-                if c_val.startswith("type:"):
-                    tx_type = c_val[5:].strip()
-                d_val = str(ws.cell(mr, 4).value or "")
-                if d_val.startswith("flow:"):
-                    flow_direction = d_val[5:].strip()
-                e_val = str(ws.cell(mr, 5).value or "")
-                if e_val.startswith("related:"):
-                    related_ids = [x.strip() for x in e_val[8:].split(",") if x.strip()]
-                j_val = str(ws.cell(mr, 10).value or "")
-                for seg in j_val.split(";"):
-                    s = seg.strip()
-                    if s.startswith("cp="):
-                        parts = s[3:].split("|")
-                        if len(parts) >= 1 and parts[0]:
-                            cp_acc_id = parts[0]
-                        if len(parts) >= 3 and parts[2]:
-                            cp_amt = str(quantize_money(parts[2]))
-                        if len(parts) >= 4 and parts[3]:
-                            cp_ccy = parts[3]
-
-            obligations: List[Dict[str, Any]] = []
-            for ob_id, ob_r in blk["obligation_rows"]:
-                c_raw = str(ws.cell(ob_r, 3).value or "").strip()
-                ob_type = "receivable_shared"
-                counterparty = c_raw
-                m_type = re.match(r"^(.*)\s+\[([a-z_]+)\]$", c_raw)
-                if m_type:
-                    counterparty = m_type.group(1).strip()
-                    ob_type = m_type.group(2).strip()
-                status = str(ws.cell(ob_r, 4).value or "").strip()
-                summary_txt = str(ws.cell(ob_r, 5).value or "").strip()
-                orig_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{ob_r}") or ZERO)
-                rem_v = quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}") or ZERO)
-                set_v = quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}") or ZERO)
-                settlements_list: List[Dict[str, str]] = []
-                sr = ob_r + 1
-                while sr <= end_r:
-                    sb = str(ws.cell(sr, 2).value or "").strip()
-                    if not sb.startswith("↳"):
+                items: List[Dict[str, Any]] = []
+                total_row: Optional[int] = None
+                rr = r_hdr + 1
+                while rr <= end_r:
+                    b_val = str(ws.cell(rr, 2).value or "").strip()
+                    if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
                         break
-                    m_stx = REP_TX_RE.search(sb)
-                    s_tx_id = m_stx.group(1) if m_stx else sb.lstrip("↳").strip()
-                    s_amt = quantize_money(evaluator.get_cell_value(sheet_name, f"I{sr}") or ZERO)
-                    settlements_list.append({"settlement_tx_id": s_tx_id, "amount": str(s_amt)})
-                    sr += 1
-                sum_rep = quantize_money(
-                    sum((quantize_money(s["amount"]) for s in settlements_list), ZERO)
+                    if b_val == tx_id:
+                        total_row = rr
+                        break
+                    if ITEM_ID_RE.match(b_val):
+                        r1, r2, r3 = rr, rr + 1, rr + 2
+                        final_v = evaluator.get_cell_value(sheet_name, f"G{r1}")
+                        pre_v = evaluator.get_cell_value(sheet_name, f"G{r2}")
+                        tax_v = evaluator.get_cell_value(sheet_name, f"G{r3}")
+                        run_bal_v = evaluator.get_cell_value(sheet_name, f"H{r1}")
+                        item_link = ws.cell(r1, 10).hyperlink.target if ws.cell(r1, 10).hyperlink else None
+                        items.append(
+                            {
+                                "item_id": b_val,
+                                "description": str(ws.cell(r1, 6).value or "").strip(),
+                                "category": str(ws.cell(r1, 5).value or "").strip(),
+                                "subcategory": str(ws.cell(r2, 5).value or "").strip(),
+                                "pre_tax_price": str(quantize_money(pre_v)) if pre_v is not None else None,
+                                "tax_amount": str(quantize_money(tax_v)) if tax_v is not None else None,
+                                "final_price": str(quantize_money(final_v if final_v is not None else ZERO)),
+                                "running_balance": str(quantize_money(run_bal_v)) if run_bal_v is not None else None,
+                                "proof_hyperlink": item_link,
+                            }
+                        )
+                        rr += 3
+                        continue
+                    rr += 1
+
+                anchor_r = total_row if total_row is not None else (r_hdr + 1)
+                local_dt = _coerce_excel_date(ws.cell(anchor_r, 3).value)
+                local_tm = _coerce_excel_time(ws.cell(anchor_r + 1, 3).value)
+                country = str(ws.cell(anchor_r + 2, 3).value or "").strip()
+                acc_display = str(ws.cell(anchor_r, 4).value or ws.cell(r_before, 9).value or "").strip()
+                primary_cat = str(ws.cell(anchor_r, 5).value or "").strip()
+                primary_sub = str(ws.cell(anchor_r + 1, 5).value or "").strip()
+                summary_desc = str(ws.cell(anchor_r, 6).value or "").strip()
+                tot_final = evaluator.get_cell_value(sheet_name, f"G{anchor_r}") if total_row else None
+                tot_bal = evaluator.get_cell_value(sheet_name, f"H{anchor_r}") if total_row else None
+
+                proof_cell = ws.cell(anchor_r, 10)
+                proof_text = str(proof_cell.value or "").strip()
+                proof_link = proof_cell.hyperlink.target if proof_cell.hyperlink else None
+                proof_rel_root = _resolve_hyperlink_relative(master_path, proof_link, project_root)
+
+                meta = (
+                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"])
+                    if blk.get("meta_row") is not None
+                    else {}
                 )
-                extra_loss = max(ZERO, quantize_money(set_v - sum_rep))
-                if status == "FORFEITED":
-                    forf_amt = extra_loss
-                    wo_amt = ZERO
-                elif status == "WRITTEN OFF":
-                    forf_amt = ZERO
-                    wo_amt = extra_loss
-                elif extra_loss > ZERO:
-                    if "forfeit" in summary_txt.lower() or ob_type.startswith("deposit_"):
-                        forf_amt = extra_loss
-                        wo_amt = ZERO
-                    else:
-                        forf_amt = ZERO
-                        wo_amt = extra_loss
-                else:
-                    forf_amt = ZERO
-                    wo_amt = ZERO
-                obligations.append(
+                tx_type = meta.get("tx_type") or ""
+                if meta.get("flow_direction") is not None:
+                    flow_direction = meta["flow_direction"]
+                cp_amt = str(meta["cp_amt"]) if meta.get("cp_amt") is not None else None
+
+                obligations: List[Dict[str, Any]] = [
                     {
-                        "obligation_id": ob_id,
-                        "obligation_type": ob_type,
-                        "counterparty": counterparty,
-                        "status": status,
-                        "original_amount": str(orig_v),
-                        "settled_amount": str(sum_rep),
-                        "forfeited_amount": str(forf_amt),
-                        "written_off_amount": str(wo_amt),
-                        "total_resolved_amount": str(set_v),
-                        "remaining_amount": str(rem_v),
-                        "settlements": settlements_list,
+                        "obligation_id": ob_d["obligation_id"],
+                        "obligation_type": ob_d["obligation_type"],
+                        "counterparty": ob_d["counterparty"],
+                        "status": ob_d["status"],
+                        "original_amount": str(ob_d["original_amount"]),
+                        "settled_amount": str(ob_d["sum_repayments"]),
+                        "forfeited_amount": str(ob_d["forfeited_amount"]),
+                        "written_off_amount": str(ob_d["written_off_amount"]),
+                        "total_resolved_amount": str(ob_d["settled_total"]),
+                        "remaining_amount": str(ob_d["remaining_amount"]),
+                        "settlements": [
+                            {"settlement_tx_id": s.settlement_tx_id, "amount": str(s.amount)}
+                            for s in ob_d["settlements"]
+                        ],
+                    }
+                    for ob_d in _parse_block_obligations(ws, evaluator, sheet_name, blk)
+                ]
+
+                records.append(
+                    {
+                        "sheet_name": sheet_name,
+                        "income_cycle": cycle_heading,
+                        "tx_id": tx_id,
+                        "title": blk["title"],
+                        "account_display_name": acc_display,
+                        "currency": currency,
+                        "transaction_type": tx_type,
+                        "flow_direction": flow_direction,
+                        "local_date": local_dt.isoformat() if local_dt else "",
+                        "local_time": local_tm.strftime("%H:%M:%S") if local_tm else "",
+                        "country": country,
+                        "primary_category": primary_cat,
+                        "primary_subcategory": primary_sub,
+                        "summary_description": summary_desc,
+                        "verified_total": str(verified_total),
+                        "calculated_total": str(quantize_money(tot_final)) if tot_final is not None else None,
+                        "balance_before": str(bal_before),
+                        "balance_after": str(bal_after),
+                        "total_row_balance": str(quantize_money(tot_bal)) if tot_bal is not None else None,
+                        "items": items,
+                        "obligations": obligations,
+                        "related_transaction_ids": list(meta.get("related_ids", [])),
+                        "counterparty_account_id": meta.get("cp_acc_id"),
+                        "counterparty_amount": cp_amt,
+                        "counterparty_currency": meta.get("cp_ccy"),
+                        "proof_text": proof_text,
+                        "proof_hyperlink": proof_link,
+                        "html_proof_relative_path": proof_rel_root,
                     }
                 )
-
-            records.append(
-                {
-                    "sheet_name": sheet_name,
-                    "income_cycle": cycle_heading,
-                    "tx_id": tx_id,
-                    "title": blk["title"],
-                    "account_display_name": acc_display,
-                    "currency": currency,
-                    "transaction_type": tx_type,
-                    "flow_direction": flow_direction,
-                    "local_date": local_dt.isoformat() if local_dt else "",
-                    "local_time": local_tm.strftime("%H:%M:%S") if local_tm else "",
-                    "country": country,
-                    "primary_category": primary_cat,
-                    "primary_subcategory": primary_sub,
-                    "summary_description": summary_desc,
-                    "verified_total": str(verified_total),
-                    "calculated_total": str(quantize_money(tot_final)) if tot_final is not None else None,
-                    "balance_before": str(bal_before),
-                    "balance_after": str(bal_after),
-                    "total_row_balance": str(quantize_money(tot_bal)) if tot_bal is not None else None,
-                    "items": items,
-                    "obligations": obligations,
-                    "related_transaction_ids": related_ids,
-                    "counterparty_account_id": cp_acc_id,
-                    "counterparty_amount": cp_amt,
-                    "counterparty_currency": cp_ccy,
-                    "proof_text": proof_text,
-                    "proof_hyperlink": proof_link,
-                    "html_proof_relative_path": proof_rel_root,
-                }
-            )
+    finally:
+        if owns_wb:
+            wb.close()
     return records, formula_res
 
 
@@ -2310,11 +2315,16 @@ def verify_workbook_block_formula_semantics(
     workbook_path: Path,
     *,
     is_master: bool = False,
+    _preloaded: Optional[Tuple[openpyxl.Workbook, WorkbookFormulaEvaluator, FormulaValidationResult]] = None,
 ) -> Dict[str, Any]:
     """Read-only semantic accounting verification of Excel formulas and running-balance continuity."""
-    wb = openpyxl.load_workbook(workbook_path, data_only=False)
-    evaluator = WorkbookFormulaEvaluator(wb)
-    eval_res = evaluator.evaluate_all()
+    owns_wb = _preloaded is None
+    if owns_wb:
+        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        evaluator = WorkbookFormulaEvaluator(wb)
+        eval_res = evaluator.evaluate_all()
+    else:
+        wb, evaluator, eval_res = _preloaded
 
     errors: List[str] = list(eval_res.errors)
     by_tx_id: Dict[str, List[str]] = {}
@@ -2323,247 +2333,244 @@ def verify_workbook_block_formula_semantics(
         errors.append(msg)
         by_tx_id.setdefault(tid, []).append(msg)
 
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
-        blocks = find_transaction_blocks(ws)
-        if not blocks:
-            continue
-
-        opening_raw = evaluator.get_cell_value(sheet_name, "H4") if not is_master else None
-        prev_bal_after: Optional[Decimal] = (
-            quantize_money(opening_raw) if (not is_master and opening_raw is not None) else None
-        )
-
-        for blk in blocks:
-            tid = blk["tx_id"]
-            r_title = blk["start_row"]
-            r_before = blk["bal_before_row"]
-            r_after = blk["bal_after_row"]
-            r_hdr = blk["header_row"]
-            end_r = blk["end_row"]
-
-            v_amt = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r_title}") or ZERO)
-            b_bef_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
-            b_aft_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
-            if b_bef_raw is None or b_aft_raw is None:
-                _add_tx_err(tid, f"Tx {tid} ({sheet_name}): Missing Balance Before or Balance After value.")
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            blocks = find_transaction_blocks(ws)
+            if not blocks:
                 continue
-            b_bef = quantize_money(b_bef_raw)
-            b_aft = quantize_money(b_aft_raw)
 
-            # Consecutive balance continuity on canonical account sheets
-            if not is_master and prev_bal_after is not None and b_bef != prev_bal_after:
-                _add_tx_err(
-                    tid,
-                    f"Tx {tid} ({sheet_name}): Balance continuity broken — expected balance_before "
-                    f"{prev_bal_after:.2f} (from prior tx/opening), found {b_bef:.2f}.",
-                )
-            prev_bal_after = b_aft
-
-            flow = _infer_flow_from_formula(ws.cell(r_after, 8).value)
-            if blk.get("meta_row") is not None:
-                d_meta = str(ws.cell(blk["meta_row"], 4).value or "")
-                if d_meta.startswith("flow:"):
-                    flow = d_meta[5:].strip()
-
-            expected_aft = (
-                quantize_money(b_bef - v_amt)
-                if flow == "outgoing"
-                else (quantize_money(b_bef + v_amt) if flow == "incoming" else b_bef)
+            opening_raw = evaluator.get_cell_value(sheet_name, "H4") if not is_master else None
+            prev_bal_after: Optional[Decimal] = (
+                quantize_money(opening_raw) if (not is_master and opening_raw is not None) else None
             )
-            if b_aft != expected_aft:
-                _add_tx_err(
-                    tid,
-                    f"Tx {tid} ({sheet_name}): Heading Balance After ({b_aft:.2f}) != "
-                    f"independently calculated Balance After ({expected_aft:.2f}) for flow='{flow}'.",
+
+            for blk in blocks:
+                tid = blk["tx_id"]
+                r_title = blk["start_row"]
+                r_before = blk["bal_before_row"]
+                r_after = blk["bal_after_row"]
+                r_hdr = blk["header_row"]
+                end_r = blk["end_row"]
+
+                v_amt = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r_title}") or ZERO)
+                b_bef_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
+                b_aft_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
+                if b_bef_raw is None or b_aft_raw is None:
+                    _add_tx_err(tid, f"Tx {tid} ({sheet_name}): Missing Balance Before or Balance After value.")
+                    continue
+                b_bef = quantize_money(b_bef_raw)
+                b_aft = quantize_money(b_aft_raw)
+
+                if not is_master and prev_bal_after is not None and b_bef != prev_bal_after:
+                    _add_tx_err(
+                        tid,
+                        f"Tx {tid} ({sheet_name}): Balance continuity broken — expected balance_before "
+                        f"{prev_bal_after:.2f} (from prior tx/opening), found {b_bef:.2f}.",
+                    )
+                prev_bal_after = b_aft
+
+                meta = (
+                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"])
+                    if blk.get("meta_row") is not None
+                    else {}
                 )
+                flow = meta.get("flow_direction") or _infer_flow_from_formula(ws.cell(r_after, 8).value)
+                rnd_adj = meta.get("receipt_rnd", ZERO)
 
-            # Check rounding adjustment from META if present
-            rnd_adj = ZERO
-            if blk.get("meta_row") is not None:
-                i_meta = str(ws.cell(blk["meta_row"], 9).value or "")
-                for part in i_meta.split("|"):
-                    p = part.strip()
-                    if p.startswith("rnd="):
-                        rnd_adj = quantize_money(p[4:])
+                expected_aft = (
+                    quantize_money(b_bef - v_amt)
+                    if flow == "outgoing"
+                    else (quantize_money(b_bef + v_amt) if flow == "incoming" else b_bef)
+                )
+                if b_aft != expected_aft:
+                    _add_tx_err(
+                        tid,
+                        f"Tx {tid} ({sheet_name}): Heading Balance After ({b_aft:.2f}) != "
+                        f"independently calculated Balance After ({expected_aft:.2f}) for flow='{flow}'.",
+                    )
 
-            # Walk every item block and verify item math + item-level running balance
-            running = b_bef
-            item_final_sum = ZERO
-            item_pre_sum = ZERO
-            item_tax_sum = ZERO
-            total_row: Optional[int] = None
-            rr = r_hdr + 1
-            while rr <= end_r:
-                b_val = str(ws.cell(rr, 2).value or "").strip()
-                if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
-                    break
-                if b_val == tid:
-                    total_row = rr
-                    break
-                if ITEM_ID_RE.match(b_val):
-                    r1, r2, r3 = rr, rr + 1, rr + 2
-                    f_val = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r1}") or ZERO)
-                    pre_raw = evaluator.get_cell_value(sheet_name, f"G{r2}")
-                    tax_raw = evaluator.get_cell_value(sheet_name, f"G{r3}")
-                    run_raw = evaluator.get_cell_value(sheet_name, f"H{r1}")
+                running = b_bef
+                item_final_sum = ZERO
+                item_pre_sum = ZERO
+                item_tax_sum = ZERO
+                total_row: Optional[int] = None
+                rr = r_hdr + 1
+                while rr <= end_r:
+                    b_val = str(ws.cell(rr, 2).value or "").strip()
+                    if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
+                        break
+                    if b_val == tid:
+                        total_row = rr
+                        break
+                    if ITEM_ID_RE.match(b_val):
+                        r1, r2, r3 = rr, rr + 1, rr + 2
+                        f_val = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r1}") or ZERO)
+                        pre_raw = evaluator.get_cell_value(sheet_name, f"G{r2}")
+                        tax_raw = evaluator.get_cell_value(sheet_name, f"G{r3}")
+                        run_raw = evaluator.get_cell_value(sheet_name, f"H{r1}")
 
-                    # Verify pre_tax + tax - discount + service == final_price
-                    note_txt = str(ws.cell(r2, 6).value or "")
-                    disc_v = ZERO
-                    svc_v = ZERO
-                    for seg in note_txt.split("|"):
-                        s = seg.strip()
-                        md = DISC_NOTE_RE.match(s)
-                        if md:
-                            disc_v = quantize_money(md.group(1))
-                        ms = SVC_NOTE_RE.match(s)
-                        if ms:
-                            svc_v = quantize_money(ms.group(1))
+                        note_info = _parse_item_note(str(ws.cell(r2, 6).value or ""), "exclusive")
+                        disc_v = note_info["disc_amt"]
+                        svc_v = note_info["svc_amt"]
 
-                    if pre_raw is not None:
-                        pre_d = quantize_money(pre_raw)
-                        tax_d = quantize_money(tax_raw) if tax_raw is not None else ZERO
-                        item_pre_sum += pre_d
-                        if tax_raw is not None:
-                            item_tax_sum += tax_d
-                        exp_item_final = quantize_money(pre_d + tax_d - disc_v + svc_v)
-                        if f_val != exp_item_final:
+                        if pre_raw is not None:
+                            pre_d = quantize_money(pre_raw)
+                            tax_d = quantize_money(tax_raw) if tax_raw is not None else ZERO
+                            item_pre_sum += pre_d
+                            if tax_raw is not None:
+                                item_tax_sum += tax_d
+                            exp_item_final = quantize_money(pre_d + tax_d - disc_v + svc_v)
+                            if f_val != exp_item_final:
+                                _add_tx_err(
+                                    tid,
+                                    f"Tx {tid} item {b_val} ({sheet_name}): Final price ({f_val:.2f}) != "
+                                    f"pre_tax({pre_d:.2f}) + tax({tax_d:.2f}) - disc({disc_v:.2f}) + svc({svc_v:.2f}) = {exp_item_final:.2f}.",
+                                )
+
+                        item_final_sum += f_val
+                        if flow == "outgoing":
+                            running = quantize_money(running - f_val)
+                        elif flow == "incoming":
+                            running = quantize_money(running + f_val)
+
+                        if run_raw is None or quantize_money(run_raw) != running:
                             _add_tx_err(
                                 tid,
-                                f"Tx {tid} item {b_val} ({sheet_name}): Final price ({f_val:.2f}) != "
-                                f"pre_tax({pre_d:.2f}) + tax({tax_d:.2f}) - disc({disc_v:.2f}) + svc({svc_v:.2f}) = {exp_item_final:.2f}.",
+                                f"Tx {tid} item {b_val} ({sheet_name}): Running balance "
+                                f"({run_raw}) != expected running balance ({running:.2f}).",
                             )
+                        rr += 3
+                        continue
+                    rr += 1
 
-                    item_final_sum += f_val
-                    if flow == "outgoing":
-                        running = quantize_money(running - f_val)
-                    elif flow == "incoming":
-                        running = quantize_money(running + f_val)
-
-                    if run_raw is None or quantize_money(run_raw) != running:
-                        _add_tx_err(
-                            tid,
-                            f"Tx {tid} item {b_val} ({sheet_name}): Running balance "
-                            f"({run_raw}) != expected running balance ({running:.2f}).",
-                        )
-                    rr += 3
-                    continue
-                rr += 1
-
-            if total_row is None:
-                _add_tx_err(tid, f"Tx {tid} ({sheet_name}): Missing bottom total row.")
-            else:
-                tot_final_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row}") or ZERO)
-                tot_pre_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 1}") or ZERO)
-                tot_tax_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 2}") or ZERO)
-                tot_bal_raw = evaluator.get_cell_value(sheet_name, f"H{total_row}")
-
-                exp_tot_final = quantize_money(item_final_sum + rnd_adj)
-                if tot_final_v != exp_tot_final:
-                    _add_tx_err(
-                        tid,
-                        f"Tx {tid} ({sheet_name}): Total row final ({tot_final_v:.2f}) != "
-                        f"sum of items + rounding ({exp_tot_final:.2f}).",
-                    )
-                if tot_final_v != v_amt:
-                    _add_tx_err(
-                        tid,
-                        f"Tx {tid} ({sheet_name}): Total row final ({tot_final_v:.2f}) != "
-                        f"heading verified total ({v_amt:.2f}).",
-                    )
-                if tot_pre_v != quantize_money(item_pre_sum):
-                    _add_tx_err(
-                        tid,
-                        f"Tx {tid} ({sheet_name}): Total row pre-tax subtotal ({tot_pre_v:.2f}) != "
-                        f"sum of item pre-tax prices ({quantize_money(item_pre_sum):.2f}).",
-                    )
-                if tot_tax_v != quantize_money(item_tax_sum):
-                    _add_tx_err(
-                        tid,
-                        f"Tx {tid} ({sheet_name}): Total row tax ({tot_tax_v:.2f}) != "
-                        f"sum of item taxes ({quantize_money(item_tax_sum):.2f}).",
-                    )
-                if tot_bal_raw is None or quantize_money(tot_bal_raw) != b_aft:
-                    _add_tx_err(
-                        tid,
-                        f"Tx {tid} ({sheet_name}): Total row balance ({tot_bal_raw}) != "
-                        f"heading Balance After ({b_aft:.2f}).",
-                    )
-                if rnd_adj == ZERO and running != b_aft:
-                    _add_tx_err(
-                        tid,
-                        f"Tx {tid} ({sheet_name}): Last item running balance ({running:.2f}) != "
-                        f"heading Balance After ({b_aft:.2f}).",
-                    )
-
-            # Verify obligation rows math & status consistency
-            for ob_id, ob_r in blk["obligation_rows"]:
-                orig_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{ob_r}") or ZERO)
-                rem_v = quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}") or ZERO)
-                set_v = quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}") or ZERO)
-                status = str(ws.cell(ob_r, 4).value or "").strip().upper()
-                if status in ("TREAT", "NO REPAYMENT REQUIRED"):
-                    if rem_v != ZERO:
-                        _add_tx_err(
-                            tid,
-                            f"Tx {tid} obligation {ob_id}: TREAT obligation has non-zero remaining ({rem_v:.2f}).",
-                        )
+                if total_row is None:
+                    _add_tx_err(tid, f"Tx {tid} ({sheet_name}): Missing bottom total row.")
                 else:
-                    exp_rem = max(ZERO, quantize_money(orig_v - set_v))
-                    if rem_v != exp_rem:
+                    tot_final_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row}") or ZERO)
+                    tot_pre_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 1}") or ZERO)
+                    tot_tax_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 2}") or ZERO)
+                    tot_bal_raw = evaluator.get_cell_value(sheet_name, f"H{total_row}")
+
+                    exp_tot_final = quantize_money(item_final_sum + rnd_adj)
+                    if tot_final_v != exp_tot_final:
                         _add_tx_err(
                             tid,
-                            f"Tx {tid} obligation {ob_id}: Remaining ({rem_v:.2f}) != max(0, {orig_v:.2f} - {set_v:.2f}) = {exp_rem:.2f}.",
+                            f"Tx {tid} ({sheet_name}): Total row final ({tot_final_v:.2f}) != "
+                            f"sum of items + rounding ({exp_tot_final:.2f}).",
                         )
-                    if status == "RESOLVED" and rem_v != ZERO:
+                    if tot_final_v != v_amt:
                         _add_tx_err(
                             tid,
-                            f"Tx {tid} obligation {ob_id}: Marked RESOLVED but remaining is {rem_v:.2f}.",
+                            f"Tx {tid} ({sheet_name}): Total row final ({tot_final_v:.2f}) != "
+                            f"heading verified total ({v_amt:.2f}).",
                         )
-                    if status == "UNRESOLVED" and set_v > ZERO:
+                    if tot_pre_v != quantize_money(item_pre_sum):
                         _add_tx_err(
                             tid,
-                            f"Tx {tid} obligation {ob_id}: Marked UNRESOLVED but settled amount is {set_v:.2f}.",
+                            f"Tx {tid} ({sheet_name}): Total row pre-tax subtotal ({tot_pre_v:.2f}) != "
+                            f"sum of item pre-tax prices ({quantize_money(item_pre_sum):.2f}).",
                         )
+                    if tot_tax_v != quantize_money(item_tax_sum):
+                        _add_tx_err(
+                            tid,
+                            f"Tx {tid} ({sheet_name}): Total row tax ({tot_tax_v:.2f}) != "
+                            f"sum of item taxes ({quantize_money(item_tax_sum):.2f}).",
+                        )
+                    if tot_bal_raw is None or quantize_money(tot_bal_raw) != b_aft:
+                        _add_tx_err(
+                            tid,
+                            f"Tx {tid} ({sheet_name}): Total row balance ({tot_bal_raw}) != "
+                            f"heading Balance After ({b_aft:.2f}).",
+                        )
+                    if rnd_adj == ZERO and running != b_aft:
+                        _add_tx_err(
+                            tid,
+                            f"Tx {tid} ({sheet_name}): Last item running balance ({running:.2f}) != "
+                            f"heading Balance After ({b_aft:.2f}).",
+                        )
+
+                for ob_id, ob_r in blk["obligation_rows"]:
+                    orig_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{ob_r}") or ZERO)
+                    rem_v = quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}") or ZERO)
+                    set_v = quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}") or ZERO)
+                    status = str(ws.cell(ob_r, 4).value or "").strip().upper()
+                    if status in ("TREAT", "NO REPAYMENT REQUIRED"):
+                        if rem_v != ZERO:
+                            _add_tx_err(
+                                tid,
+                                f"Tx {tid} obligation {ob_id}: TREAT obligation has non-zero remaining ({rem_v:.2f}).",
+                            )
+                    else:
+                        exp_rem = max(ZERO, quantize_money(orig_v - set_v))
+                        if rem_v != exp_rem:
+                            _add_tx_err(
+                                tid,
+                                f"Tx {tid} obligation {ob_id}: Remaining ({rem_v:.2f}) != max(0, {orig_v:.2f} - {set_v:.2f}) = {exp_rem:.2f}.",
+                            )
+                        if status == "RESOLVED" and rem_v != ZERO:
+                            _add_tx_err(
+                                tid,
+                                f"Tx {tid} obligation {ob_id}: Marked RESOLVED but remaining is {rem_v:.2f}.",
+                            )
+                        if status == "UNRESOLVED" and set_v > ZERO:
+                            _add_tx_err(
+                                tid,
+                                f"Tx {tid} obligation {ob_id}: Marked UNRESOLVED but settled amount is {set_v:.2f}.",
+                            )
+    finally:
+        if owns_wb:
+            wb.close()
 
     return {"ok": len(errors) == 0, "errors": errors, "by_tx_id": by_tx_id}
 
 
-def compute_workbook_financial_digest(workbook_path: Path) -> str:
+def compute_workbook_financial_digest(
+    workbook_path: Path,
+    *,
+    _preloaded: Optional[Tuple[openpyxl.Workbook, WorkbookFormulaEvaluator]] = None,
+) -> str:
     """Compute a deterministic SHA-256 digest of a workbook's pure financial & formula content,
     excluding volatile timestamps and ZIP archive metadata (Audit Round 2 Section 8).
     """
-    wb = openpyxl.load_workbook(workbook_path, data_only=False)
-    evaluator = WorkbookFormulaEvaluator(wb)
+    owns_wb = _preloaded is None
+    if owns_wb:
+        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        evaluator = WorkbookFormulaEvaluator(wb)
+    else:
+        wb, evaluator = _preloaded
     payload: List[Dict[str, Any]] = []
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
-        rows_data: List[List[Any]] = []
-        for r in range(1, ws.max_row + 1):
-            row_vals: List[Any] = []
-            non_empty = False
-            for c in range(1, min(ws.max_column, 12) + 1):
-                cell = ws.cell(r, c)
-                v = cell.value
-                link = cell.hyperlink.target if cell.hyperlink else None
-                if isinstance(v, (date, datetime, time)):
-                    v_norm: Any = v.isoformat()
-                elif isinstance(v, Decimal):
-                    v_norm = str(v)
-                elif isinstance(v, float):
-                    v_norm = f"{v:.6f}"
-                else:
-                    v_norm = v
-                eval_v = None
-                if isinstance(v, str) and v.startswith("="):
-                    ev = evaluator.get_cell_value(sheet_name, cell.coordinate)
-                    eval_v = str(ev) if ev is not None else None
-                if v_norm is not None or link is not None:
-                    non_empty = True
-                row_vals.append([v_norm, eval_v, link, cell.number_format if v_norm is not None else None])
-            if non_empty:
-                rows_data.append([r, row_vals])
-        payload.append({"sheet": sheet_name, "rows": rows_data})
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            rows_data: List[List[Any]] = []
+            for r in range(1, ws.max_row + 1):
+                row_vals: List[Any] = []
+                non_empty = False
+                for c in range(1, min(ws.max_column, 12) + 1):
+                    cell = ws.cell(r, c)
+                    v = cell.value
+                    link = cell.hyperlink.target if cell.hyperlink else None
+                    if isinstance(v, (date, datetime, time)):
+                        v_norm: Any = v.isoformat()
+                    elif isinstance(v, Decimal):
+                        v_norm = str(v)
+                    elif isinstance(v, float):
+                        v_norm = f"{v:.6f}"
+                    else:
+                        v_norm = v
+                    eval_v = None
+                    if isinstance(v, str) and v.startswith("="):
+                        ev = evaluator.get_cell_value(sheet_name, cell.coordinate)
+                        eval_v = str(ev) if ev is not None else None
+                    if v_norm is not None or link is not None:
+                        non_empty = True
+                    row_vals.append([v_norm, eval_v, link, cell.number_format if v_norm is not None else None])
+                if non_empty:
+                    rows_data.append([r, row_vals])
+            payload.append({"sheet": sheet_name, "rows": rows_data})
+    finally:
+        if owns_wb:
+            wb.close()
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
