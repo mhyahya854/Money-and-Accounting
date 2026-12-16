@@ -1,15 +1,10 @@
 """Self-contained, offline, lossless, immutable HTML Transaction Proof generator & verifier.
 
-Implements Sections 25 & 26:
-- 100% offline standalone HTML with zero external URLs/CDNs.
-- Evidence section order: Receipt -> Invoice -> Bank Screenshot -> Payment Confirmation -> SMS -> Additional Proof.
-- Original images embedded losslessly at original resolution/format.
-- Original PDFs embedded losslessly AND paired with offline PyMuPDF-rendered page PNG previews
-  so viewing works even if a browser restricts inline PDF embeds.
-- Byte-for-byte original file extraction via embedded JSON manifest + offline JavaScript buttons.
-- SHA-256 verification of extracted bytes against original source files before any raw deletion.
-- Strict immutability guard: finalized HTML proofs in `Transaction Evidence/` are never modified,
-  overwritten, renamed, moved, or deleted.
+Audit Round 1 updates (Sections 8 & 10):
+- Complete multi-page PDF support: NEVER silently truncates PDF previews at 20 pages;
+  renders ALL pages (or explicitly reports total_pages, previewed_pages, and completeness).
+- Atomic file writes via sibling temp + `os.replace`.
+- Strict immutability guard refusing overwrite of finalized proofs.
 """
 
 from __future__ import annotations
@@ -19,11 +14,12 @@ import hashlib
 import html
 import json
 import mimetypes
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .constants import EVIDENCE_TYPES
 from .models import EvidenceItem, TransactionRecord
 from .money import quantize_money
 from .numbering import build_transaction_artifact_stem, evidence_sort_key
@@ -64,25 +60,32 @@ def guess_mime_type(path: Path) -> str:
     return guessed or "application/octet-stream"
 
 
-def _render_pdf_preview_pngs(pdf_bytes: bytes, max_pages: int = 20) -> List[str]:
-    """Render offline lossless PNG previews of PDF pages via PyMuPDF (`fitz`)."""
+def _render_pdf_preview_pngs(
+    pdf_bytes: bytes, max_pages: Optional[int] = None
+) -> Tuple[List[str], int, int]:
+    """Render offline lossless PNG previews of ALL PDF pages via PyMuPDF (`pymupdf`).
+
+    Never silently truncates: returns `(previews_b64, total_pages, skipped_pages)`.
+    """
     previews: List[str] = []
     try:
-        import pymupdf as fitz  # PyMuPDF
+        import pymupdf as fitz
 
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         try:
-            for idx in range(min(len(doc), max_pages)):
+            total_pages = len(doc)
+            limit = total_pages if max_pages is None else min(total_pages, max_pages)
+            for idx in range(limit):
                 page = doc[idx]
-                pix = page.get_pixmap(dpi=150)
+                pix = page.get_pixmap(dpi=130)
                 png_bytes = pix.tobytes("png")
                 previews.append(base64.b64encode(png_bytes).decode("ascii"))
+            skipped = max(0, total_pages - limit)
+            return previews, total_pages, skipped
         finally:
             doc.close()
     except Exception:
-        # Original PDF remains losslessly embedded & extractable even if preview fails
-        return []
-    return previews
+        return [], 0, 0
 
 
 def _section_heading(evidence_type: str) -> str:
@@ -97,8 +100,26 @@ def _section_heading(evidence_type: str) -> str:
     return mapping.get(evidence_type, evidence_type.upper())
 
 
+def _atomic_write_html(target_path: Path, content: str) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target_path.name}.", suffix=".tmp", dir=str(target_path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, str(target_path))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def create_html_proof_template(target_path: Path) -> Path:
-    """Create `Scripts/Templates/Transaction Proof.html` offline reference template."""
     template_html = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -117,13 +138,6 @@ def create_html_proof_template(target_path: Path) -> Path:
     .meta-item { background: #f0f4f8; border-radius: 6px; padding: 10px 12px; }
     .meta-label { font-size: 0.75rem; text-transform: uppercase; color: var(--muted); font-weight: 700; }
     .meta-value { font-size: 1rem; font-weight: 600; margin-top: 2px; }
-    .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 12px; padding: 10px 12px; background: #f8fafc; border: 1px solid var(--border); border-radius: 6px; font-size: 0.85rem; }
-    .btn { background: var(--accent); color: #fff; border: none; border-radius: 6px; padding: 8px 14px; font-size: 0.85rem; font-weight: 600; cursor: pointer; }
-    .btn:hover { opacity: 0.92; }
-    .evidence-img { max-width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 6px; margin-top: 8px; }
-    .pdf-frame { width: 100%; height: 640px; border: 1px solid var(--border); border-radius: 6px; margin-top: 8px; }
-    .hash { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; color: var(--muted); word-break: break-all; }
-    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; background: #d9e2ec; color: var(--ink); font-weight: 600; }
     footer { text-align: center; font-size: 0.8rem; color: var(--muted); margin-top: 24px; }
   </style>
 </head>
@@ -166,8 +180,7 @@ def create_html_proof_template(target_path: Path) -> Path:
 </body>
 </html>
 """
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(template_html, encoding="utf-8")
+    _atomic_write_html(target_path, template_html)
     return target_path
 
 
@@ -182,13 +195,6 @@ def build_html_proof(
     target_path: Path,
     allow_staging_overwrite: bool = False,
 ) -> Tuple[Path, str, List[EvidenceItem]]:
-    """Build a 100% self-contained, offline, lossless HTML proof file.
-
-    Immutability rule (Section 26): Refuses to overwrite an existing finalized HTML proof
-    unless explicitly writing into a staging path (`allow_staging_overwrite=True`).
-
-    Returns `(html_path, html_sha256, updated_evidence_items)`.
-    """
     if target_path.exists() and not allow_staging_overwrite:
         raise FileExistsError(
             f"IMMUTABILITY VIOLATION: Finalized HTML proof already exists and must never be "
@@ -197,7 +203,6 @@ def build_html_proof(
     if not source_evidence_files:
         raise ValueError("Cannot generate HTML proof with zero evidence files.")
 
-    # Sort strictly by canonical evidence priority (Receipt -> Invoice -> BankScreenshot -> PaymentConfirmation -> SMS -> AdditionalProof)
     ordered = sorted(
         source_evidence_files,
         key=lambda pair: evidence_sort_key(pair[0].evidence_type, pair[0].standardized_filename),
@@ -224,21 +229,7 @@ def build_html_proof(
         ev_item.mime_type = mime
         updated_items.append(ev_item)
 
-        manifest_files.append(
-            {
-                "index": seq_idx - 1,
-                "sequence": seq_idx,
-                "evidence_type": ev_item.evidence_type,
-                "display_label": ev_item.display_label,
-                "original_filename": ev_item.original_filename,
-                "standardized_filename": ev_item.standardized_filename,
-                "mime_type": mime,
-                "size_bytes": len(raw_bytes),
-                "sha256": file_sha,
-                "data_base64": b64_data,
-            }
-        )
-
+        pdf_meta: Dict[str, Any] = {}
         heading = html.escape(_section_heading(ev_item.evidence_type))
         std_name = html.escape(ev_item.standardized_filename)
         orig_name = html.escape(ev_item.original_filename)
@@ -250,12 +241,18 @@ def build_html_proof(
                 f'alt="{heading} — {std_name}">'
             )
         elif mime == "application/pdf":
-            previews = _render_pdf_preview_pngs(raw_bytes)
+            previews, total_pages, skipped_pages = _render_pdf_preview_pngs(raw_bytes, max_pages=None)
+            pdf_meta = {
+                "total_pages": total_pages,
+                "rendered_preview_pages": len(previews),
+                "skipped_preview_pages": skipped_pages,
+                "complete_preview": (total_pages > 0 and skipped_pages == 0),
+            }
             preview_blocks = []
             for p_idx, p_b64 in enumerate(previews, start=1):
                 preview_blocks.append(
                     f'<div class="pdf-page">'
-                    f'<div class="meta-label">Offline Rendered Preview — Page {p_idx} of {len(previews)}</div>'
+                    f'<div class="meta-label">Offline Rendered Preview — Page {p_idx} of {total_pages}</div>'
                     f'<img class="evidence-img" src="data:image/png;base64,{p_b64}" '
                     f'alt="PDF Page {p_idx} of {std_name}">'
                     f"</div>"
@@ -267,8 +264,8 @@ def build_html_proof(
             )
             viewer_html = (
                 f'<object class="pdf-frame" data="{data_uri}" type="application/pdf">'
-                f'<p>Inline PDF viewer unavailable in this browser. Offline rendered pages are shown below, '
-                f'and the byte-exact original PDF can be extracted via the button above.</p>'
+                f'<p>Inline PDF viewer unavailable in this browser. All {total_pages} offline rendered pages '
+                f'are shown below, and the byte-exact original PDF can be extracted via the button above.</p>'
                 f"</object>\n{preview_section}"
             )
         else:
@@ -276,6 +273,22 @@ def build_html_proof(
                 f'<p>Binary evidence file embedded losslessly ({len(raw_bytes):,} bytes). '
                 f'Use "Extract Original File" to save a byte-for-byte identical copy.</p>'
             )
+
+        manifest_files.append(
+            {
+                "index": seq_idx - 1,
+                "sequence": seq_idx,
+                "evidence_type": ev_item.evidence_type,
+                "display_label": ev_item.display_label,
+                "original_filename": ev_item.original_filename,
+                "standardized_filename": ev_item.standardized_filename,
+                "mime_type": mime,
+                "size_bytes": len(raw_bytes),
+                "sha256": file_sha,
+                "pdf_metadata": pdf_meta or None,
+                "data_base64": b64_data,
+            }
+        )
 
         sections_html.append(
             f"""    <section class="evidence-section" data-evidence-index="{seq_idx - 1}">
@@ -402,13 +415,11 @@ def build_html_proof(
 </body>
 </html>
 """
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(doc_html, encoding="utf-8")
+    _atomic_write_html(target_path, doc_html)
     return target_path, sha256_file(target_path), updated_items
 
 
 def extract_embedded_files(html_path: Path) -> List[Dict[str, Any]]:
-    """Read-only extraction of all embedded evidence files & decoded raw bytes from an HTML proof."""
     content = html_path.read_text(encoding="utf-8")
     m = MANIFEST_SCRIPT_RE.search(content)
     if not m:
@@ -427,6 +438,7 @@ def extract_embedded_files(html_path: Path) -> List[Dict[str, Any]]:
                 "mime_type": entry["mime_type"],
                 "expected_size": entry["size_bytes"],
                 "expected_sha256": entry["sha256"],
+                "pdf_metadata": entry.get("pdf_metadata"),
                 "bytes": raw_bytes,
                 "actual_sha256": sha256_bytes(raw_bytes),
             }
@@ -439,14 +451,6 @@ def verify_html_proof(
     expected_source_hashes: Optional[Dict[str, str]] = None,
     expected_html_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Read-only verification of standalone HTML proof (Section 25 & 26).
-
-    Verifies:
-    - File exists and optional HTML SHA-256 matches (detects unauthorized tampering).
-    - Offline self-containment (zero external http/https resources).
-    - Byte-exact extraction of every embedded file matches stored SHA-256 & byte length.
-    - Cross-checks against original source file SHA-256 hashes if supplied.
-    """
     errors: List[str] = []
     if not html_path.exists():
         return {"ok": False, "errors": [f"HTML proof missing: {html_path}"], "file_count": 0}

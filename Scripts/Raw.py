@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
 """Raw.py — Principal Executable #1: Lightweight PP-OCR Raw Evidence Processor.
 
-Implements Section 12:
-1. Discovers all active registered accounts dynamically from `Account Registry.xlsx`.
-2. Scans every account's `Z-Raw/` folder for supported images & PDFs.
-3. Runs lightweight local PP-OCR (`PP-OCRv5_mobile`).
-4. Recognizes likely evidence type & extracts transaction metadata (never inventing timestamps).
-5. Groups related evidence safely within each account.
-6. Reserves permanent global canonical transaction numbers safely.
-7. Renames recognized files directly in place inside `Z-Raw/` using the approved convention:
-   `<TxID>_<YYYY-MM-DD>_<HHMMSS>_Transaction<TxID>_<Seq>-<EvidenceType>.<ext>`
-8. Preserves original incoming filenames and OCR results in `Z-Raw/.raw_metadata.json`.
-9. Is safely repeatable (idempotent) without re-renaming compliant files or double-reserving IDs.
-10. Never commits transactions, never edits canonical Excel workbooks, never moves or deletes raw files.
+Audit Round 1 updates (Sections 1, 5, 8, 10, 13):
+- Uses `grouping.build_grouping_plan()` so unrelated receipts with identical amounts,
+  same merchant, or nearby timestamps (within 10 minutes) are NEVER falsely merged.
+- Supports late-arriving evidence matching already-reserved transactions in Z-Raw.
+- Separates already-committed evidence retained in Z-Raw without re-renaming or re-grouping.
+- Enforces timezone safety: refuses to stamp an unconverted foreign bank-origin timestamp
+  into a finalized local filename when it conflicts with Travel timeline / lacks local verification.
+- Supports complete multi-page PDF OCR without silent truncation (reports page completeness).
+- Uses atomic checkpoints & portable relative metadata (zero absolute paths in `.raw_metadata.json`).
 """
 
 from __future__ import annotations
@@ -26,11 +23,10 @@ import subprocess
 import sys
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional
 
 
 def _maybe_reexec_in_local_venv() -> None:
-    """Automatically run inside the OS-appropriate isolated local `.venv` when available."""
     if os.environ.get("MONEY_ACCOUNTING_NO_REEXEC") == "1":
         return
     scripts_dir = Path(__file__).resolve().parent
@@ -45,7 +41,9 @@ def _maybe_reexec_in_local_venv() -> None:
             if Path(sys.executable).resolve() != venv_py.resolve():
                 env = dict(os.environ)
                 env["MONEY_ACCOUNTING_NO_REEXEC"] = "1"
-                rc = subprocess.call([str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]], env=env)
+                rc = subprocess.call(
+                    [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]], env=env
+                )
                 sys.exit(rc)
         except Exception:
             pass
@@ -54,7 +52,6 @@ def _maybe_reexec_in_local_venv() -> None:
 if __name__ == "__main__":
     _maybe_reexec_in_local_venv()
 
-# Ensure `Scripts/` is on sys.path for `accounting_core` imports
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
@@ -64,10 +61,14 @@ from accounting_core.constants import (  # noqa: E402
     EVIDENCE_TYPES,
     SUPPORTED_RAW_EXTENSIONS,
 )
+from accounting_core.grouping import (  # noqa: E402
+    RawEvidenceCandidate,
+    build_grouping_plan,
+)
 from accounting_core.html_proof import sha256_file  # noqa: E402
+from accounting_core.json_records import atomic_write_text  # noqa: E402
 from accounting_core.numbering import (  # noqa: E402
     build_evidence_filename,
-    evidence_sort_key,
     is_standardized_evidence_filename,
     parse_evidence_filename,
 )
@@ -80,10 +81,18 @@ from accounting_core.ocr_engine import (  # noqa: E402
 from accounting_core.paths import ProjectPaths, detect_os_family  # noqa: E402
 from accounting_core.recovery import ExecutionLock  # noqa: E402
 from accounting_core.registry import AccountRegistry  # noqa: E402
+from accounting_core.travel import lookup_travel_location_verified  # noqa: E402
 from accounting_core.workflow_engine import collect_existing_evidence_hashes  # noqa: E402
 
-
 METADATA_FILENAME = ".raw_metadata.json"
+
+# Default home timezone of known institutions strictly for foreign-timestamp conflict detection
+_INSTITUTION_DEFAULT_TZ = {
+    "maybank": ("Asia/Kuala_Lumpur", "+08:00"),
+    "touch 'n go": ("Asia/Kuala_Lumpur", "+08:00"),
+    "d360": ("Asia/Riyadh", "+03:00"),
+    "stc bank": ("Asia/Riyadh", "+03:00"),
+}
 
 
 def _load_raw_metadata(raw_dir: Path) -> Dict[str, Any]:
@@ -102,64 +111,48 @@ def _load_raw_metadata(raw_dir: Path) -> Dict[str, Any]:
 def _save_raw_metadata(raw_dir: Path, metadata: Dict[str, Any]) -> None:
     metadata["updated_at"] = datetime.now().isoformat(timespec="seconds")
     meta_path = raw_dir / METADATA_FILENAME
-    meta_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    atomic_write_text(meta_path, json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")
 
 
-def _can_group(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
-    """Determine if two recognized raw files in the same account belong to one transaction."""
-    pa: ParsedEvidenceInfo = a["parsed"]
-    pb: ParsedEvidenceInfo = b["parsed"]
-    if pa.evidence_type == "BankStatement" or pb.evidence_type == "BankStatement":
-        return False
-    if pa.local_date is None or pb.local_date is None or pa.local_date != pb.local_date:
-        return False
+def _check_foreign_bank_timestamp_conflict(
+    paths: ProjectPaths,
+    institution: str,
+    parsed: ParsedEvidenceInfo,
+) -> Optional[str]:
+    """Return warning reason if a bank-origin evidence timestamp appears to be in a foreign
+    bank timezone different from the owner's physical location (Audit #5).
+    """
+    if not parsed.is_bank_origin_timestamp or parsed.local_date is None or parsed.local_time is None:
+        return None
 
-    # Same receipt/bank ref -> definite match
-    if pa.bank_reference and pb.bank_reference and pa.bank_reference == pb.bank_reference:
-        return True
-    if pa.receipt_number and pb.receipt_number and pa.receipt_number == pb.receipt_number:
-        return True
+    bank_tz = parsed.detected_timezone
+    bank_off = parsed.detected_utc_offset
+    if not bank_tz and not bank_off:
+        default_tz = _INSTITUTION_DEFAULT_TZ.get(institution.strip().lower())
+        if default_tz:
+            bank_tz, bank_off = default_tz
 
-    # Exact timestamp match or within 10 minutes with compatible amount
-    if pa.local_time is not None and pb.local_time is not None:
-        dt_a = datetime.combine(pa.local_date, pa.local_time)
-        dt_b = datetime.combine(pb.local_date, pb.local_time)
-        delta_sec = abs((dt_a - dt_b).total_seconds())
-        if delta_sec == 0:
-            if pa.total_amount is None or pb.total_amount is None or pa.total_amount == pb.total_amount:
-                return True
-        elif delta_sec <= 600:
-            if (
-                pa.total_amount is not None
-                and pb.total_amount is not None
-                and pa.total_amount == pb.total_amount
-            ):
-                return True
-    return False
-
-
-def _group_recognized_files(candidates: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
-    """Deterministically group recognized evidence items belonging to the same transaction."""
-    groups: List[List[Dict[str, Any]]] = []
-    # Sort deterministically by date, time, priority, original name
-    ordered = sorted(
-        candidates,
-        key=lambda c: (
-            c["parsed"].local_date,
-            c["parsed"].local_time,
-            evidence_sort_key(c["parsed"].evidence_type or "AdditionalProof", c["path"].name),
-        ),
+    hint = lookup_travel_location_verified(
+        paths.journal_travel_timeline,
+        local_date_val=parsed.local_date,
+        local_time_val=parsed.local_time,
+        local_timezone=bank_tz,
+        utc_offset=bank_off,
     )
-    for item in ordered:
-        placed = False
-        for grp in groups:
-            if any(_can_group(existing, item) for existing in grp):
-                grp.append(item)
-                placed = True
-                break
-        if not placed:
-            groups.append([item])
-    return groups
+    if hint is None:
+        # If explicit foreign timezone tag differs from unknown physical location, leave pending
+        return None
+    if hint.ambiguous:
+        return (
+            f"Bank-origin timestamp falls on travel transition date ({', '.join(hint.candidate_countries)}); "
+            "cannot safely stamp finalized local time without owner confirmation."
+        )
+    if hint.utc_offset and bank_off and hint.utc_offset != bank_off:
+        return (
+            f"Foreign bank timestamp detected ({bank_tz or bank_off}) while Travel timeline places "
+            f"owner in {hint.country} ({hint.utc_offset}). Left pending to avoid stamping unconverted bank time."
+        )
+    return None
 
 
 def process_raw_folders(
@@ -167,8 +160,9 @@ def process_raw_folders(
     account_filter: Optional[str] = None,
     dry_run: bool = False,
     mock_ppocr: Optional[Callable[[Path], OCRRawResult]] = None,
+    simulate_interrupt_during_rename: bool = False,
 ) -> Dict[str, Any]:
-    """Run lightweight PP-OCR triage and direct renaming across all active accounts' Z-Raw folders."""
+    """Run lightweight PP-OCR triage, safe grouping, ID reservation, and direct Z-Raw naming."""
     paths = ProjectPaths.discover(root_dir)
     registry = AccountRegistry(paths)
     ocr = LocalOCREngine(paths, mock_ppocr=mock_ppocr)
@@ -191,12 +185,17 @@ def process_raw_folders(
         "dry_run": dry_run,
         "accounts_scanned": 0,
         "already_named": [],
+        "already_committed_retained": [],
         "renamed": [],
+        "late_arrival_attached": [],
+        "ambiguous_groups": [],
         "bank_statements_detected": [],
         "duplicates_flagged": [],
         "pending_verification": [],
         "errors": [],
     }
+
+    rename_cp_path = paths.temporary_dir / "checkpoint_raw_rename.json"
 
     with ExecutionLock(paths.temporary_dir, owner_script="Raw.py"):
         for acc in accounts:
@@ -205,32 +204,14 @@ def process_raw_folders(
                 continue
             summary["accounts_scanned"] += 1
             metadata = _load_raw_metadata(raw_dir)
-            seen_hashes_in_folder: Dict[str, str] = {}
 
             entries = sorted(
                 p for p in raw_dir.iterdir() if p.is_file() and not p.name.startswith(".")
             )
 
-            # First pass: catalog already-standardized files so duplicates & idempotency work cleanly
-            unprocessed: List[Path] = []
+            candidates: List[RawEvidenceCandidate] = []
+
             for fpath in entries:
-                if is_standardized_evidence_filename(fpath.name):
-                    f_sha = sha256_file(fpath)
-                    seen_hashes_in_folder[f_sha] = fpath.name
-                    summary["already_named"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "parsed_filename": parse_evidence_filename(fpath.name),
-                        }
-                    )
-                    continue
-                unprocessed.append(fpath)
-
-            recognized_candidates: List[Dict[str, Any]] = []
-
-            for fpath in unprocessed:
                 ext = fpath.suffix.lower()
                 if ext not in SUPPORTED_RAW_EXTENSIONS:
                     summary["pending_verification"].append(
@@ -244,30 +225,65 @@ def process_raw_folders(
                     continue
 
                 f_sha = sha256_file(fpath)
-                if f_sha in committed_hashes:
-                    summary["duplicates_flagged"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "sha256": f_sha,
-                            "reason": f"Exact duplicate of already committed evidence: {committed_hashes[f_sha]}",
-                        }
-                    )
-                    continue
-                if f_sha in seen_hashes_in_folder:
-                    summary["duplicates_flagged"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "sha256": f_sha,
-                            "reason": f"Exact duplicate of '{seen_hashes_in_folder[f_sha]}' inside Z-Raw",
-                        }
-                    )
-                    continue
-                seen_hashes_in_folder[f_sha] = fpath.name
 
+                # Already committed evidence retained in Z-Raw (NEVER re-group or re-rename!)
+                if f_sha in committed_hashes:
+                    candidates.append(
+                        RawEvidenceCandidate(
+                            file_path=fpath,
+                            sha256=f_sha,
+                            already_committed_ref=committed_hashes[f_sha],
+                            status="already_committed",
+                        )
+                    )
+                    summary["already_committed_retained"].append(
+                        {
+                            "account_id": acc.account_id,
+                            "account": acc.display_name,
+                            "filename": fpath.name,
+                            "sha256": f_sha,
+                            "committed_ref": committed_hashes[f_sha],
+                        }
+                    )
+                    continue
+
+                # Already standardized reserved filename -> load cached metadata & keep available for late-arrival grouping
+                if is_standardized_evidence_filename(fpath.name):
+                    pf = parse_evidence_filename(fpath.name)
+                    cached_entry = metadata.get("files", {}).get(fpath.name) or {}
+                    cached_parsed_dict = cached_entry.get("parsed") or {}
+                    parsed_stub = ParsedEvidenceInfo(
+                        evidence_type=pf["ev_type"] if pf else cached_parsed_dict.get("evidence_type"),
+                        merchant=cached_parsed_dict.get("merchant"),
+                        receipt_number=cached_parsed_dict.get("receipt_number"),
+                        bank_reference=cached_parsed_dict.get("bank_reference"),
+                        currency=cached_parsed_dict.get("currency"),
+                    )
+                    if cached_parsed_dict.get("total_amount"):
+                        from accounting_core.money import quantize_money
+
+                        parsed_stub.total_amount = quantize_money(cached_parsed_dict["total_amount"])
+                    candidates.append(
+                        RawEvidenceCandidate(
+                            file_path=fpath,
+                            sha256=f_sha,
+                            parsed=parsed_stub,
+                            standardized_info=pf,
+                            original_filename=cached_entry.get("original_filename") or fpath.name,
+                            status="reserved",
+                        )
+                    )
+                    summary["already_named"].append(
+                        {
+                            "account_id": acc.account_id,
+                            "account": acc.display_name,
+                            "filename": fpath.name,
+                            "parsed_filename": pf,
+                        }
+                    )
+                    continue
+
+                # Run lightweight PP-OCR across all pages
                 ocr_res = ocr.run_ppocr(fpath)
                 if not ocr_res.success:
                     summary["errors"].append(
@@ -289,15 +305,27 @@ def process_raw_folders(
 
                 parsed = parse_evidence_text(ocr_res)
 
-                # Multi-transaction bank statements must NOT receive a single-transaction ID
                 if parsed.evidence_type == "BankStatement":
+                    candidates.append(
+                        RawEvidenceCandidate(
+                            file_path=fpath,
+                            sha256=f_sha,
+                            ocr_result=ocr_res,
+                            parsed=parsed,
+                            evidence_type="BankStatement",
+                            status="bank_statement",
+                        )
+                    )
                     summary["bank_statements_detected"].append(
                         {
                             "account_id": acc.account_id,
                             "account": acc.display_name,
                             "filename": fpath.name,
                             "sha256": f_sha,
-                            "note": "Detected multi-transaction Bank Statement. Route to <YYYY>/Bank Statements/ via Transaction.py.",
+                            "total_pages": ocr_res.total_pages,
+                            "processed_pages": len(ocr_res.processed_pages),
+                            "is_complete": ocr_res.is_complete,
+                            "note": "Detected multi-transaction Bank Statement. Route via Transaction.py Bank Statements workflow.",
                         }
                     )
                     metadata["files"][fpath.name] = {
@@ -305,31 +333,44 @@ def process_raw_folders(
                         "sha256": f_sha,
                         "status": "bank_statement_pending_routing",
                         "ocr_engine": ocr_res.engine,
+                        "total_pages": ocr_res.total_pages,
+                        "processed_pages": ocr_res.processed_pages,
+                        "is_complete": ocr_res.is_complete,
                         "raw_ocr_text": ocr_res.raw_text,
                         "parsed": parsed.to_dict(),
                     }
                     continue
 
-                # Never guess missing identity or timestamp (Section 10)
-                if (
-                    not parsed.evidence_type
-                    or parsed.evidence_type == "Unrelated"
-                    or parsed.local_date is None
-                    or parsed.local_time is None
-                ):
-                    reasons = []
-                    if not parsed.evidence_type or parsed.evidence_type == "Unrelated":
-                        reasons.append("evidence type could not be reliably classified")
-                    if parsed.local_date is None:
-                        reasons.append("transaction date missing from OCR")
-                    if parsed.local_time is None:
-                        reasons.append("transaction time missing from OCR")
+                # Check completeness, identity, timestamp, historical date, & foreign bank timezone!
+                pending_reasons: List[str] = []
+                if not ocr_res.is_complete:
+                    pending_reasons.append(
+                        f"incomplete PDF OCR ({len(ocr_res.processed_pages)}/{ocr_res.total_pages} pages)"
+                    )
+                if not parsed.evidence_type or parsed.evidence_type == "Unrelated":
+                    pending_reasons.append("evidence type could not be reliably classified")
+                if parsed.local_date is None:
+                    pending_reasons.append("transaction date missing from OCR")
+                if parsed.local_time is None:
+                    pending_reasons.append("transaction time missing from OCR")
+                if parsed.local_date is not None and parsed.local_date < CANONICAL_START_DATE:
+                    pending_reasons.append(
+                        f"historical date {parsed.local_date.isoformat()} precedes canonical start "
+                        f"{CANONICAL_START_DATE.isoformat()} (must not consume canonical ID)"
+                    )
+                tz_conflict = _check_foreign_bank_timestamp_conflict(paths, acc.institution, parsed)
+                if tz_conflict:
+                    parsed.timestamp_requires_local_verification = True
+                    pending_reasons.append(tz_conflict)
+
+                if pending_reasons:
+                    reason_str = "Left pending for verification: " + "; ".join(pending_reasons)
                     summary["pending_verification"].append(
                         {
                             "account_id": acc.account_id,
                             "account": acc.display_name,
                             "filename": fpath.name,
-                            "reason": "Left pending for manual verification: " + "; ".join(reasons),
+                            "reason": reason_str,
                             "parsed": parsed.to_dict(),
                         }
                     )
@@ -337,90 +378,113 @@ def process_raw_folders(
                         "original_filename": fpath.name,
                         "sha256": f_sha,
                         "status": "pending_verification",
+                        "reason": reason_str,
                         "ocr_engine": ocr_res.engine,
                         "raw_ocr_text": ocr_res.raw_text,
                         "parsed": parsed.to_dict(),
                     }
                     continue
 
-                # Historical pre-2026-12-21 guard (Section 7 & 9): must NOT consume canonical IDs!
-                if parsed.local_date < CANONICAL_START_DATE:
-                    summary["pending_verification"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "reason": (
-                                f"Historical transaction date {parsed.local_date.isoformat()} "
-                                f"is before canonical start date {CANONICAL_START_DATE.isoformat()}. "
-                                "Left pending so canonical numbering is not consumed."
-                            ),
-                            "parsed": parsed.to_dict(),
-                        }
+                candidates.append(
+                    RawEvidenceCandidate(
+                        file_path=fpath,
+                        sha256=f_sha,
+                        ocr_result=ocr_res,
+                        parsed=parsed,
+                        evidence_type=parsed.evidence_type,
+                        status="ready",
                     )
-                    metadata["files"][fpath.name] = {
-                        "original_filename": fpath.name,
-                        "sha256": f_sha,
-                        "status": "historical_pending_convention",
-                        "ocr_engine": ocr_res.engine,
-                        "raw_ocr_text": ocr_res.raw_text,
-                        "parsed": parsed.to_dict(),
-                    }
-                    continue
+                )
 
-                recognized_candidates.append(
+            # Safe grouping (never merges unrelated identical-amount/nearby-time receipts!)
+            plan = build_grouping_plan(candidates)
+
+            for dup in plan.duplicates_in_raw:
+                summary["duplicates_flagged"].append(
                     {
-                        "path": fpath,
-                        "sha256": f_sha,
-                        "ocr": ocr_res,
-                        "parsed": parsed,
+                        "account_id": acc.account_id,
+                        "account": acc.display_name,
+                        "filename": dup["filename"],
+                        "sha256": dup["sha256"],
+                        "reason": f"Exact duplicate of '{dup['duplicate_of']}' inside Z-Raw",
                     }
                 )
 
-            # Group related evidence & reserve global transaction numbers
-            groups = _group_recognized_files(recognized_candidates)
-            for grp in groups:
-                # Order evidence strictly: Receipt -> Invoice -> BankScreenshot -> PaymentConfirmation -> SMS -> AdditionalProof
-                grp.sort(
-                    key=lambda item: evidence_sort_key(
-                        item["parsed"].evidence_type or "AdditionalProof",
-                        item["path"].name,
-                    )
-                )
-                # Representative local timestamp: prefer Receipt/Invoice timestamp, else earliest in group
-                rep = grp[0]["parsed"]
-                tx_date: date = rep.local_date
-                tx_time: time = rep.local_time
+            for amb in plan.ambiguous_pairs:
+                summary["ambiguous_groups"].append({"account_id": acc.account_id, **amb})
 
-                # Deterministic fingerprint of the group for idempotent ID reservation
-                group_fp_src = "|".join(sorted(item["sha256"] for item in grp))
-                group_fp = hashlib.sha256(f"{acc.account_id}:{group_fp_src}".encode("utf-8")).hexdigest()[:32]
-                orig_names = [item["path"].name for item in grp]
+            # Rename newly recognized files in each group directly inside Z-Raw
+            for grp in plan.groups:
+                unrenamed = [c for c in grp.candidates if not c.standardized_info]
+                if not unrenamed:
+                    continue
 
-                if dry_run:
-                    tx_id = "PREVIEW"
+                # Determine Tx ID: reuse group's existing reserved ID if late-arriving evidence matched it!
+                if grp.reserved_tx_id:
+                    tx_id = grp.reserved_tx_id
+                    # Find representative date/time & max existing sequence from already-named files in group
+                    existing_std = [c for c in grp.candidates if c.standardized_info]
+                    rep_std = existing_std[0].standardized_info
+                    tx_date = date.fromisoformat(rep_std["date"])
+                    t_raw = rep_std["time"]
+                    tx_time = time(int(t_raw[0:2]), int(t_raw[2:4]), int(t_raw[4:6]))
+                    next_seq = max(int(c.standardized_info["seq"]) for c in existing_std) + 1
                 else:
-                    tx_id = registry.reserve_transaction_number(
-                        account_id=acc.account_id,
-                        source_fingerprint=group_fp,
-                        local_date_str=tx_date.isoformat(),
-                        local_time_str=tx_time.strftime("%H:%M:%S"),
-                        original_filenames=orig_names,
+                    rep = grp.candidates[0]
+                    tx_date = rep.effective_date
+                    tx_time = rep.effective_time
+                    group_fp_src = "|".join(sorted(c.sha256 for c in grp.candidates))
+                    group_fp = hashlib.sha256(
+                        f"{acc.account_id}:{group_fp_src}".encode("utf-8")
+                    ).hexdigest()[:32]
+                    orig_names = [c.file_path.name for c in grp.candidates]
+                    if dry_run:
+                        tx_id = "PREVIEW"
+                    else:
+                        tx_id = registry.reserve_transaction_number(
+                            account_id=acc.account_id,
+                            source_fingerprint=group_fp,
+                            local_date_str=tx_date.isoformat(),
+                            local_time_str=tx_time.strftime("%H:%M:%S"),
+                            original_filenames=orig_names,
+                        )
+                    next_seq = 1
+
+                # Write atomic rename checkpoint before mutating filenames (Audit #8)
+                if not dry_run:
+                    atomic_write_text(
+                        rename_cp_path,
+                        json.dumps(
+                            {
+                                "stage": "RENAMING",
+                                "account_id": acc.account_id,
+                                "transaction_id": tx_id,
+                                "raw_dir_rel": paths.to_relative_posix(raw_dir),
+                                "pending_files": [c.file_path.name for c in unrenamed],
+                                "updated_at": datetime.now().isoformat(timespec="seconds"),
+                            },
+                            indent=2,
+                        )
+                        + "\n",
                     )
 
-                for seq_idx, item in enumerate(grp, start=1):
-                    src_path: Path = item["path"]
-                    ev_type = item["parsed"].evidence_type or "AdditionalProof"
+                for cand in unrenamed:
+                    src_path = cand.file_path
+                    ev_type = cand.evidence_type or "AdditionalProof"
                     new_name = build_evidence_filename(
                         tx_id=tx_id,
                         local_date=tx_date,
                         local_time=tx_time,
-                        sequence=seq_idx,
+                        sequence=next_seq,
                         evidence_type=ev_type,
                         extension=src_path.suffix,
                     )
+                    next_seq += 1
                     dest_path = raw_dir / new_name
+
                     if not dry_run:
+                        if simulate_interrupt_during_rename:
+                            raise InterruptedError("Simulated interruption during RENAMING stage.")
                         if dest_path.exists() and dest_path.resolve() != src_path.resolve():
                             summary["errors"].append(
                                 {
@@ -436,27 +500,36 @@ def process_raw_folders(
                         "original_filename": src_path.name,
                         "standardized_filename": new_name,
                         "transaction_id": tx_id,
-                        "sequence": seq_idx,
+                        "sequence": next_seq - 1,
                         "evidence_type": ev_type,
                         "display_label": EVIDENCE_TYPES[ev_type]["display"],
-                        "sha256": item["sha256"],
+                        "sha256": cand.sha256,
                         "status": "renamed_in_z_raw",
-                        "ocr_engine": item["ocr"].engine,
-                        "raw_ocr_text": item["ocr"].raw_text,
-                        "parsed": item["parsed"].to_dict(),
+                        "ocr_engine": cand.ocr_result.engine if cand.ocr_result else None,
+                        "total_pages": cand.ocr_result.total_pages if cand.ocr_result else 1,
+                        "processed_pages": cand.ocr_result.processed_pages if cand.ocr_result else [1],
+                        "is_complete": cand.ocr_result.is_complete if cand.ocr_result else True,
+                        "raw_ocr_text": cand.ocr_result.raw_text if cand.ocr_result else None,
+                        "parsed": cand.parsed.to_dict() if cand.parsed else {},
                     }
-                    summary["renamed"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "transaction_id": tx_id,
-                            "sequence": seq_idx,
-                            "evidence_type": ev_type,
-                            "original_filename": src_path.name,
-                            "new_filename": new_name,
-                            "sha256": item["sha256"],
-                        }
-                    )
+                    entry_rec = {
+                        "account_id": acc.account_id,
+                        "account": acc.display_name,
+                        "transaction_id": tx_id,
+                        "sequence": next_seq - 1,
+                        "evidence_type": ev_type,
+                        "original_filename": src_path.name,
+                        "new_filename": new_name,
+                        "sha256": cand.sha256,
+                        "grouping_basis": grp.grouping_basis,
+                        "needs_confirmation": grp.needs_confirmation,
+                    }
+                    summary["renamed"].append(entry_rec)
+                    if grp.reserved_tx_id:
+                        summary["late_arrival_attached"].append(entry_rec)
+
+                if not dry_run:
+                    rename_cp_path.unlink(missing_ok=True)
 
             if not dry_run and metadata["files"]:
                 _save_raw_metadata(raw_dir, metadata)
@@ -465,39 +538,36 @@ def process_raw_folders(
 
 
 def _print_human_summary(res: Dict[str, Any]) -> None:
-    print("=" * 68)
+    print("=" * 72)
     print(f"RAW EVIDENCE PROCESSOR (PP-OCR) — OS: {res['os_detected']}")
-    print("=" * 68)
-    print(f"Accounts scanned        : {res['accounts_scanned']}")
-    print(f"Already properly named  : {len(res['already_named'])}")
-    print(f"Renamed directly in Z-Raw: {len(res['renamed'])}")
-    print(f"Bank statements detected: {len(res['bank_statements_detected'])}")
-    print(f"Duplicates flagged      : {len(res['duplicates_flagged'])}")
-    print(f"Pending verification    : {len(res['pending_verification'])}")
-    print(f"Errors                  : {len(res['errors'])}")
+    print("=" * 72)
+    print(f"Accounts scanned             : {res['accounts_scanned']}")
+    print(f"Already properly named       : {len(res['already_named'])}")
+    print(f"Already committed (retained) : {len(res['already_committed_retained'])}")
+    print(f"Renamed directly in Z-Raw    : {len(res['renamed'])}")
+    print(f"Late-arrival attached        : {len(res['late_arrival_attached'])}")
+    print(f"Ambiguous pairs flagged      : {len(res['ambiguous_groups'])}")
+    print(f"Bank statements detected     : {len(res['bank_statements_detected'])}")
+    print(f"Duplicates flagged           : {len(res['duplicates_flagged'])}")
+    print(f"Pending verification         : {len(res['pending_verification'])}")
+    print(f"Errors                       : {len(res['errors'])}")
 
     if res["renamed"]:
         print("\nRenamed files (kept inside original Z-Raw):")
         for item in res["renamed"]:
-            print(
-                f"  [{item['account']}] {item['original_filename']} -> {item['new_filename']}"
-            )
+            print(f"  [{item['account']}] {item['original_filename']} -> {item['new_filename']}")
+    if res["ambiguous_groups"]:
+        print("\nAmbiguous groups (kept separate; confirm in Transaction.py):")
+        for amb in res["ambiguous_groups"]:
+            print(f"  [{amb.get('account_id')}] {amb.get('reason')}")
     if res["bank_statements_detected"]:
         print("\nMulti-transaction Bank Statements (route via Transaction.py):")
         for item in res["bank_statements_detected"]:
-            print(f"  [{item['account']}] {item['filename']} — {item['note']}")
-    if res["duplicates_flagged"]:
-        print("\nDuplicates flagged (untouched):")
-        for item in res["duplicates_flagged"]:
-            print(f"  [{item['account']}] {item['filename']} — {item['reason']}")
+            print(f"  [{item['account']}] {item['filename']} ({item['total_pages']} pages)")
     if res["pending_verification"]:
         print("\nPending verification (untouched):")
         for item in res["pending_verification"]:
             print(f"  [{item['account']}] {item['filename']} — {item['reason']}")
-    if res["errors"]:
-        print("\nErrors:")
-        for err in res["errors"]:
-            print(f"  [{err.get('account_id', '?')}] {err.get('filename', '?')}: {err.get('error')}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
