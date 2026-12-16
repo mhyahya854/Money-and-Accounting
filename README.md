@@ -9,10 +9,10 @@ A durable, self-contained, local-first personal accounting system designed to ru
 - **HTML** preserves lossless, immutable, 100% offline transaction proofs with byte-exact file extraction and complete multi-page PDF previews.
 - **AI is optional**: identical verified inputs produce identical accounting results whether operated manually, by a 360M-parameter local model, by a cloud AI, or by Python scripts alone.
 
-> **Current Status — Development Foundation & Audit Round 1 Complete (Live Accounting Not Yet Started):**
+> **Current Status — Development Foundation & Audit Rounds 1–2 Complete (Live Accounting Not Yet Started):**
 > All workbooks are initialized as blank/uninitialized templates. Actual opening balances, opening account dates, initial income-cycle dates, cross-year cycle policy, and historical pre-21 December 2026 conventions remain intentionally deferred until authorized by the owner.
 >
-> **Verification Scope Note:** Formula recalculation and visual rendering have been verified on Windows using open-source **LibreOffice Calc (`26.8.3.1`)**. Microsoft Excel is not installed on the development workstation and has not been natively tested. CachyOS dependency scripts and specifications are prepared for reproducibility, but native CachyOS installation and execution have not yet been verified on a booted CachyOS machine.
+> **Verification Scope Note:** Formula recalculation and visual rendering have been verified on Windows using open-source **LibreOffice Calc (`26.8.3.1`)** (tracked synthetic screenshots and visual inspection report in `Scripts/Tests/Audit_Round2_Visual_Report/VISUAL_INSPECTION_REPORT.md`). Real offline local `PP-OCR` and `PaddleOCR-VL-1.8-0.9B` end-to-end workflows have been verified on Windows. Microsoft Excel is not installed on the development workstation and has not been natively tested. CachyOS dependency scripts and specifications are prepared for reproducibility, but native CachyOS installation and execution have not yet been verified on a booted CachyOS machine.
 
 ---
 
@@ -156,10 +156,11 @@ MONEY AND ACCOUNTING
 [0] Exit
 ```
 
-- **Per-Group Batch Processing (`[1]`)**: Groups `Z-Raw/` files per individual transaction (with an interactive Group Editor to merge, split, or exclude unrelated files before processing). Each group is reviewed, corrected, approved, and committed independently.
-- **Automatic OCR Extraction & Independent Verification**: Runs `PaddleOCR-VL-1.8` (processing complete multi-page PDFs with page-count reporting), pre-populates proposed merchant, date/time, currency, itemized products (expanding multi-unit quantities into individual item rows), receipt totals, and independent bank deductions. Never fabricates missing dates, times, countries, taxes, opening balances, exchange rates, or income cycles.
-- **Interactive Corrections & Approval**: Supports single/batch item corrections (e.g., `2,3`), transaction-level corrections, full Accounting Preview, explicit owner commit confirmation (`APPROVE <digest8>`), browser preview of the immutable HTML proof, and a separate 13-step verified confirmation (`DELETE <html_sha8>`) before deleting any raw file.
-- **Delayed Evidence Cleanup (`[7]`)**: If raw deletion is declined or postponed during commit, raw files remain untouched in `Z-Raw/` and can be reviewed and cleaned up later without recommitting the transaction.
+- **Complete Manual Interactive Coverage (`[3]`)**: Supports every approved transaction type without AI — internal transfers, ATM cash withdrawals, cash deposits, currency exchanges (with separate linked transfer/ATM/conversion fees), foreign-currency purchases with deterministic bank-deduction allocation, all 5 shared payment modes, reimbursements (numbered open-obligation menu with partial & multiple simultaneous settlements), all 4 loan types, all 4 refundable deposit types, shared subscriptions with multiple participants/advance/partial contributions, full/partial refunds selecting original purchases & items, and GPS coordinates, location name, local timezone, UTC offset, and original bank timestamp/timezone — all executing the exact same deterministic accounting engine as the structured CLI.
+- **Per-Group Batch Processing (`[1]`)**: Groups `Z-Raw/` files per individual transaction (with an interactive Group Editor to merge, split, or exclude unrelated files before processing, reverting stale standardized filenames while preserving original incoming filenames). Each group is reviewed, corrected, approved, and committed independently.
+- **Automatic OCR Extraction & Independent Verification**: Runs `PaddleOCR-VL-1.8` (processing complete multi-page PDFs with page-count reporting and explicit warnings if any fallback or incomplete page processing occurred), pre-populates proposed merchant, date/time, currency, itemized products (expanding multi-unit quantities into individual item rows), receipt totals, and independent bank deductions. Never fabricates missing dates, times, countries, taxes, opening balances, exchange rates, or income cycles.
+- **Interactive Corrections & Approval**: Supports single/batch item corrections (e.g., `2,3`), transaction-level corrections, full Accounting Preview, persisted owner commit approval bound to the complete normalized transaction operation & canonical state freshness (`APPROVE <digest8>`), browser preview of the immutable HTML proof, and a separate journaled 13-step verified confirmation (`DELETE <html_sha8>`) before deleting any raw file.
+- **Delayed Evidence Cleanup (`[7]`)**: If raw deletion is declined, postponed, or interrupted by power loss, raw files and the persistent cleanup journal remain safely tracked and can be resumed idempotently without recommitting the transaction.
 - **Bank Statements (`[8]`)**: Verifies institution, account, statement period, relevant year(s), SHA-256 duplicate status, and multi-year span handling (without duplicating PDFs or falling back to today's year) before immutably filing under `<YYYY>/Bank Statements/`.
 
 #### AI-Assisted / Deterministic Script Mode (6-Step Owner Approval Separation)
@@ -192,19 +193,26 @@ python Scripts\Transaction.py --command commit --proposal-id <PROPOSAL_ID> --app
 python Scripts\Transaction.py --command retained-evidence
 python Scripts\Transaction.py --command owner-approve-delete --tx-id 01 --account-id A006 --year 2026
 
-# Step 6 (AI or Script): Execute centralized 13-step verified raw-file deletion (rechecks SHA-256 right before unlink)
-python Scripts\Transaction.py --command cleanup-evidence --deletion-approval-id <DELETION_APPROVAL_ID>
+# Step 6 (AI or Script): Execute centralized journaled 13-step verified raw-file deletion (rechecks SHA-256 right before unlink)
+python Scripts\Transaction.py --command cleanup-evidence --tx-id 01 --account-id A006 --approval-id <DELETION_APPROVAL_ID>
+
+# Resume an interrupted delayed evidence cleanup journal safely and idempotently
+python Scripts\Transaction.py --command resume-cleanup
 
 # Read-only verification of all canonical Excel records, formulas, JSON consistency, HTML proofs & bank statements
 python Scripts\Transaction.py --command verify
 
 # Inspect a multi-transaction bank statement without moving it
-python Scripts\Transaction.py --command inspect-statement --file "Accounts/Maybank/Z-Raw/statement.pdf" --account-id A006
+python Scripts\Transaction.py --command inspect-statement --statement-file "Accounts/Maybank/Z-Raw/statement.pdf" --account-id A006
 
-# One-way Master workbook synchronization & Excel-canonical JSON reconciliation
+# One-way transactional Master workbook synchronization & Excel-canonical JSON reconciliation
 python Scripts\Transaction.py --command sync-master --year 2026
 
-# Interruption inspection & safe rollback recovery
+# Authorize overwriting a manually edited Master workbook (Owner Only — Interactive)
+python Scripts\Transaction.py --command owner-approve-master-overwrite --year 2026
+python Scripts\Transaction.py --command sync-master --year 2026 --master-approval-id <MASTER_APPROVAL_ID>
+
+# Interruption inspection & safe rollback / forward-recovery
 python Scripts\Transaction.py --command recover
 ```
 
@@ -218,6 +226,7 @@ Use `[6] Account Management` in interactive mode or `--command accounts`:
 
 ```powershell
 python Scripts\Transaction.py --command accounts --account-action list
+python Scripts\Transaction.py --command accounts --account-action closing-position --account-id A008
 python Scripts\Transaction.py --command accounts --account-action add-bank --institution "CIMB" --account-name "Main Account" --currency MYR --approve
 python Scripts\Transaction.py --command accounts --account-action add-cash --currency USD --account-name "US Dollar" --approve
 python Scripts\Transaction.py --command accounts --account-action add-currency --institution "Wise" --currency USD --approve
@@ -226,7 +235,7 @@ python Scripts\Transaction.py --command accounts --account-action reactivate --a
 python Scripts\Transaction.py --command accounts --account-action rename --account-id A006 --account-name "Main Savings" --display-name "Maybank" --approve
 ```
 
-Account IDs (`A001`, `A002`, ...) are permanent and never reused. Closed accounts retain their folders and historical workbooks permanently.
+Account IDs (`A001`, `A002`, ...) are permanent and never reused. Closed accounts retain their folders and historical workbooks permanently; replacement accounts opened later at the same institution receive a new Account ID and distinct folder without overwriting historical records. Accounts cannot be closed with a non-zero canonical balance (reconcile via closing transfer, withdrawal, or legitimate charge first), and Physical Cash accounts remain active even at a `0.00` balance.
 
 ---
 

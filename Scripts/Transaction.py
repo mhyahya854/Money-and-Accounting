@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 """Transaction.py — Principal Executable #2: Complete Transaction & Account Manager.
 
-Audit Round 1 upgrades (Sections 1–10):
-- Transaction-specific batch evidence grouping (`grouping.py`) with interactive split/merge/reassign
-  BEFORE reviewing each transaction independently (never dumps an entire Z-Raw into one transaction).
-- Complete automatic OCR-to-item extraction via PaddleOCR-VL (`extract_group_proposal`) pre-populating
-  merchant, date/time, expanded itemized products, discounts, taxes, independent receipt totals, and
-  independently extracted bank deductions.
-- Zero unsafe defaults: never substitutes today's date, noon, zero tax, zero opening balance,
-  guessed country, guessed exchange rate, or guessed income cycle.
-- Genuine 6-step owner approval separation (`approvals.py`): AI automation CLI cannot self-approve
-  with Boolean flags; commits & raw deletions require persisted owner approvals cryptographically
-  bound to exact reviewed payload & evidence SHA-256 digests.
-- Single centralized 13-step raw evidence deletion (`evidence_cleanup.py`) + dedicated delayed
-  evidence cleanup workflow (zero direct `unlink()` calls in `Transaction.py`).
-- Verified, multi-year-aware, immutable Bank Statement workflow (`bank_statements.py`).
+Audit Round 2 upgrades (Sections 1–11):
+- Full manual interactive support for EVERY approved transaction type using the exact same
+  deterministic accounting engine (`build_transaction_from_payload` -> `build_accounting_preview`
+  -> complete `build_canonical_approval_document` -> persisted owner approval -> `commit_transaction`):
+  Internal transfers, ATM cash withdrawals, cash deposits, currency exchanges (with separate
+  transfer/ATM/conversion fees), foreign-currency purchases with deterministic allocation,
+  all 5 shared payment modes, reimbursements (numbered open-obligation menu, partial &
+  multi-settlement), all 4 loan types, all 4 refundable deposit types, shared subscriptions
+  with multiple participants & advance/partial contributions, full/partial refunds linked to
+  original purchase & individual items, plus GPS coordinates, location name, local timezone,
+  UTC offset, and bank timestamp/timezone.
+- Complete owner approval binding across every financial, metadata, obligation, settlement,
+  counterparty, income-cycle, and evidence field, plus locked canonical state freshness checks.
+- Concurrency-safe global transaction ID reservation during `prepare` and interactive entry.
+- Evidence filename reconciliation when timestamps/details change or groups are split/excluded
+  before finalization, strictly preserving original incoming filenames.
+- Account closing reconciliation presenting actual balance, unresolved checkpoints, retained
+  raw evidence, and open obligations before closure, plus replacement account support.
+- Journaled delayed evidence cleanup with safe resume & explicit Master overwrite approval.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -31,6 +37,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 def _maybe_reexec_in_local_venv() -> None:
@@ -65,12 +72,14 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import Raw as raw_module  # noqa: E402
 from accounting_core.approvals import (  # noqa: E402
+    build_canonical_approval_document,
+    capture_canonical_state_snapshot,
     cleanup_proposal_and_approval,
     create_commit_proposal,
     load_proposal,
-    mark_approval_consumed,
     record_owner_commit_approval,
     record_owner_deletion_approval,
+    record_owner_master_overwrite_approval,
     verify_commit_approval,
 )
 from accounting_core.bank_statements import (  # noqa: E402
@@ -82,13 +91,16 @@ from accounting_core.categories import CategoryCatalog  # noqa: E402
 from accounting_core.constants import (  # noqa: E402
     EVIDENCE_MENU_ORDER,
     EVIDENCE_TYPES,
-    INCOMING_CLASSIFICATION_MENU,
     SUPPORTED_RAW_EXTENSIONS,
     TRANSACTION_TYPES,
+    TRANSFER_TRANSACTION_TYPES,
 )
 from accounting_core.evidence_cleanup import (  # noqa: E402
     delete_approved_raw_evidence,
     discover_retained_raw_evidence,
+    inspect_cleanup_journal_state,
+    list_pending_cleanup_journals,
+    resume_evidence_cleanup,
 )
 from accounting_core.excel_engine import (  # noqa: E402
     get_latest_account_balance,
@@ -104,6 +116,7 @@ from accounting_core.grouping import (  # noqa: E402
 )
 from accounting_core.html_proof import sha256_file  # noqa: E402
 from accounting_core.json_records import atomic_write_text, serialize_transaction  # noqa: E402
+from accounting_core.locking import ExecutionLock  # noqa: E402
 from accounting_core.models import (  # noqa: E402
     AccountRecord,
     EvidenceItem,
@@ -116,12 +129,15 @@ from accounting_core.money import (  # noqa: E402
     allocate_proportional,
     compute_tax_exclusive,
     compute_tax_inclusive_split,
+    money_str,
     quantize_money,
     to_decimal,
 )
 from accounting_core.numbering import (  # noqa: E402
     assign_item_ids,
     build_evidence_filename,
+    is_standardized_evidence_filename,
+    normalize_tx_id,
     parse_evidence_filename,
 )
 from accounting_core.ocr_engine import (  # noqa: E402
@@ -139,6 +155,7 @@ from accounting_core.recovery import (  # noqa: E402
 from accounting_core.registry import AccountRegistry  # noqa: E402
 from accounting_core.settlements import find_all_obligations  # noqa: E402
 from accounting_core.sync_master import (  # noqa: E402
+    ManualMasterEditError,
     discover_available_years,
     synchronize_master_workbook,
 )
@@ -147,6 +164,8 @@ from accounting_core.workflow_engine import (  # noqa: E402
     build_accounting_preview,
     collect_existing_evidence_hashes,
     commit_transaction,
+    reconcile_evidence_filenames,
+    stage_pending_out_of_order_resolution,
 )
 
 
@@ -170,11 +189,11 @@ def _open_file_in_viewer(file_path: Path) -> bool:
 
 def _prompt(text: str, default: Optional[str] = None, required: bool = False) -> str:
     while True:
-        suffix = f" [{default}]" if default is not None else ""
+        suffix = f" [{default}]" if default is not None and default != "" else ""
         raw = input(f"{text}{suffix}: ").strip()
         if raw:
             return raw
-        if default is not None:
+        if default is not None and (default != "" or not required):
             return default
         if not required:
             return ""
@@ -237,14 +256,120 @@ def _prompt_yes_no(text: str, default: bool = False) -> bool:
     return ans in ("y", "yes", "1")
 
 
-def _prompt_menu_choice(max_num: int, allow_zero: bool = True) -> int:
+def _prompt_menu_choice(max_num: int, allow_zero: bool = True, default: Optional[int] = None) -> int:
     while True:
-        val = input("> ").strip()
+        suffix = f" [{default}]" if default is not None else ""
+        val = input(f">{suffix} ").strip()
+        if not val and default is not None:
+            return default
         if val.isdigit():
             n = int(val)
             if (allow_zero and n == 0) or (1 <= n <= max_num):
                 return n
         print(f"Please enter a number between {0 if allow_zero else 1} and {max_num}.")
+
+
+def _derive_utc_offset_from_tz(tz_name: Optional[str], local_dt: date, local_tm: time) -> Optional[str]:
+    if not tz_name:
+        return None
+    try:
+        z = ZoneInfo(tz_name.strip())
+        dt = datetime.combine(local_dt, local_tm, tzinfo=z)
+        off = dt.utcoffset()
+        if off is None:
+            return None
+        total_mins = int(off.total_seconds() // 60)
+        sign = "+" if total_mins >= 0 else "-"
+        total_mins = abs(total_mins)
+        return f"{sign}{total_mins // 60:02d}:{total_mins % 60:02d}"
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return None
+
+
+# =============================================================================
+# Evidence Filename Reconciliation in Z-Raw (Audit Round 2 Section 11)
+# =============================================================================
+
+
+def _revert_stale_standardized_filename_in_zraw(
+    raw_dir: Path, file_path: Path, preserved_original_name: str
+) -> Path:
+    """When a file is split out, excluded, or marked unrelated after Raw.py renamed it,
+    revert any final-looking standardized filename in Z-Raw back to its preserved original
+    incoming filename so no stale final-looking filename is retained!
+    """
+    if not file_path.exists() or not is_standardized_evidence_filename(file_path.name):
+        return file_path
+    metadata = raw_module._load_raw_metadata(raw_dir)
+    old_name = file_path.name
+    old_entry = metadata.get("files", {}).pop(old_name, {})
+    target_name = preserved_original_name or old_entry.get("original_filename") or old_name
+    if is_standardized_evidence_filename(target_name):
+        # Fallback to a non-standardized unreserved prefix if no non-standardized name exists
+        target_name = f"unassigned_{file_path.suffix.lstrip('.')}_{old_name.split('_')[-1]}"
+    dest = raw_dir / Path(target_name).name
+    if dest.exists() and dest.resolve() != file_path.resolve():
+        stem = dest.stem
+        suf = dest.suffix
+        idx = 1
+        while (raw_dir / f"{stem}_restored{idx}{suf}").exists():
+            idx += 1
+        dest = raw_dir / f"{stem}_restored{idx}{suf}"
+    file_path.rename(dest)
+    old_entry["original_filename"] = preserved_original_name or old_entry.get("original_filename") or dest.name
+    old_entry["status"] = "reverted_unassigned"
+    old_entry.pop("standardized_filename", None)
+    old_entry.pop("transaction_id", None)
+    metadata.setdefault("files", {})[dest.name] = old_entry
+    raw_module._save_raw_metadata(raw_dir, metadata)
+    return dest
+
+
+def reconcile_zraw_filenames_for_tx(
+    paths: ProjectPaths,
+    account: AccountRecord,
+    tx: TransactionRecord,
+    source_files: List[Tuple[EvidenceItem, Path]],
+) -> List[Tuple[EvidenceItem, Path]]:
+    """Reconcile evidence filenames both in memory AND on disk inside Z-Raw when transaction
+    details (timestamp, date, tx_id, evidence type/sequence) changed before finalization,
+    strictly preserving original incoming filenames!
+    """
+    if not source_files:
+        return []
+    reconciled = reconcile_evidence_filenames(tx, source_files)
+    raw_dir = paths.account_raw_dir(account.relative_folder).resolve()
+    metadata = raw_module._load_raw_metadata(raw_dir) if raw_dir.exists() else {"files": {}}
+    meta_changed = False
+    updated_pairs: List[Tuple[EvidenceItem, Path]] = []
+
+    for ev, src_p in reconciled:
+        cur_p = src_p
+        if cur_p.exists() and cur_p.resolve().parent == raw_dir:
+            # Rename in-place inside Z-Raw if file currently carries a stale standardized filename
+            if is_standardized_evidence_filename(cur_p.name) and cur_p.name != ev.standardized_filename:
+                dest_p = raw_dir / ev.standardized_filename
+                if not dest_p.exists() or dest_p.resolve() == cur_p.resolve():
+                    old_entry = metadata.get("files", {}).pop(cur_p.name, {})
+                    orig_name = old_entry.get("original_filename") or ev.original_filename
+                    if orig_name:
+                        ev.original_filename = orig_name
+                    cur_p.rename(dest_p)
+                    cur_p = dest_p
+                    ev.source_path = paths.to_relative_posix(cur_p)
+                    old_entry["original_filename"] = ev.original_filename
+                    old_entry["standardized_filename"] = ev.standardized_filename
+                    old_entry["transaction_id"] = tx.transaction_id
+                    old_entry["sequence"] = ev.sequence
+                    old_entry["evidence_type"] = ev.evidence_type
+                    metadata.setdefault("files", {})[cur_p.name] = old_entry
+                    meta_changed = True
+        updated_pairs.append((ev, cur_p))
+
+    if meta_changed and raw_dir.exists():
+        raw_module._save_raw_metadata(raw_dir, metadata)
+    tx.evidence = [ev for ev, _ in updated_pairs]
+    return updated_pairs
 
 
 # =============================================================================
@@ -263,12 +388,11 @@ def build_transaction_from_payload(
     List[Dict[str, Any]],
     Dict[str, Any],
 ]:
-    """Deterministically construct a TransactionRecord with ZERO unsafe defaults (Audit #4 & #5)."""
+    """Deterministically construct a TransactionRecord with ZERO unsafe defaults."""
     acc = registry.get_account(str(payload["account_id"]))
     if acc is None:
         raise ValueError(f"Unknown account_id: {payload['account_id']!r}")
 
-    # Strict date & time validation (NEVER defaults to today or noon!)
     if not payload.get("local_date"):
         raise ValueError("Missing required 'local_date' (unknown dates are never defaulted to today).")
     if not payload.get("local_time"):
@@ -286,13 +410,14 @@ def build_transaction_from_payload(
     tx_id = str(payload.get("transaction_id") or "").strip()
     if not tx_id:
         tx_id = registry.peek_next_transaction_id()
+    else:
+        tx_id = normalize_tx_id(tx_id)
 
     currency = str(payload.get("currency") or acc.currency).upper()
     flow = str(payload.get("flow_direction") or TRANSACTION_TYPES[tx_type]["flow"])
     if flow == "transfer":
         flow = "outgoing"
 
-    # Strict income cycle requirement (NEVER defaults silently to "Cycle 1"!)
     income_cycle = str(
         payload.get("income_cycle") or registry.get_state("Current Active Income Cycle") or ""
     ).strip()
@@ -312,7 +437,9 @@ def build_transaction_from_payload(
             pre = raw_item.get("pre_tax_price")
             tax = raw_item.get("tax_amount")
             tax_rate = raw_item.get("tax_rate_percent")
-            tax_mode = str(raw_item.get("tax_mode") or ("unknown" if tax is None and tax_rate is None else "exclusive"))
+            tax_mode = str(
+                raw_item.get("tax_mode") or ("unknown" if tax is None and tax_rate is None else "exclusive")
+            )
             disc = quantize_money(raw_item.get("discount_amount") or ZERO)
             svc = quantize_money(raw_item.get("service_charge_amount") or ZERO)
 
@@ -327,10 +454,12 @@ def build_transaction_from_payload(
                     elif tax_mode in ("exempt", "not_applicable"):
                         tax_dec = ZERO
                     else:
-                        tax_dec = None  # Explicitly unknown — never silently 0.00!
+                        tax_dec = None
             else:
                 if pre is None:
-                    raise ValueError(f"Item '{raw_item.get('description')}' is missing both pre_tax_price and final_price.")
+                    raise ValueError(
+                        f"Item '{raw_item.get('description')}' is missing both pre_tax_price and final_price."
+                    )
                 pre_dec = quantize_money(pre)
                 if tax is not None:
                     tax_dec = quantize_money(tax)
@@ -387,7 +516,6 @@ def build_transaction_from_payload(
             it.tax_amount = None
             it.tax_mode = "unknown"
 
-    # Independent receipt_final_total and bank_deduction (Audit #4 — NEVER blindly copied from item sum!)
     receipt_final_total = (
         quantize_money(payload["receipt_final_total"])
         if payload.get("receipt_final_total") is not None
@@ -451,6 +579,7 @@ def build_transaction_from_payload(
         obligations.append(ob)
 
     evidence_pairs: List[Tuple[EvidenceItem, Path]] = []
+    meta_cache: Dict[Path, Dict[str, Any]] = {}
     for seq_idx, ev_raw in enumerate(payload.get("evidence_files") or [], start=1):
         src_p = Path(str(ev_raw["path"]))
         if not src_p.is_absolute():
@@ -458,14 +587,24 @@ def build_transaction_from_payload(
         ev_type = str(ev_raw.get("evidence_type") or "Receipt")
         if ev_type not in EVIDENCE_TYPES:
             raise ValueError(f"Unsupported evidence_type: {ev_type}")
-        std_name = str(
-            ev_raw.get("standardized_filename")
-            or build_evidence_filename(tx_id, local_dt, local_tm, seq_idx, ev_type, src_p.suffix)
-        )
+        orig_name = ev_raw.get("original_filename")
+        if not orig_name:
+            meta_file = src_p.parent / ".raw_metadata.json"
+            if src_p.parent not in meta_cache:
+                if meta_file.exists():
+                    try:
+                        meta_cache[src_p.parent] = json.loads(meta_file.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta_cache[src_p.parent] = {}
+                else:
+                    meta_cache[src_p.parent] = {}
+            cached_entry = (meta_cache[src_p.parent].get("files") or {}).get(src_p.name) or {}
+            orig_name = cached_entry.get("original_filename") or src_p.name
+        std_name = build_evidence_filename(tx_id, local_dt, local_tm, seq_idx, ev_type, src_p.suffix)
         ev_item = EvidenceItem(
             evidence_type=ev_type,
             display_label=EVIDENCE_TYPES[ev_type]["display"],
-            original_filename=str(ev_raw.get("original_filename") or src_p.name),
+            original_filename=str(orig_name),
             standardized_filename=std_name,
             source_path=paths.to_relative_posix(src_p),
             sequence=seq_idx,
@@ -492,15 +631,15 @@ def build_transaction_from_payload(
         verified_total=verified_total,
         balance_before=bal_before,
         balance_after=bal_after,
-        local_timezone=payload.get("local_timezone"),
-        utc_offset=payload.get("utc_offset"),
-        bank_timestamp=payload.get("bank_timestamp"),
-        bank_timezone=payload.get("bank_timezone"),
-        gps_coordinates=payload.get("gps_coordinates"),
-        location_name=payload.get("location_name"),
-        merchant=payload.get("merchant"),
-        receipt_number=payload.get("receipt_number"),
-        bank_reference=payload.get("bank_reference"),
+        local_timezone=payload.get("local_timezone") or None,
+        utc_offset=payload.get("utc_offset") or None,
+        bank_timestamp=payload.get("bank_timestamp") or None,
+        bank_timezone=payload.get("bank_timezone") or None,
+        gps_coordinates=payload.get("gps_coordinates") or None,
+        location_name=payload.get("location_name") or None,
+        merchant=payload.get("merchant") or None,
+        receipt_number=payload.get("receipt_number") or None,
+        bank_reference=payload.get("bank_reference") or None,
         receipt_subtotal=(
             quantize_money(payload["receipt_subtotal"])
             if payload.get("receipt_subtotal") is not None
@@ -516,7 +655,7 @@ def build_transaction_from_payload(
         receipt_service_charge=quantize_money(payload.get("receipt_service_charge") or ZERO),
         receipt_rounding_adjustment=quantize_money(payload.get("receipt_rounding_adjustment") or ZERO),
         bank_deduction=bank_deduction,
-        purchase_currency=payload.get("purchase_currency"),
+        purchase_currency=str(payload["purchase_currency"]).upper() if payload.get("purchase_currency") else None,
         purchase_amount=(
             quantize_money(payload["purchase_amount"])
             if payload.get("purchase_amount") is not None
@@ -532,8 +671,8 @@ def build_transaction_from_payload(
         ocr_verification=dict(payload.get("ocr_verification") or {}),
     )
     assign_item_ids(tx.transaction_id, tx.items)
+    evidence_pairs = reconcile_evidence_filenames(tx, evidence_pairs)
 
-    # Counterparty leg for transfers / cash / currency conversions (Audit #5: NEVER defaults opening balance to 0.00!)
     cp_tx: Optional[TransactionRecord] = None
     cp_opening: Optional[Decimal] = None
     if payload.get("counterparty_account_id"):
@@ -561,7 +700,7 @@ def build_transaction_from_payload(
                     "is uninitialized. Provide explicit 'counterparty_opening_balance' (never defaulted to 0.00)."
                 )
 
-        cp_flow = "incoming" if flow == "outgoing" else "outgoing"
+        cp_flow = str(payload.get("counterparty_flow_direction") or ("incoming" if flow == "outgoing" else "outgoing"))
         cp_bal_after = (
             quantize_money(cp_bal_before + cp_amount)
             if cp_flow == "incoming"
@@ -573,8 +712,12 @@ def build_transaction_from_payload(
         tx.counterparty_currency = cp_acc.currency
         tx.counterparty_amount = cp_amount
 
+        cp_desc = str(
+            payload.get("counterparty_item_description")
+            or f"{TRANSACTION_TYPES[tx_type]['label']} from {acc.display_name} ({verified_total:.2f} {acc.currency})"
+        )
         cp_item = TransactionItem(
-            description=f"Transfer from {acc.display_name} ({verified_total:.2f} {acc.currency})",
+            description=cp_desc,
             category=tx.primary_category,
             subcategory=tx.primary_subcategory,
             pre_tax_price=cp_amount,
@@ -589,7 +732,7 @@ def build_transaction_from_payload(
             currency=cp_acc.currency,
             transaction_type=tx_type,
             title=tx.title,
-            summary_description=f"Transfer received from {acc.display_name}",
+            summary_description=f"{TRANSACTION_TYPES[tx_type]['label']} received from {acc.display_name}",
             primary_category=tx.primary_category,
             primary_subcategory=tx.primary_subcategory,
             local_date=local_dt,
@@ -602,6 +745,8 @@ def build_transaction_from_payload(
             balance_after=cp_bal_after,
             local_timezone=tx.local_timezone,
             utc_offset=tx.utc_offset,
+            bank_timestamp=tx.bank_timestamp,
+            bank_timezone=tx.bank_timezone,
             gps_coordinates=tx.gps_coordinates,
             location_name=tx.location_name,
             bank_reference=tx.bank_reference,
@@ -633,18 +778,112 @@ def build_transaction_from_payload(
     return tx, evidence_pairs, cp_tx, settlement_targets, opts
 
 
+def _tx_and_context_to_payload(
+    paths: ProjectPaths,
+    tx: TransactionRecord,
+    source_files: List[Tuple[EvidenceItem, Path]],
+    *,
+    cp_tx: Optional[TransactionRecord] = None,
+    settlement_targets: Optional[List[Dict[str, Any]]] = None,
+    opening_balance: Optional[Decimal] = None,
+    counterparty_opening_balance: Optional[Decimal] = None,
+    start_new_income_cycle: bool = False,
+    previous_income_cycle: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Serialize a full interactive transaction context into the exact canonical payload schema."""
+    payload: Dict[str, Any] = {
+        "account_id": tx.account_id,
+        "transaction_id": tx.transaction_id,
+        "transaction_type": tx.transaction_type,
+        "flow_direction": tx.flow_direction,
+        "title": tx.title,
+        "summary_description": tx.summary_description,
+        "primary_category": tx.primary_category,
+        "primary_subcategory": tx.primary_subcategory,
+        "currency": tx.currency,
+        "local_date": tx.local_date.isoformat(),
+        "local_time": tx.local_time.strftime("%H:%M:%S"),
+        "local_timezone": tx.local_timezone,
+        "utc_offset": tx.utc_offset,
+        "bank_timestamp": tx.bank_timestamp,
+        "bank_timezone": tx.bank_timezone,
+        "country": tx.country,
+        "gps_coordinates": tx.gps_coordinates,
+        "location_name": tx.location_name,
+        "merchant": tx.merchant,
+        "receipt_number": tx.receipt_number,
+        "bank_reference": tx.bank_reference,
+        "income_cycle": tx.income_cycle,
+        "start_new_income_cycle": bool(start_new_income_cycle),
+        "previous_income_cycle": previous_income_cycle,
+        "receipt_subtotal": money_str(tx.receipt_subtotal) if tx.receipt_subtotal is not None else None,
+        "receipt_tax_total": money_str(tx.receipt_tax_total) if tx.receipt_tax_total is not None else None,
+        "receipt_final_total": money_str(tx.receipt_final_total) if tx.receipt_final_total is not None else None,
+        "receipt_discount_total": money_str(tx.receipt_discount_total),
+        "receipt_service_charge": money_str(tx.receipt_service_charge),
+        "receipt_rounding_adjustment": money_str(tx.receipt_rounding_adjustment),
+        "bank_deduction": money_str(tx.bank_deduction) if tx.bank_deduction is not None else None,
+        "verified_total": money_str(tx.verified_total),
+        "balance_before": money_str(tx.balance_before),
+        "balance_after": money_str(tx.balance_after),
+        "opening_balance": money_str(opening_balance) if opening_balance is not None else None,
+        "purchase_currency": tx.purchase_currency,
+        "purchase_amount": money_str(tx.purchase_amount) if tx.purchase_amount is not None else None,
+        "exchange_rate": str(tx.exchange_rate) if tx.exchange_rate is not None else None,
+        "related_transaction_ids": list(tx.related_transaction_ids),
+        "items": [it.to_dict() for it in tx.items],
+        "obligations": [ob.to_dict() for ob in tx.obligations],
+        "settlement_targets": list(settlement_targets or []),
+        "evidence_files": [
+            {
+                "path": paths.to_relative_posix(p),
+                "evidence_type": ev.evidence_type,
+                "original_filename": ev.original_filename,
+                "standardized_filename": ev.standardized_filename,
+                "ocr_engine": ev.ocr_engine,
+                "raw_ocr_text": ev.raw_ocr_text,
+            }
+            for ev, p in source_files
+        ],
+        "ocr_verification": dict(tx.ocr_verification),
+    }
+    if cp_tx is not None:
+        payload["counterparty_account_id"] = cp_tx.account_id
+        payload["counterparty_amount"] = money_str(cp_tx.verified_total)
+        payload["counterparty_balance_before"] = money_str(cp_tx.balance_before)
+        payload["counterparty_opening_balance"] = (
+            money_str(counterparty_opening_balance) if counterparty_opening_balance is not None else None
+        )
+        payload["counterparty_flow_direction"] = cp_tx.flow_direction
+    return payload
+
+
 # =============================================================================
-# Interactive CLI Flows (Sections 1, 3, 4, 5, 6, 7, 9, 13, 14, 30)
+# Interactive CLI Helpers (Full Manual Support — Audit Round 2 Section 2)
 # =============================================================================
 
 
 def _select_account_interactive(
-    registry: AccountRegistry, prompt_title: str = "Select Account", include_closed: bool = False
+    registry: AccountRegistry,
+    prompt_title: str = "Select Account",
+    include_closed: bool = False,
+    *,
+    exclude_account_id: Optional[str] = None,
+    filter_fn: Optional[Callable[[AccountRecord], bool]] = None,
 ) -> Optional[AccountRecord]:
     accounts = registry.list_accounts(include_closed=include_closed)
+    if exclude_account_id:
+        accounts = [a for a in accounts if a.account_id.upper() != exclude_account_id.strip().upper()]
+    if filter_fn is not None:
+        accounts = [a for a in accounts if filter_fn(a)]
+    if not accounts:
+        print(f"\nNo matching accounts available for: {prompt_title}")
+        return None
     print(f"\n{prompt_title}:")
     for idx, acc in enumerate(accounts, start=1):
-        print(f"  [{idx}] {acc.account_id} | {acc.display_name} ({acc.currency}) [{acc.status}]")
+        print(
+            f"  [{idx}] {acc.account_id} | {acc.display_name} ({acc.currency}, {acc.account_type}) [{acc.status}]"
+        )
     print("  [0] Cancel")
     choice = _prompt_menu_choice(len(accounts))
     return None if choice == 0 else accounts[choice - 1]
@@ -665,7 +904,203 @@ def _select_category_interactive(catalog: CategoryCatalog) -> Tuple[str, str]:
     return cat.name, cat.subcategories[s_idx - 1].name
 
 
-def _display_stage6_items(tx: TransactionRecord) -> None:
+def _prompt_open_obligations_settlement_interactive(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    *,
+    allowed_types: Optional[set[str]] = None,
+    currency_filter: Optional[str] = None,
+    is_forfeiture: bool = False,
+    prompt_heading: str = "Select Unresolved Obligation(s) to Settle",
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Present unresolved obligations in a numbered menu, supporting partial & multiple simultaneous settlements."""
+    open_obs = find_all_obligations(paths, registry, only_open=True)
+    filtered = []
+    for item in open_obs:
+        ob = item["obligation"]
+        if allowed_types and ob.obligation_type not in allowed_types:
+            continue
+        if currency_filter and ob.currency.upper() != currency_filter.upper():
+            continue
+        filtered.append(item)
+
+    if not filtered:
+        print(f"\nNo open matching obligations found for: {prompt_heading}")
+        return [], []
+
+    print(f"\n{prompt_heading}:")
+    for idx, item in enumerate(filtered, start=1):
+        ob = item["obligation"]
+        print(
+            f"  [{idx}] Tx {item['transaction_id']} ({item['year']}) | {ob.obligation_id} | "
+            f"{ob.counterparty} [{ob.obligation_type}] | Remaining: {ob.remaining_amount:.2f} {ob.currency} "
+            f"| Status: {ob.status}"
+        )
+    print("  [0] None / Skip")
+
+    raw_sel = input("Select obligation number(s) (e.g. 1 or 1,2 for simultaneous settlements, or 0): ").strip()
+    if not raw_sel or raw_sel == "0":
+        return [], []
+
+    selected_indices: List[int] = []
+    for tok in raw_sel.split(","):
+        tok = tok.strip()
+        if tok.isdigit():
+            n = int(tok)
+            if 1 <= n <= len(filtered) and (n - 1) not in selected_indices:
+                selected_indices.append(n - 1)
+
+    targets: List[Dict[str, Any]] = []
+    related_txs: List[str] = []
+    for idx in selected_indices:
+        item = filtered[idx]
+        ob = item["obligation"]
+        action_word = "forfeiture" if is_forfeiture else "settlement"
+        amt = quantize_money(
+            _prompt(
+                f"Verified {action_word} amount for {ob.obligation_id} ({ob.counterparty}, max {ob.remaining_amount:.2f} {ob.currency})",
+                default=f"{ob.remaining_amount:.2f}",
+                required=True,
+            )
+        )
+        note = _prompt(f"Note for {ob.obligation_id} (optional)", "")
+        targets.append(
+            {
+                "original_tx_id": item["transaction_id"],
+                "obligation_id": ob.obligation_id,
+                "amount": str(amt),
+                "is_forfeiture": is_forfeiture,
+                "is_write_off": False,
+                "note": note,
+            }
+        )
+        if item["transaction_id"] not in related_txs:
+            related_txs.append(item["transaction_id"])
+
+    return targets, related_txs
+
+
+def _prompt_select_original_purchase_for_refund(
+    paths: ProjectPaths,
+    account: AccountRecord,
+) -> Tuple[Optional[TransactionRecord], List[TransactionItem]]:
+    """Present prior canonical purchases on `account` in a numbered menu, then let user select
+    individual item(s) where relevant for full or partial refunds.
+    """
+    acc_dir = paths.account_folder(account.relative_folder)
+    prior_txs: List[TransactionRecord] = []
+    if acc_dir.exists():
+        for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
+            wb_path = y_dir / f"{y_dir.name}.xlsx"
+            if not wb_path.exists():
+                continue
+            try:
+                txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
+                for t in txs:
+                    if t.flow_direction == "outgoing" and t.transaction_type in {
+                        "purchase",
+                        "shared_payment_i_paid",
+                        "shared_payment_treat",
+                        "subscription_individual",
+                        "subscription_shared",
+                        "gift_physical_given",
+                    }:
+                        prior_txs.append(t)
+            except Exception:
+                continue
+
+    if not prior_txs:
+        print("\nNo prior canonical purchases found on this account to link.")
+        return None, []
+
+    print("\nSelect Original Purchase Being Refunded:")
+    for idx, t in enumerate(prior_txs, start=1):
+        print(
+            f"  [{idx}] Tx {t.transaction_id} | {t.local_date.isoformat()} | {t.title} "
+            f"| {t.verified_total:.2f} {t.currency} ({len(t.items)} item(s))"
+        )
+    print("  [0] None / Do not link")
+    choice = _prompt_menu_choice(len(prior_txs))
+    if choice == 0:
+        return None, []
+
+    orig_tx = prior_txs[choice - 1]
+    selected_items: List[TransactionItem] = []
+    if orig_tx.items:
+        print(f"\nItems in Original Purchase Tx {orig_tx.transaction_id}:")
+        for idx, it in enumerate(orig_tx.items, start=1):
+            print(f"  [{idx}] {it.item_id} | {it.description} | {it.final_price:.2f} {orig_tx.currency}")
+        raw_sel = input("Select refunded item number(s) (e.g. 1 or 1,2, or Enter for entire order): ").strip()
+        if raw_sel:
+            for tok in raw_sel.split(","):
+                tok = tok.strip()
+                if tok.isdigit():
+                    n = int(tok)
+                    if 1 <= n <= len(orig_tx.items):
+                        selected_items.append(orig_tx.items[n - 1])
+        else:
+            selected_items = list(orig_tx.items)
+    return orig_tx, selected_items
+
+
+def _prompt_attach_manual_evidence(
+    paths: ProjectPaths, account: AccountRecord
+) -> List[Tuple[EvidenceItem, Path]]:
+    """Allow attaching relevant raw evidence file(s) from Z-Raw during manual entry."""
+    raw_dir = paths.account_raw_dir(account.relative_folder)
+    if not raw_dir.exists():
+        return []
+    candidates = sorted(
+        p
+        for p in raw_dir.iterdir()
+        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in SUPPORTED_RAW_EXTENSIONS
+    )
+    if not candidates:
+        return []
+    if not _prompt_yes_no(f"Attach relevant evidence file(s) from {account.display_name}/Z-Raw/?", default=False):
+        return []
+
+    print(f"\nAvailable files in {account.display_name}/Z-Raw/:")
+    for idx, fp in enumerate(candidates, start=1):
+        print(f"  [{idx}] {fp.name}")
+    raw_sel = input("Select file number(s) to attach (e.g. 1 or 1,2, or 0 to cancel): ").strip()
+    if not raw_sel or raw_sel == "0":
+        return []
+
+    meta = raw_module._load_raw_metadata(raw_dir)
+    attached: List[Tuple[EvidenceItem, Path]] = []
+    for tok in raw_sel.split(","):
+        tok = tok.strip()
+        if not tok.isdigit():
+            continue
+        n = int(tok)
+        if not (1 <= n <= len(candidates)):
+            continue
+        fp = candidates[n - 1]
+        print(f"Select Evidence Type for '{fp.name}':")
+        for m_idx, ev_key in enumerate(EVIDENCE_MENU_ORDER[:7], start=1):
+            print(f"  [{m_idx}] {EVIDENCE_TYPES[ev_key]['display']}")
+        et_idx = _prompt_menu_choice(7, allow_zero=False)
+        ev_type = EVIDENCE_MENU_ORDER[et_idx - 1]
+        cached = meta.get("files", {}).get(fp.name) or {}
+        orig_name = cached.get("original_filename") or fp.name
+        attached.append(
+            (
+                EvidenceItem(
+                    evidence_type=ev_type,
+                    display_label=EVIDENCE_TYPES[ev_type]["display"],
+                    original_filename=orig_name,
+                    standardized_filename=fp.name,
+                    source_path=paths.to_relative_posix(fp),
+                    sequence=len(attached) + 1,
+                ),
+                fp,
+            )
+        )
+    return attached
+
+
+def _display_stage6_items(tx: TransactionRecord, cp_tx: Optional[TransactionRecord] = None) -> None:
     print("\n" + "-" * 68)
     subtotal = ZERO
     tax_tot = ZERO
@@ -675,6 +1110,8 @@ def _display_stage6_items(tx: TransactionRecord) -> None:
         print(f"[{idx}] {it.description}")
         print(f"    Category:    {it.category}")
         print(f"    Subcategory: {it.subcategory}")
+        if it.original_currency and it.original_amount is not None:
+            print(f"    Original FX: {quantize_money(it.original_amount):.2f} {it.original_currency}")
         if it.pre_tax_price is not None:
             print(f"    Item Price:  {quantize_money(it.pre_tax_price):.2f} {tx.currency}")
             subtotal += quantize_money(it.pre_tax_price)
@@ -701,15 +1138,29 @@ def _display_stage6_items(tx: TransactionRecord) -> None:
     if tx.bank_deduction is not None:
         print(f"Bank Deduction      : {quantize_money(tx.bank_deduction):10.2f} {tx.currency}")
     print(f"Verified Account Amt: {quantize_money(tx.verified_total):10.2f} {tx.currency}")
+    if cp_tx is not None:
+        print(
+            f"Counterparty Leg    : {cp_tx.account_display_name} ({cp_tx.flow_direction}) "
+            f"{quantize_money(cp_tx.verified_total):.2f} {cp_tx.currency}"
+        )
+    if tx.gps_coordinates or tx.location_name:
+        print(f"Location            : GPS={tx.gps_coordinates or 'N/A'} | Name={tx.location_name or 'N/A'}")
+    if tx.local_timezone or tx.utc_offset or tx.bank_timezone:
+        print(
+            f"Timezones           : Local={tx.local_timezone or 'N/A'} ({tx.utc_offset or 'N/A'}) "
+            f"| Bank={tx.bank_timestamp or 'N/A'} ({tx.bank_timezone or 'N/A'})"
+        )
     print("-" * 68)
 
 
 def _interactive_corrections_stage7(
-    tx: TransactionRecord, catalog: CategoryCatalog
+    tx: TransactionRecord,
+    catalog: CategoryCatalog,
+    cp_tx: Optional[TransactionRecord] = None,
 ) -> None:
     print("\nCorrection Scope:")
     print("  [1] Correct Individual or Multiple Items (Batch supported, e.g. 2,3)")
-    print("  [2] Correct Transaction-Level Fields (Merchant, Date, Time, Country, Receipt/Bank Totals)")
+    print("  [2] Correct Transaction-Level Fields (Merchant, Date, Time, Timezones, Location/GPS, Totals)")
     print("  [0] Back")
     scope = _prompt_menu_choice(2)
     if scope == 0:
@@ -721,7 +1172,14 @@ def _interactive_corrections_stage7(
         tx.merchant = _prompt("Merchant", tx.merchant or "") or None
         tx.local_date = _prompt_date_required("Local Date (YYYY-MM-DD)", tx.local_date)
         tx.local_time = _prompt_time_required("Local Time (HH:MM:SS)", tx.local_time)
+        tx.local_timezone = _prompt("Local Timezone (e.g. Asia/Kuala_Lumpur)", tx.local_timezone or "") or None
+        auto_off = _derive_utc_offset_from_tz(tx.local_timezone, tx.local_date, tx.local_time) or tx.utc_offset
+        tx.utc_offset = _prompt("Local UTC Offset (e.g. +08:00)", auto_off or "") or None
+        tx.bank_timestamp = _prompt("Original Bank Timestamp (optional)", tx.bank_timestamp or "") or None
+        tx.bank_timezone = _prompt("Original Bank Timezone (optional)", tx.bank_timezone or "") or None
         tx.country = _prompt("Physical Country", tx.country, required=True)
+        tx.gps_coordinates = _prompt("GPS Coordinates (optional)", tx.gps_coordinates or "") or None
+        tx.location_name = _prompt("Location Name (optional)", tx.location_name or "") or None
         rf = _prompt(
             "Independent Receipt Final Total (leave blank if N/A)",
             str(tx.receipt_final_total) if tx.receipt_final_total is not None else "",
@@ -732,11 +1190,22 @@ def _interactive_corrections_stage7(
             str(tx.bank_deduction) if tx.bank_deduction is not None else "",
         )
         tx.bank_deduction = quantize_money(bd) if bd else None
-        tx.verified_total = quantize_money(_prompt("Verified Account Movement Total", str(tx.verified_total), required=True))
+        tx.verified_total = quantize_money(
+            _prompt("Verified Account Movement Total", str(tx.verified_total), required=True)
+        )
         if tx.flow_direction == "outgoing":
             tx.balance_after = quantize_money(tx.balance_before - tx.verified_total)
         elif tx.flow_direction == "incoming":
             tx.balance_after = quantize_money(tx.balance_before + tx.verified_total)
+        if cp_tx is not None:
+            cp_tx.local_date = tx.local_date
+            cp_tx.local_time = tx.local_time
+            cp_tx.local_timezone = tx.local_timezone
+            cp_tx.utc_offset = tx.utc_offset
+            cp_tx.country = tx.country
+            cp_tx.gps_coordinates = tx.gps_coordinates
+            cp_tx.location_name = tx.location_name
+            cp_tx.title = tx.title
         return
 
     raw_sel = input("Select items to correct (e.g. 1 or 2,3): ").strip()
@@ -823,335 +1292,62 @@ def _interactive_corrections_stage7(
                 final_price=quantize_money(pre + (tax_v or ZERO)),
             )
         )
-    # NOTE (Audit #4): Never silently overwrite independent receipt_final_total or bank_deduction!
     assign_item_ids(tx.transaction_id, tx.items)
 
 
-def _interactive_record_transaction(
+def _interactive_approve_and_commit_prepared(
     paths: ProjectPaths,
     registry: AccountRegistry,
     catalog: CategoryCatalog,
-    source_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
-    prefill_account: Optional[AccountRecord] = None,
-    ocr_proposal: Optional[Dict[str, Any]] = None,
-    prefill_tx_id: Optional[str] = None,
+    tx: TransactionRecord,
+    source_files: List[Tuple[EvidenceItem, Path]],
+    preview: Dict[str, Any],
+    *,
+    cp_tx: Optional[TransactionRecord] = None,
+    settlement_targets: Optional[List[Dict[str, Any]]] = None,
+    opening_balance: Optional[Decimal] = None,
+    counterparty_opening_balance: Optional[Decimal] = None,
+    start_new_income_cycle: bool = False,
+    previous_income_cycle: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Interactive transaction workflow supporting BOTH OCR-prefilled review (Audit #3)
-    and manual entry, with independent receipt/bank totals (Audit #4), zero unsafe defaults
-    (Audit #5), genuine persisted owner approval (Audit #7), and centralized deletion (Audit #6).
-    """
-    acc = prefill_account or _select_account_interactive(registry, "Select Account")
-    if acc is None:
-        return None
-
-    if ocr_proposal:
-        print("\n" + "=" * 68)
-        print("AUTOMATIC OCR EXTRACTION SUMMARY (Advisory — Review & Verify)")
-        print("=" * 68)
-        print(f"Original evidence files : {[p.name for _, p in (source_files or [])]}")
-        print(f"Extracted Merchant      : {ocr_proposal.get('merchant') or '(Unknown)'}")
-        print(f"Extracted Date / Time   : {ocr_proposal.get('local_date') or '(Unknown)'} / {ocr_proposal.get('local_time') or '(Unknown)'}")
-        print(f"Extracted Receipt Sub   : {ocr_proposal.get('receipt_subtotal') or '(Unknown)'}")
-        print(f"Extracted Receipt Tax   : {ocr_proposal.get('receipt_tax_total') or '(Unknown)'}")
-        print(f"Extracted Receipt Total : {ocr_proposal.get('receipt_final_total') or '(Unknown)'} ({ocr_proposal.get('receipt_currency') or acc.currency})")
-        print(f"Extracted Bank Deduction: {ocr_proposal.get('bank_deduction') or '(Not extracted)'} ({ocr_proposal.get('bank_currency') or acc.currency})")
-        print(f"Extracted Items Count   : {len(ocr_proposal.get('expanded_items') or [])}")
-        for idx, it in enumerate(ocr_proposal.get("expanded_items") or [], start=1):
-            print(f"  [{idx}] {it['description']} | Unit: {it['unit_price']} | Tax Mode: {it['tax_mode']}")
-        if ocr_proposal.get("warnings"):
-            print("OCR Warnings:")
-            for w in ocr_proposal["warnings"]:
-                print(f"  ! {w}")
-        print("=" * 68)
-
-    print("\nStage 4 — Transaction Classification:")
-    print("  [1] Outgoing (Purchase, Subscription, Shared Payment, Loan Lent, Gift, Deposit, Fee)")
-    print("  [2] Incoming (Allowance, Gift, Reimbursement, Advance, Loan Received, Refund, Deposit Returned)")
-    print("  [3] Internal Transfer / ATM Cash Withdrawal / Cash Deposit / Currency Conversion")
-    print("  [4] Non-Monetary (Friend Paid on My Behalf, Physical Gift Received, Forfeited Deposit)")
-    print("  [0] Cancel")
-    dir_choice = _prompt_menu_choice(4)
-    if dir_choice == 0:
-        return None
-
-    start_new_cycle = False
-    prev_cycle = registry.get_state("Current Active Income Cycle") or None
-
-    if dir_choice == 2:
-        print("\nClassify Incoming Payment:")
-        for num, label, _ in INCOMING_CLASSIFICATION_MENU:
-            print(f"  [{num}] {label}")
-        inc_idx = _prompt_menu_choice(len(INCOMING_CLASSIFICATION_MENU), allow_zero=False)
-        _, _, tx_type = INCOMING_CLASSIFICATION_MENU[inc_idx - 1]
-        if tx_type == "income_regular_allowance":
-            print("\nDoes this payment begin a new income cycle?\n  [1] Yes\n  [2] No")
-            if _prompt_menu_choice(2, allow_zero=False) == 1:
-                start_new_cycle = True
-    elif dir_choice == 3:
-        print("  [1] Internal Transfer\n  [2] Cash Withdrawal (ATM)\n  [3] Cash Deposit\n  [4] Currency Exchange")
-        tr_map = {1: "internal_transfer", 2: "cash_withdrawal", 3: "cash_deposit", 4: "currency_exchange"}
-        tx_type = tr_map[_prompt_menu_choice(4, allow_zero=False)]
-    elif dir_choice == 4:
-        print("  [1] Friend Paid on My Behalf\n  [2] Physical Gift Received\n  [3] Refundable Deposit Forfeited")
-        nm_map = {1: "shared_payment_friend_paid", 2: "gift_physical_received", 3: "deposit_forfeited"}
-        tx_type = nm_map[_prompt_menu_choice(3, allow_zero=False)]
-    else:
-        out_types = [
-            ("Purchase", "purchase"),
-            ("Shared Payment (I Paid First)", "shared_payment_i_paid"),
-            ("Treating a Friend", "shared_payment_treat"),
-            ("Individual Subscription", "subscription_individual"),
-            ("Shared Subscription", "subscription_shared"),
-            ("Loan Lent", "loan_lent"),
-            ("Loan Repayment Paid", "loan_repayment_paid"),
-            ("Refundable Deposit Paid", "deposit_paid"),
-            ("Monetary/Physical Gift Given", "gift_monetary_given"),
-            ("Financial Charge / Fee", "financial_charge"),
-        ]
-        for idx, (lbl, _) in enumerate(out_types, start=1):
-            print(f"  [{idx}] {lbl}")
-        tx_type = out_types[_prompt_menu_choice(len(out_types), allow_zero=False) - 1][1]
-
-    # Audit #5: NO unsafe date.today() or 12:00:00 defaults! Only prefill if OCR extracted it!
-    extracted_dt = ocr_proposal.get("local_date") if ocr_proposal else None
-    extracted_tm = ocr_proposal.get("local_time") if ocr_proposal else None
-    local_dt = _prompt_date_required("Local Transaction Date (YYYY-MM-DD)", extracted_dt)
-    local_tm = _prompt_time_required("Local Transaction Time (HH:MM:SS)", extracted_tm)
-
-    # Timezone-safe advisory Travel hint (never assumes local == UTC!)
-    local_tz = ocr_proposal.get("local_timezone") if ocr_proposal else None
-    utc_off = ocr_proposal.get("utc_offset") if ocr_proposal else None
-    hint = lookup_travel_location_verified(
-        paths.journal_travel_timeline,
-        local_date_val=local_dt,
-        local_time_val=local_tm,
-        local_timezone=local_tz,
-        utc_offset=utc_off,
+    """Shared interactive complete-binding owner approval + atomic commit + Stage 10 deletion."""
+    canonical_op, ev_hashes = build_canonical_approval_document(
+        paths,
+        tx,
+        source_files,
+        counterparty_tx=cp_tx,
+        settlement_targets=settlement_targets,
+        opening_balance_if_uninitialized=opening_balance,
+        counterparty_opening_balance=counterparty_opening_balance,
+        start_new_income_cycle=start_new_income_cycle,
+        previous_income_cycle=previous_income_cycle,
     )
-    if hint and hint.ambiguous:
-        print(f"Advisory Travel Note: Multiple countries on {local_dt}: {hint.candidate_countries}")
-        country_default = None
-    elif hint and hint.country and not hint.is_transit:
-        print(f"Advisory Travel Note: Timeline suggests '{hint.country}' ({hint.resolution_mode}).")
-        country_default = hint.country
-    else:
-        country_default = None
-
-    country = _prompt("Physical Country at Transaction Time", default=country_default, required=True)
-    title_default = (
-        f"{ocr_proposal['merchant']} Purchase"
-        if (ocr_proposal and ocr_proposal.get("merchant") and tx_type == "purchase")
-        else TRANSACTION_TYPES[tx_type]["label"]
+    state_snap = capture_canonical_state_snapshot(
+        paths,
+        registry,
+        tx,
+        counterparty_tx=cp_tx,
+        settlement_targets=settlement_targets,
     )
-    title = _prompt("Transaction Title", default=title_default, required=True)
-    summary_desc = _prompt("Transaction Summary Description", default=title, required=True)
-    # Audit #5: NO silent "Cycle 1" fallback! Require explicit confirmation if no active cycle!
-    cycle_title = _prompt("Income Cycle Name", default=prev_cycle, required=True)
-
-    # Stage 5 — Auto-populate items from OCR when extracted (Audit #3), with manual fallback!
-    items: List[TransactionItem] = []
-    ocr_items = list(ocr_proposal.get("expanded_items") or []) if ocr_proposal else []
-
-    if ocr_items:
-        print(f"\nStage 5 — Classify {len(ocr_items)} OCR-extracted item(s):")
-        rec_tax_total = ocr_proposal.get("receipt_tax_total")
-        allocated_taxes: List[Optional[Decimal]] = [None] * len(ocr_items)
-        if rec_tax_total is not None and quantize_money(rec_tax_total) > ZERO:
-            weights = [quantize_money(x["unit_price"]) for x in ocr_items]
-            allocated_taxes = list(allocate_proportional(quantize_money(rec_tax_total), weights))
-        elif rec_tax_total is not None and quantize_money(rec_tax_total) == ZERO:
-            allocated_taxes = [ZERO] * len(ocr_items)
-
-        for idx, raw_it in enumerate(ocr_items):
-            print(f"\nExtracted Item [{idx + 1}/{len(ocr_items)}]: {raw_it['description']} ({raw_it['unit_price']} {acc.currency})")
-            cat, sub = _select_category_interactive(catalog)
-            base_p = quantize_money(raw_it["unit_price"])
-            tax_amt = allocated_taxes[idx]
-            tax_mode = raw_it.get("tax_mode") or ("unknown" if tax_amt is None else "exclusive")
-            if tax_mode == "inclusive" and tax_amt is not None:
-                pre_p = quantize_money(base_p - tax_amt)
-                final_p = base_p
-            else:
-                pre_p = base_p
-                final_p = quantize_money(pre_p + (tax_amt or ZERO))
-            items.append(
-                TransactionItem(
-                    description=raw_it["description"],
-                    category=cat,
-                    subcategory=sub,
-                    pre_tax_price=pre_p,
-                    tax_amount=tax_amt,
-                    tax_rate_percent=raw_it.get("tax_rate_percent"),
-                    tax_mode=tax_mode,
-                    final_price=final_p,
-                )
-            )
-    else:
-        print("\nEnter Items manually (each physical item gets its own 3-row record):")
-        while True:
-            desc = _prompt("Product / Item Description (brand & size if known)", required=True)
-            cat, sub = _select_category_interactive(catalog)
-            pre = quantize_money(_prompt("Pre-tax Item Price", required=True))
-            tax_amt, tax_mode = _prompt_tax_status(desc)
-            qty = int(_prompt("Quantity of identical units", "1"))
-            for _ in range(max(1, qty)):
-                items.append(
-                    TransactionItem(
-                        description=desc,
-                        category=cat,
-                        subcategory=sub,
-                        pre_tax_price=pre,
-                        tax_amount=tax_amt,
-                        tax_mode=tax_mode,
-                        final_price=quantize_money(pre + (tax_amt or ZERO)),
-                    )
-                )
-            if not _prompt_yes_no("Add another item?", default=False):
-                break
-
-    # Audit #4: Confirm INDEPENDENT receipt total and bank deduction (never blindly copy sum(items)!)
-    rec_sub_def = str(ocr_proposal["receipt_subtotal"]) if (ocr_proposal and ocr_proposal.get("receipt_subtotal") is not None) else ""
-    rec_tax_def = str(ocr_proposal["receipt_tax_total"]) if (ocr_proposal and ocr_proposal.get("receipt_tax_total") is not None) else ""
-    rec_tot_def = str(ocr_proposal["receipt_final_total"]) if (ocr_proposal and ocr_proposal.get("receipt_final_total") is not None) else ""
-    bank_def = str(ocr_proposal["bank_deduction"]) if (ocr_proposal and ocr_proposal.get("bank_deduction") is not None) else ""
-
-    rec_sub_in = _prompt("Independent Receipt Subtotal (leave blank if N/A)", default=rec_sub_def)
-    rec_tax_in = _prompt("Independent Receipt Tax Total (leave blank if N/A)", default=rec_tax_def)
-    rec_tot_in = _prompt("Independent Receipt Final Total (leave blank if N/A)", default=rec_tot_def)
-    bank_in = _prompt("Independent Bank Deduction (leave blank if N/A / Non-Monetary)", default=bank_def)
-
-    rec_sub = quantize_money(rec_sub_in) if rec_sub_in else None
-    rec_tax = quantize_money(rec_tax_in) if rec_tax_in else None
-    rec_tot = quantize_money(rec_tot_in) if rec_tot_in else None
-    bank_ded = quantize_money(bank_in) if bank_in else None
-
-    verified_def = str(bank_ded) if bank_ded is not None else (str(rec_tot) if rec_tot is not None else None)
-    verified_total = quantize_money(
-        _prompt(f"Verified Account Movement ({acc.currency})", default=verified_def, required=True)
+    full_payload = _tx_and_context_to_payload(
+        paths,
+        tx,
+        source_files,
+        cp_tx=cp_tx,
+        settlement_targets=settlement_targets,
+        opening_balance=opening_balance,
+        counterparty_opening_balance=counterparty_opening_balance,
+        start_new_income_cycle=start_new_income_cycle,
+        previous_income_cycle=previous_income_cycle,
     )
-
-    # Audit #5: NO silent 0.00 opening balance!
-    wb_path = paths.account_workbook(acc.relative_folder, local_dt.year)
-    latest_bal, _, _ = get_latest_account_balance(wb_path, cycle_title)
-    if latest_bal is not None:
-        bal_before = latest_bal
-    else:
-        bal_before = quantize_money(
-            _prompt(f"Account {acc.display_name} is uninitialized — enter Verified Opening Balance ({acc.currency})", required=True)
-        )
-
-    flow = TRANSACTION_TYPES[tx_type]["flow"]
-    if flow == "transfer":
-        flow = "outgoing"
-    bal_after = (
-        quantize_money(bal_before - verified_total)
-        if flow == "outgoing"
-        else (quantize_money(bal_before + verified_total) if flow == "incoming" else bal_before)
-    )
-    tx_id = prefill_tx_id or registry.peek_next_transaction_id()
-
-    tx = TransactionRecord(
-        transaction_id=tx_id,
-        account_id=acc.account_id,
-        account_display_name=acc.display_name,
-        currency=acc.currency,
-        transaction_type=tx_type,
-        title=title,
-        summary_description=summary_desc,
-        primary_category=items[0].category,
-        primary_subcategory=items[0].subcategory,
-        local_date=local_dt,
-        local_time=local_tm,
-        country=country,
-        income_cycle=cycle_title,
-        items=items,
-        verified_total=verified_total,
-        balance_before=bal_before,
-        balance_after=bal_after,
-        local_timezone=local_tz,
-        utc_offset=utc_off,
-        bank_timestamp=ocr_proposal.get("bank_timestamp") if ocr_proposal else None,
-        bank_timezone=ocr_proposal.get("bank_timezone") if ocr_proposal else None,
-        merchant=ocr_proposal.get("merchant") if ocr_proposal else None,
-        receipt_number=ocr_proposal.get("receipt_number") if ocr_proposal else None,
-        bank_reference=ocr_proposal.get("bank_reference") if ocr_proposal else None,
-        receipt_subtotal=rec_sub,
-        receipt_tax_total=rec_tax,
-        receipt_final_total=rec_tot,
-        bank_deduction=bank_ded,
-        flow_direction=flow,
-        evidence=[e for e, _ in (source_files or [])],
-        ocr_verification={
-            "verified_by_owner": bool(ocr_proposal),
-            "raw_ocr_outputs": ocr_proposal.get("raw_ocr_outputs", []) if ocr_proposal else [],
-        },
-    )
-    assign_item_ids(tx.transaction_id, tx.items)
-
-    # Stage 6 & 7 verification / correction loop
-    while True:
-        _display_stage6_items(tx)
-        print("[1] Continue\n[2] Make Corrections\n[3] View Original Receipt\n[4] Save as Pending\n[0] Cancel")
-        act = _prompt_menu_choice(4)
-        if act == 0:
-            print("Cancelled without committing.")
-            return None
-        if act == 2:
-            _interactive_corrections_stage7(tx, catalog)
-            continue
-        if act == 3:
-            if source_files:
-                _open_file_in_viewer(source_files[0][1])
-            else:
-                print("No source receipt file attached.")
-            continue
-        if act == 4:
-            pending_file = paths.temporary_dir / f"pending_draft_{tx.transaction_id}.json"
-            atomic_write_text(pending_file, json.dumps(serialize_transaction(tx), indent=2) + "\n")
-            print(f"Saved pending draft to {paths.to_relative_posix(pending_file)}")
-            return None
-        if act == 1:
-            preview = build_accounting_preview(
-                paths,
-                registry,
-                catalog,
-                tx,
-                source_evidence_files=source_files,
-                opening_balance_if_uninitialized=bal_before,
-            )
-            print("\n" + "=" * 68)
-            print("STAGE 8 — ACCOUNTING PREVIEW")
-            print("=" * 68)
-            print(json.dumps(preview, indent=2, ensure_ascii=False))
-            if not preview["validation"]["ok"]:
-                print("\nValidation FAILED! Correct the discrepancies before committing.")
-                if _prompt_yes_no("Return to corrections?", default=True):
-                    _interactive_corrections_stage7(tx, catalog)
-                    continue
-                return None
-            break
-
-    # Genuine persisted owner commit approval (Audit #7)
     proposal = create_commit_proposal(
         paths,
-        payload={
-            "account_id": tx.account_id,
-            "transaction_id": tx.transaction_id,
-            "transaction_type": tx.transaction_type,
-            "title": tx.title,
-            "local_date": tx.local_date.isoformat(),
-            "local_time": tx.local_time.strftime("%H:%M:%S"),
-            "country": tx.country,
-            "income_cycle": tx.income_cycle,
-            "verified_total": str(tx.verified_total),
-            "items": [i.to_dict() for i in tx.items],
-            "evidence_files": [
-                {"path": paths.to_relative_posix(p), "evidence_type": ev.evidence_type}
-                for ev, p in (source_files or [])
-            ],
-        },
+        payload=full_payload,
         preview=preview,
         prepared_by="manual",
+        canonical_operation=canonical_op,
+        evidence_hashes=ev_hashes,
+        state_snapshot=state_snap,
     )
     code = proposal["payload_sha256"][:8].upper()
     print(f"\nTo approve committing Tx {tx.transaction_id}, type exactly: APPROVE {code}")
@@ -1168,25 +1364,25 @@ def _interactive_record_transaction(
         cleanup_proposal_and_approval(paths, proposal_id=proposal["proposal_id"])
         return None
 
-    # Stage 9 Atomic Commit (ALWAYS retains raw files until Stage 10 HTML inspection!)
     result = commit_transaction(
         paths=paths,
         registry=registry,
         catalog=catalog,
         tx=tx,
-        source_evidence_files=source_files or [],
-        commit_approved=True,
+        source_evidence_files=source_files,
         commit_approval_id=appr["approval_id"],
-        opening_balance_if_uninitialized=bal_before,
-        start_new_income_cycle=start_new_cycle,
-        previous_income_cycle=prev_cycle,
+        counterparty_tx=cp_tx,
+        settlement_targets=settlement_targets,
+        opening_balance_if_uninitialized=opening_balance,
+        counterparty_opening_balance=counterparty_opening_balance,
+        start_new_income_cycle=start_new_income_cycle,
+        previous_income_cycle=previous_income_cycle,
         operator_mode="manual",
     )
-    mark_approval_consumed(paths, appr["approval_id"])
     cleanup_proposal_and_approval(paths, proposal_id=proposal["proposal_id"], approval_id=appr["approval_id"])
     print(f"\nTransaction {result['transaction_id']} committed and synchronized cleanly!")
 
-    # Stage 10 Final Evidence Inspection & Centralized 13-Step Raw Evidence Deletion (Audit #6)
+    # Stage 10 Final Evidence Inspection & Centralized Journaled 13-Step Raw Evidence Deletion
     if result.get("html_proof") and source_files:
         html_abs = paths.resolve_relative(result["html_proof"])
         html_sha = str(result["html_proof_sha256"])
@@ -1233,16 +1429,1183 @@ def _interactive_record_transaction(
     return result
 
 
+def _interactive_record_transaction(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    catalog: CategoryCatalog,
+    source_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
+    prefill_account: Optional[AccountRecord] = None,
+    ocr_proposal: Optional[Dict[str, Any]] = None,
+    prefill_tx_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Complete interactive transaction workflow covering EVERY approved transaction type
+    through the exact same deterministic accounting engine and complete approval binding.
+    """
+    acc = prefill_account or _select_account_interactive(registry, "Select Primary / Source Account")
+    if acc is None:
+        return None
+
+    if ocr_proposal:
+        print("\n" + "=" * 68)
+        print("AUTOMATIC OCR EXTRACTION SUMMARY (Advisory — Review & Verify)")
+        print("=" * 68)
+        print(f"Recognition Status      : {ocr_proposal.get('recognition_status', 'COMPLETE')}")
+        if ocr_proposal.get("fallback_used") or ocr_proposal.get("incomplete_evidence"):
+            print("!!! ATTENTION: PARTIAL OR FALLBACK OCR — NOT FULLY RECOGNIZED !!!")
+            if ocr_proposal.get("fallback_files"):
+                print(f"  Fallback files   : {ocr_proposal['fallback_files']}")
+            if ocr_proposal.get("incomplete_files"):
+                print(f"  Incomplete pages : {ocr_proposal['incomplete_files']}")
+        print(f"Original evidence files : {[p.name for _, p in (source_files or [])]}")
+        print(f"Extracted Merchant      : {ocr_proposal.get('merchant') or '(Unknown)'}")
+        print(f"Extracted Date / Time   : {ocr_proposal.get('local_date') or '(Unknown)'} / {ocr_proposal.get('local_time') or '(Unknown)'}")
+        print(f"Extracted Receipt Sub   : {ocr_proposal.get('receipt_subtotal') or '(Unknown)'}")
+        print(f"Extracted Receipt Tax   : {ocr_proposal.get('receipt_tax_total') or '(Unknown)'}")
+        print(f"Extracted Receipt Total : {ocr_proposal.get('receipt_final_total') or '(Unknown)'} ({ocr_proposal.get('receipt_currency') or acc.currency})")
+        print(f"Extracted Bank Deduction: {ocr_proposal.get('bank_deduction') or '(Not extracted)'} ({ocr_proposal.get('bank_currency') or acc.currency})")
+        print(f"Extracted Items Count   : {len(ocr_proposal.get('expanded_items') or [])}")
+        for idx, it in enumerate(ocr_proposal.get("expanded_items") or [], start=1):
+            print(f"  [{idx}] {it['description']} | Unit: {it['unit_price']} | Tax Mode: {it['tax_mode']}")
+        if ocr_proposal.get("warnings"):
+            print("OCR Warnings:")
+            for w in ocr_proposal["warnings"]:
+                print(f"  ! {w}")
+        print("=" * 68)
+
+    print("\nStage 4 — Transaction Classification:")
+    print("  [1] Outgoing (Purchase, Shared Payment, Subscription, Loan Lent, Loan Repayment Paid, Deposit Paid, Gift, Fee)")
+    print("  [2] Incoming (Allowance, Salary, Gift, Reimbursement, Advance, Loan Borrowed/Repaid, Deposit Received/Returned, Refund)")
+    print("  [3] Transfer / Cash Movement / Currency Exchange (Internal Transfer, ATM Withdrawal, Cash Deposit, Currency Exchange)")
+    print("  [4] Non-Monetary (Friend Paid on My Behalf, Physical Gift Received, Refundable Deposit Forfeited)")
+    print("  [0] Cancel")
+    dir_choice = _prompt_menu_choice(4)
+    if dir_choice == 0:
+        return None
+
+    start_new_cycle = False
+    prev_cycle = registry.get_state("Current Active Income Cycle") or None
+    flow_override: Optional[str] = None
+
+    if dir_choice == 2:
+        inc_menu = [
+            ("Regular Allowance", "income_regular_allowance"),
+            ("Additional Allowance", "income_additional_allowance"),
+            ("Salary", "income_salary"),
+            ("Monetary Gift Received", "gift_monetary_received"),
+            ("Reimbursement Received", "shared_payment_reimbursement"),
+            ("Advance Payment Received (Friend Paid Me in Advance)", "shared_payment_advance_received"),
+            ("Loan Borrowed", "loan_borrowed"),
+            ("Loan Repayment Received", "loan_repayment_received"),
+            ("Refundable Deposit Received (Held)", "deposit_received"),
+            ("Refundable Deposit Returned (To Me)", "deposit_returned"),
+            ("Full Refund Received", "refund_full"),
+            ("Partial Refund Received", "refund_partial"),
+        ]
+        print("\nClassify Incoming Payment:")
+        for idx, (lbl, _) in enumerate(inc_menu, start=1):
+            print(f"  [{idx}] {lbl}")
+        tx_type = inc_menu[_prompt_menu_choice(len(inc_menu), allow_zero=False) - 1][1]
+        if tx_type == "income_regular_allowance":
+            print("\nDoes this payment begin a new income cycle?\n  [1] Yes\n  [2] No")
+            if _prompt_menu_choice(2, allow_zero=False) == 1:
+                start_new_cycle = True
+    elif dir_choice == 3:
+        print(
+            "  [1] Internal Transfer\n"
+            "  [2] Cash Withdrawal (ATM)\n"
+            "  [3] Cash Deposit\n"
+            "  [4] Currency Exchange"
+        )
+        tr_map = {1: "internal_transfer", 2: "cash_withdrawal", 3: "cash_deposit", 4: "currency_exchange"}
+        tx_type = tr_map[_prompt_menu_choice(4, allow_zero=False)]
+    elif dir_choice == 4:
+        print(
+            "  [1] Friend Paid on My Behalf\n"
+            "  [2] Physical Gift Received\n"
+            "  [3] Refundable Deposit Forfeited"
+        )
+        nm_map = {1: "shared_payment_friend_paid", 2: "gift_physical_received", 3: "deposit_forfeited"}
+        tx_type = nm_map[_prompt_menu_choice(3, allow_zero=False)]
+    else:
+        out_types = [
+            ("Purchase", "purchase"),
+            ("Shared Payment (Choose Mode)", "shared_payment_menu"),
+            ("Individual Subscription", "subscription_individual"),
+            ("Shared Subscription", "subscription_shared"),
+            ("Loan Lent", "loan_lent"),
+            ("Loan Repayment Paid (I Repaid Lender)", "loan_repayment_paid"),
+            ("Refundable Deposit Paid", "deposit_paid"),
+            ("Refundable Deposit Returned (To Counterparty)", "deposit_returned_outgoing"),
+            ("Monetary Gift Given", "gift_monetary_given"),
+            ("Physical Gift Purchased", "gift_physical_given"),
+            ("Financial Charge / Fee", "financial_charge"),
+        ]
+        for idx, (lbl, _) in enumerate(out_types, start=1):
+            print(f"  [{idx}] {lbl}")
+        chosen = out_types[_prompt_menu_choice(len(out_types), allow_zero=False) - 1][1]
+        if chosen == "deposit_returned_outgoing":
+            tx_type = "deposit_returned"
+            flow_override = "outgoing"
+        elif chosen == "shared_payment_menu":
+            print("\nShared Payment Mode:")
+            print("  [1] I paid for myself only")
+            print("  [2] I treated a friend (no repayment expected)")
+            print("  [3] I paid for a friend expecting reimbursement")
+            print("  [4] A friend paid me in advance")
+            print("  [5] A friend paid on my behalf (non-monetary; I owe friend)")
+            print("  [6] I repaid a friend who paid on my behalf")
+            sp_map = {
+                1: "purchase",
+                2: "shared_payment_treat",
+                3: "shared_payment_i_paid",
+                4: "shared_payment_advance_received",
+                5: "shared_payment_friend_paid",
+                6: "shared_payment_repayment_paid",
+            }
+            tx_type = sp_map[_prompt_menu_choice(6, allow_zero=False)]
+        elif chosen == "purchase":
+            print("\nShared payment check for this purchase:")
+            print("  [1] I paid for myself only")
+            print("  [2] I treated a friend (no repayment expected)")
+            print("  [3] I paid for a friend expecting reimbursement")
+            print("  [4] A friend paid me in advance")
+            print("  [5] A friend paid on my behalf")
+            sp_choice = _prompt_menu_choice(5, allow_zero=False, default=1)
+            tx_type = {
+                1: "purchase",
+                2: "shared_payment_treat",
+                3: "shared_payment_i_paid",
+                4: "shared_payment_advance_received",
+                5: "shared_payment_friend_paid",
+            }[sp_choice]
+        else:
+            tx_type = chosen
+
+    # Manual evidence attachment if invoked via [3] Record Transaction Manually
+    work_source_files: List[Tuple[EvidenceItem, Path]] = list(source_files or [])
+    if not work_source_files:
+        work_source_files = _prompt_attach_manual_evidence(paths, acc)
+
+    # --- Date, Time, Timezones, Country, GPS Coordinates & Location Name ---
+    extracted_dt = ocr_proposal.get("local_date") if ocr_proposal else None
+    extracted_tm = ocr_proposal.get("local_time") if ocr_proposal else None
+    local_dt = _prompt_date_required("Local Transaction Date (YYYY-MM-DD)", extracted_dt)
+    local_tm = _prompt_time_required("Local Transaction Time (HH:MM:SS)", extracted_tm)
+
+    ocr_tz = ocr_proposal.get("local_timezone") if ocr_proposal else None
+    ocr_off = ocr_proposal.get("utc_offset") if ocr_proposal else None
+    ocr_bank_ts = ocr_proposal.get("bank_timestamp") if ocr_proposal else None
+    ocr_bank_tz = ocr_proposal.get("bank_timezone") if ocr_proposal else None
+
+    hint = lookup_travel_location_verified(
+        paths.journal_travel_timeline,
+        local_date_val=local_dt,
+        local_time_val=local_tm,
+        local_timezone=ocr_tz,
+        utc_offset=ocr_off,
+    )
+    if hint and hint.ambiguous:
+        print(f"Advisory Travel Note: Multiple countries on {local_dt}: {hint.candidate_countries}")
+        country_default = None
+        tz_default = ocr_tz
+        off_default = ocr_off
+    elif hint and hint.country and not hint.is_transit:
+        print(f"Advisory Travel Note: Timeline suggests '{hint.country}' ({hint.resolution_mode}).")
+        country_default = hint.country
+        tz_default = ocr_tz or hint.timezone
+        off_default = ocr_off or hint.utc_offset
+    else:
+        country_default = None
+        tz_default = ocr_tz
+        off_default = ocr_off
+
+    country = _prompt("Physical Country at Transaction Time", default=country_default, required=True)
+    local_tz = _prompt("Local Timezone (e.g. Asia/Kuala_Lumpur, leave blank if unknown)", default=tz_default or "") or None
+    derived_off = _derive_utc_offset_from_tz(local_tz, local_dt, local_tm) or off_default
+    utc_off = _prompt("Local UTC Offset (e.g. +08:00, leave blank if unknown)", default=derived_off or "") or None
+    bank_ts = _prompt("Original Bank Timestamp (leave blank if N/A)", default=ocr_bank_ts or "") or None
+    bank_tz = _prompt("Original Bank Timezone (leave blank if N/A)", default=ocr_bank_tz or "") or None
+    gps_coords = _prompt("GPS Coordinates (e.g. 3.1390, 101.6869 — leave blank if N/A)", "") or None
+    loc_name = _prompt("Location Name (e.g. Suria KLCC — leave blank if N/A)", "") or None
+
+    title_default = (
+        f"{ocr_proposal['merchant']} Purchase"
+        if (ocr_proposal and ocr_proposal.get("merchant") and tx_type == "purchase")
+        else TRANSACTION_TYPES[tx_type]["label"]
+    )
+    title = _prompt("Transaction Title", default=title_default, required=True)
+    summary_desc = _prompt("Transaction Summary Description", default=title, required=True)
+    cycle_title = _prompt("Income Cycle Name", default=prev_cycle, required=True)
+
+    # Opening / current balance for primary account
+    wb_path = paths.account_workbook(acc.relative_folder, local_dt.year)
+    latest_bal, _, _ = get_latest_account_balance(wb_path, cycle_title)
+    opening_bal: Optional[Decimal] = None
+    if latest_bal is not None:
+        bal_before = latest_bal
+    else:
+        bal_before = quantize_money(
+            _prompt(
+                f"Account {acc.display_name} is uninitialized — enter Verified Opening Balance ({acc.currency})",
+                required=True,
+            )
+        )
+        opening_bal = bal_before
+
+    # =========================================================================
+    # Branch A: Transfers, ATM Cash Withdrawals, Cash Deposits, Currency Exchange
+    # =========================================================================
+    cp_acc: Optional[AccountRecord] = None
+    cp_tx: Optional[TransactionRecord] = None
+    cp_opening: Optional[Decimal] = None
+    separate_fee_amount: Decimal = ZERO
+    separate_fee_desc: str = ""
+    separate_fee_subcat: str = "Bank Fees"
+    obligations_payload: List[Dict[str, Any]] = []
+    settlement_targets: List[Dict[str, Any]] = []
+    related_tx_ids: List[str] = []
+    purchase_currency: Optional[str] = None
+    purchase_amount: Optional[Decimal] = None
+    exchange_rate: Optional[Decimal] = None
+    allocate_fx: bool = False
+    rec_sub: Optional[Decimal] = None
+    rec_tax: Optional[Decimal] = None
+    rec_tot: Optional[Decimal] = None
+    bank_ded: Optional[Decimal] = None
+    items_payload: List[Dict[str, Any]] = []
+
+    if tx_type in TRANSFER_TRANSACTION_TYPES:
+        if tx_type == "cash_withdrawal":
+            if acc.account_type == "Physical Cash":
+                print("ERROR: Cash withdrawal source account must be a Bank/E-Wallet, not Physical Cash.")
+                return None
+            cp_acc = _select_account_interactive(
+                registry,
+                f"Select Destination Physical Cash Account ({acc.currency})",
+                exclude_account_id=acc.account_id,
+                filter_fn=lambda a: a.account_type == "Physical Cash" and a.currency.upper() == acc.currency.upper(),
+            )
+            separate_fee_subcat = "Bank Fees"
+            fee_prompt_label = "Separate ATM Fee amount (0 or blank if none)"
+        elif tx_type == "cash_deposit":
+            if acc.account_type != "Physical Cash":
+                print("ERROR: Cash deposit source account must be a Physical Cash account.")
+                return None
+            cp_acc = _select_account_interactive(
+                registry,
+                f"Select Destination Bank/E-Wallet Account ({acc.currency})",
+                exclude_account_id=acc.account_id,
+                filter_fn=lambda a: a.account_type != "Physical Cash" and a.currency.upper() == acc.currency.upper(),
+            )
+            separate_fee_subcat = "Bank Fees"
+            fee_prompt_label = "Separate Cash Deposit Fee amount (0 or blank if none)"
+        elif tx_type == "currency_exchange":
+            cp_acc = _select_account_interactive(
+                registry,
+                f"Select Destination Currency Account (currency != {acc.currency})",
+                exclude_account_id=acc.account_id,
+                filter_fn=lambda a: a.currency.upper() != acc.currency.upper(),
+            )
+            separate_fee_subcat = "Conversion Fees"
+            fee_prompt_label = f"Separate Conversion Fee in {acc.currency} (0 or blank if none)"
+        else:
+            cp_acc = _select_account_interactive(
+                registry,
+                f"Select Destination Account ({acc.currency})",
+                exclude_account_id=acc.account_id,
+                filter_fn=lambda a: a.currency.upper() == acc.currency.upper(),
+            )
+            separate_fee_subcat = "Bank Fees"
+            fee_prompt_label = f"Separate Transfer Fee in {acc.currency} (0 or blank if none)"
+
+        if cp_acc is None:
+            return None
+
+        amt_deducted = quantize_money(
+            _prompt(f"Amount Deducted from {acc.display_name} ({acc.currency})", required=True)
+        )
+        if tx_type == "currency_exchange":
+            amt_received = quantize_money(
+                _prompt(f"Amount Received in {cp_acc.display_name} ({cp_acc.currency})", required=True)
+            )
+            inferred_rate = (amt_received / amt_deducted).quantize(Decimal("0.000001")) if amt_deducted > ZERO else Decimal("1")
+            exchange_rate = to_decimal(
+                _prompt(
+                    f"Verified Exchange Rate ({cp_acc.currency} per 1 {acc.currency})",
+                    default=str(inferred_rate),
+                    required=True,
+                )
+            )
+        else:
+            amt_received = quantize_money(
+                _prompt(
+                    f"Amount Received in {cp_acc.display_name} ({cp_acc.currency})",
+                    default=f"{amt_deducted:.2f}",
+                    required=True,
+                )
+            )
+
+        fee_in = _prompt(fee_prompt_label, "0.00")
+        if fee_in:
+            fee_val = quantize_money(fee_in)
+            if fee_val > ZERO:
+                separate_fee_amount = fee_val
+                default_fee_desc = (
+                    f"ATM Fee for withdrawal from {acc.display_name}"
+                    if tx_type == "cash_withdrawal"
+                    else (
+                        f"Conversion Fee ({acc.currency} -> {cp_acc.currency})"
+                        if tx_type == "currency_exchange"
+                        else f"Transfer Fee ({acc.display_name} -> {cp_acc.display_name})"
+                    )
+                )
+                separate_fee_desc = _prompt("Fee Description", default=default_fee_desc, required=True)
+
+        cp_wb = paths.account_workbook(cp_acc.relative_folder, local_dt.year)
+        cp_latest, _, _ = get_latest_account_balance(cp_wb, cycle_title)
+        if cp_latest is None:
+            cp_opening = quantize_money(
+                _prompt(
+                    f"Destination account {cp_acc.display_name} is uninitialized — enter Verified Opening Balance ({cp_acc.currency})",
+                    required=True,
+                )
+            )
+
+        subcat = TRANSACTION_TYPES[tx_type]["default_subcategory"]
+        desc_line = (
+            f"Convert {amt_deducted:.2f} {acc.currency} to {amt_received:.2f} {cp_acc.currency} @ {exchange_rate}"
+            if tx_type == "currency_exchange"
+            else f"{TRANSACTION_TYPES[tx_type]['label']}: {acc.display_name} -> {cp_acc.display_name}"
+        )
+        items_payload = [
+            {
+                "description": desc_line,
+                "category": "Transfers",
+                "subcategory": subcat,
+                "pre_tax_price": str(amt_deducted),
+                "tax_amount": "0.00",
+                "tax_mode": "not_applicable",
+                "final_price": str(amt_deducted),
+            }
+        ]
+        verified_total = amt_deducted
+        cp_amount_val = amt_received
+    else:
+        cp_amount_val = None
+
+        # =====================================================================
+        # Branch B: Settlements (Reimbursements, Loan Repayments, Deposits, Refunds)
+        # =====================================================================
+        if tx_type == "shared_payment_reimbursement":
+            settlement_targets, related_tx_ids = _prompt_open_obligations_settlement_interactive(
+                paths,
+                registry,
+                allowed_types={"receivable_shared", "subscription_shared"},
+                currency_filter=acc.currency,
+                prompt_heading="Select Unresolved Shared Payment / Subscription Obligation(s) Being Reimbursed",
+            )
+            default_amt = sum((quantize_money(s["amount"]) for s in settlement_targets), ZERO)
+            amt_in = quantize_money(
+                _prompt(
+                    f"Total Reimbursement Received ({acc.currency})",
+                    default=f"{default_amt:.2f}" if default_amt > ZERO else None,
+                    required=True,
+                )
+            )
+            items_payload = [
+                {
+                    "description": summary_desc,
+                    "category": "Shared Payments",
+                    "subcategory": "Reimbursement",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            verified_total = amt_in
+
+        elif tx_type == "shared_payment_repayment_paid":
+            settlement_targets, related_tx_ids = _prompt_open_obligations_settlement_interactive(
+                paths,
+                registry,
+                allowed_types={"payable_shared"},
+                currency_filter=acc.currency,
+                prompt_heading="Select Unresolved Obligation(s) You Owe a Friend",
+            )
+            default_amt = sum((quantize_money(s["amount"]) for s in settlement_targets), ZERO)
+            amt_in = quantize_money(
+                _prompt(
+                    f"Total Repayment Paid ({acc.currency})",
+                    default=f"{default_amt:.2f}" if default_amt > ZERO else None,
+                    required=True,
+                )
+            )
+            items_payload = [
+                {
+                    "description": summary_desc,
+                    "category": "Shared Payments",
+                    "subcategory": "Settlement",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            verified_total = amt_in
+
+        elif tx_type == "shared_payment_advance_received":
+            friend = _prompt("Friend's Name (who paid in advance)", required=True)
+            amt_in = quantize_money(_prompt(f"Advance Amount Received ({acc.currency})", required=True))
+            items_payload = [
+                {
+                    "description": f"Advance received from {friend}",
+                    "category": "Shared Payments",
+                    "subcategory": "Advance",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            obligations_payload.append(
+                {
+                    "obligation_type": "advance_held",
+                    "counterparty": friend,
+                    "currency": acc.currency,
+                    "original_amount": str(amt_in),
+                }
+            )
+            verified_total = amt_in
+
+        elif tx_type == "loan_lent":
+            borrower = _prompt("Borrower's Name", required=True)
+            amt_in = quantize_money(_prompt(f"Loan Principal Lent ({acc.currency})", required=True))
+            items_payload = [
+                {
+                    "description": f"Loan lent to {borrower}",
+                    "category": "Loans",
+                    "subcategory": "Lent",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            obligations_payload.append(
+                {
+                    "obligation_type": "loan_receivable",
+                    "counterparty": borrower,
+                    "currency": acc.currency,
+                    "original_amount": str(amt_in),
+                }
+            )
+            verified_total = amt_in
+
+        elif tx_type == "loan_borrowed":
+            lender = _prompt("Lender's Name", required=True)
+            amt_in = quantize_money(_prompt(f"Loan Principal Borrowed ({acc.currency})", required=True))
+            items_payload = [
+                {
+                    "description": f"Loan borrowed from {lender}",
+                    "category": "Loans",
+                    "subcategory": "Borrowed",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            obligations_payload.append(
+                {
+                    "obligation_type": "loan_payable",
+                    "counterparty": lender,
+                    "currency": acc.currency,
+                    "original_amount": str(amt_in),
+                }
+            )
+            verified_total = amt_in
+
+        elif tx_type == "loan_repayment_received":
+            settlement_targets, related_tx_ids = _prompt_open_obligations_settlement_interactive(
+                paths,
+                registry,
+                allowed_types={"loan_receivable"},
+                currency_filter=acc.currency,
+                prompt_heading="Select Outstanding Lent Loan(s) Being Repaid",
+            )
+            default_amt = sum((quantize_money(s["amount"]) for s in settlement_targets), ZERO)
+            amt_in = quantize_money(
+                _prompt(
+                    f"Loan Repayment Amount Received ({acc.currency})",
+                    default=f"{default_amt:.2f}" if default_amt > ZERO else None,
+                    required=True,
+                )
+            )
+            items_payload = [
+                {
+                    "description": summary_desc,
+                    "category": "Loans",
+                    "subcategory": "Repayment",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            verified_total = amt_in
+
+        elif tx_type == "loan_repayment_paid":
+            settlement_targets, related_tx_ids = _prompt_open_obligations_settlement_interactive(
+                paths,
+                registry,
+                allowed_types={"loan_payable"},
+                currency_filter=acc.currency,
+                prompt_heading="Select Outstanding Borrowed Loan(s) You Are Repaying",
+            )
+            default_amt = sum((quantize_money(s["amount"]) for s in settlement_targets), ZERO)
+            amt_in = quantize_money(
+                _prompt(
+                    f"Loan Repayment Amount Paid ({acc.currency})",
+                    default=f"{default_amt:.2f}" if default_amt > ZERO else None,
+                    required=True,
+                )
+            )
+            items_payload = [
+                {
+                    "description": summary_desc,
+                    "category": "Loans",
+                    "subcategory": "Repayment",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            verified_total = amt_in
+
+        elif tx_type == "deposit_paid":
+            cp_party = _prompt("Deposit Holder / Counterparty Name", required=True)
+            amt_in = quantize_money(_prompt(f"Refundable Deposit Paid ({acc.currency})", required=True))
+            items_payload = [
+                {
+                    "description": f"Refundable deposit paid to {cp_party}",
+                    "category": "Refundable Deposits",
+                    "subcategory": "Deposit Paid",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            obligations_payload.append(
+                {
+                    "obligation_type": "deposit_recoverable",
+                    "counterparty": cp_party,
+                    "currency": acc.currency,
+                    "original_amount": str(amt_in),
+                }
+            )
+            verified_total = amt_in
+
+        elif tx_type == "deposit_received":
+            cp_party = _prompt("Payer / Counterparty Name (whose deposit you hold)", required=True)
+            amt_in = quantize_money(_prompt(f"Refundable Deposit Received ({acc.currency})", required=True))
+            items_payload = [
+                {
+                    "description": f"Refundable deposit received from {cp_party}",
+                    "category": "Refundable Deposits",
+                    "subcategory": "Deposit Received",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            obligations_payload.append(
+                {
+                    "obligation_type": "deposit_repayable",
+                    "counterparty": cp_party,
+                    "currency": acc.currency,
+                    "original_amount": str(amt_in),
+                }
+            )
+            verified_total = amt_in
+
+        elif tx_type == "deposit_returned":
+            allowed_dep = {"deposit_repayable"} if flow_override == "outgoing" else {"deposit_recoverable"}
+            settlement_targets, related_tx_ids = _prompt_open_obligations_settlement_interactive(
+                paths,
+                registry,
+                allowed_types=allowed_dep,
+                currency_filter=acc.currency,
+                prompt_heading="Select Refundable Deposit Obligation(s) Being Returned",
+            )
+            default_amt = sum((quantize_money(s["amount"]) for s in settlement_targets), ZERO)
+            amt_in = quantize_money(
+                _prompt(
+                    f"Deposit Amount Returned ({acc.currency})",
+                    default=f"{default_amt:.2f}" if default_amt > ZERO else None,
+                    required=True,
+                )
+            )
+            items_payload = [
+                {
+                    "description": summary_desc,
+                    "category": "Refundable Deposits",
+                    "subcategory": "Deposit Returned",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            verified_total = amt_in
+
+        elif tx_type == "deposit_forfeited":
+            settlement_targets, related_tx_ids = _prompt_open_obligations_settlement_interactive(
+                paths,
+                registry,
+                allowed_types={"deposit_recoverable"},
+                currency_filter=acc.currency,
+                is_forfeiture=True,
+                prompt_heading="Select Recoverable Deposit Obligation(s) Being Forfeited",
+            )
+            default_amt = sum((quantize_money(s["amount"]) for s in settlement_targets), ZERO)
+            amt_in = quantize_money(
+                _prompt(
+                    f"Forfeited Deposit Amount ({acc.currency})",
+                    default=f"{default_amt:.2f}" if default_amt > ZERO else None,
+                    required=True,
+                )
+            )
+            items_payload = [
+                {
+                    "description": summary_desc,
+                    "category": "Refundable Deposits",
+                    "subcategory": "Deposit Forfeited",
+                    "pre_tax_price": str(amt_in),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(amt_in),
+                }
+            ]
+            verified_total = amt_in
+
+        elif tx_type == "subscription_shared":
+            svc_name = _prompt("Shared Subscription Service & Billing Period", default=title, required=True)
+            cat, sub = _select_category_interactive(catalog)
+            my_share = quantize_money(_prompt(f"My Personal Share ({acc.currency})", required=True))
+            items_payload.append(
+                {
+                    "description": f"{svc_name} (My Share)",
+                    "category": cat,
+                    "subcategory": sub,
+                    "pre_tax_price": str(my_share),
+                    "tax_amount": "0.00",
+                    "tax_mode": "exempt",
+                    "final_price": str(my_share),
+                }
+            )
+            total_others = ZERO
+            print("\nAdd Shared Subscription Participants:")
+            while True:
+                p_name = _prompt("Participant Name", required=True)
+                p_share = quantize_money(_prompt(f"{p_name}'s Share ({acc.currency})", required=True))
+                total_others = quantize_money(total_others + p_share)
+                print(f"Payment status for {p_name}:")
+                print("  [1] Unpaid — expecting full reimbursement later")
+                print("  [2] Paid in advance (apply existing open advance obligation)")
+                print("  [3] Partial contribution already received (track remaining outstanding)")
+                p_mode = _prompt_menu_choice(3, allow_zero=False)
+                if p_mode == 1:
+                    obligations_payload.append(
+                        {
+                            "obligation_type": "subscription_shared",
+                            "counterparty": p_name,
+                            "currency": acc.currency,
+                            "original_amount": str(p_share),
+                        }
+                    )
+                elif p_mode == 2:
+                    adv_targets, adv_rel = _prompt_open_obligations_settlement_interactive(
+                        paths,
+                        registry,
+                        allowed_types={"advance_held"},
+                        currency_filter=acc.currency,
+                        prompt_heading=f"Select Open Advance Held for {p_name}",
+                    )
+                    settlement_targets.extend(adv_targets)
+                    for r_id in adv_rel:
+                        if r_id not in related_tx_ids:
+                            related_tx_ids.append(r_id)
+                    adv_used = sum((quantize_money(t["amount"]) for t in adv_targets), ZERO)
+                    rem_owed = quantize_money(p_share - adv_used)
+                    if rem_owed > ZERO:
+                        obligations_payload.append(
+                            {
+                                "obligation_type": "subscription_shared",
+                                "counterparty": p_name,
+                                "currency": acc.currency,
+                                "original_amount": str(rem_owed),
+                            }
+                        )
+                else:
+                    contrib_paid = quantize_money(
+                        _prompt(f"Contribution already received from {p_name} ({acc.currency})", "0.00", required=True)
+                    )
+                    rem_owed = max(ZERO, quantize_money(p_share - contrib_paid))
+                    if rem_owed > ZERO:
+                        obligations_payload.append(
+                            {
+                                "obligation_type": "subscription_shared",
+                                "counterparty": p_name,
+                                "currency": acc.currency,
+                                "original_amount": str(rem_owed),
+                            }
+                        )
+                items_payload.append(
+                    {
+                        "description": f"{svc_name} ({p_name}'s Share)",
+                        "category": "Shared Payments",
+                        "subcategory": "Advance",
+                        "pre_tax_price": str(p_share),
+                        "tax_amount": "0.00",
+                        "tax_mode": "exempt",
+                        "final_price": str(p_share),
+                    }
+                )
+                if not _prompt_yes_no("Add another participant?", default=False):
+                    break
+            verified_total = quantize_money(my_share + total_others)
+
+        elif tx_type in ("refund_full", "refund_partial"):
+            orig_purchase, refunded_items = _prompt_select_original_purchase_for_refund(paths, acc)
+            if orig_purchase is not None:
+                related_tx_ids.append(orig_purchase.transaction_id)
+            subcat = "Full Refund" if tx_type == "refund_full" else "Partial Refund"
+            if refunded_items:
+                for it in refunded_items:
+                    r_amt = quantize_money(
+                        _prompt(
+                            f"Verified refund amount for {it.item_id} '{it.description}' ({acc.currency})",
+                            default=f"{it.final_price:.2f}",
+                            required=True,
+                        )
+                    )
+                    items_payload.append(
+                        {
+                            "description": f"Refund for {it.item_id}: {it.description}",
+                            "category": "Refunds",
+                            "subcategory": subcat,
+                            "pre_tax_price": str(r_amt),
+                            "tax_amount": "0.00",
+                            "tax_mode": "not_applicable",
+                            "final_price": str(r_amt),
+                            "note": f"Original Tx {orig_purchase.transaction_id} item {it.item_id}" if orig_purchase else None,
+                        }
+                    )
+                verified_total = sum((quantize_money(x["final_price"]) for x in items_payload), ZERO)
+            else:
+                r_amt = quantize_money(_prompt(f"Refund Amount ({acc.currency})", required=True))
+                items_payload = [
+                    {
+                        "description": summary_desc,
+                        "category": "Refunds",
+                        "subcategory": subcat,
+                        "pre_tax_price": str(r_amt),
+                        "tax_amount": "0.00",
+                        "tax_mode": "not_applicable",
+                        "final_price": str(r_amt),
+                    }
+                ]
+                verified_total = r_amt
+
+        else:
+            # =================================================================
+            # Branch C: Purchases, Income, Subscriptions, Gifts, Fees, Shared Purchases
+            # (Full Foreign-Currency Purchase Support + OCR Pre-Population!)
+            # =================================================================
+            ocr_rec_ccy = (ocr_proposal.get("receipt_currency") or "").upper() if ocr_proposal else ""
+            is_fx_default = bool(ocr_rec_ccy and ocr_rec_ccy != acc.currency.upper())
+            if tx_type in ("purchase", "shared_payment_i_paid", "shared_payment_treat", "subscription_individual", "gift_physical_given"):
+                is_fx = _prompt_yes_no(
+                    f"Was this purchase in a foreign currency (different from {acc.currency})?",
+                    default=is_fx_default,
+                )
+            else:
+                is_fx = False
+
+            item_currency = acc.currency
+            if is_fx:
+                purchase_currency = _prompt(
+                    "Original Receipt / Purchase Currency (e.g. USD, SAR, EUR)",
+                    default=ocr_rec_ccy or None,
+                    required=True,
+                ).upper()
+                item_currency = purchase_currency
+                rate_in = _prompt(
+                    f"Verified Exchange Rate ({acc.currency} per 1 {purchase_currency}, leave blank if unknown)",
+                    "",
+                )
+                exchange_rate = to_decimal(rate_in) if rate_in else None
+                allocate_fx = True
+
+            ocr_items = list(ocr_proposal.get("expanded_items") or []) if ocr_proposal else []
+            if ocr_items:
+                print(f"\nStage 5 — Classify {len(ocr_items)} OCR-extracted item(s):")
+                rec_tax_total_ocr = ocr_proposal.get("receipt_tax_total")
+                allocated_taxes: List[Optional[Decimal]] = [None] * len(ocr_items)
+                if rec_tax_total_ocr is not None and quantize_money(rec_tax_total_ocr) > ZERO:
+                    weights = [quantize_money(x["unit_price"]) for x in ocr_items]
+                    allocated_taxes = list(allocate_proportional(quantize_money(rec_tax_total_ocr), weights))
+                elif rec_tax_total_ocr is not None and quantize_money(rec_tax_total_ocr) == ZERO:
+                    allocated_taxes = [ZERO] * len(ocr_items)
+
+                for idx, raw_it in enumerate(ocr_items):
+                    print(
+                        f"\nExtracted Item [{idx + 1}/{len(ocr_items)}]: {raw_it['description']} "
+                        f"({raw_it['unit_price']} {item_currency})"
+                    )
+                    cat, sub = _select_category_interactive(catalog)
+                    base_p = quantize_money(raw_it["unit_price"])
+                    tax_amt = allocated_taxes[idx]
+                    tax_mode = raw_it.get("tax_mode") or ("unknown" if tax_amt is None else "exclusive")
+                    if tax_mode == "inclusive" and tax_amt is not None:
+                        pre_p = quantize_money(base_p - tax_amt)
+                        final_p = base_p
+                    else:
+                        pre_p = base_p
+                        final_p = quantize_money(pre_p + (tax_amt or ZERO))
+                    item_dict: Dict[str, Any] = {
+                        "description": raw_it["description"],
+                        "category": cat,
+                        "subcategory": sub,
+                        "pre_tax_price": str(pre_p),
+                        "tax_amount": str(tax_amt) if tax_amt is not None else None,
+                        "tax_rate_percent": str(raw_it["tax_rate_percent"]) if raw_it.get("tax_rate_percent") is not None else None,
+                        "tax_mode": tax_mode,
+                        "final_price": str(final_p),
+                    }
+                    if is_fx:
+                        item_dict["original_currency"] = purchase_currency
+                        item_dict["original_amount"] = str(final_p)
+                    items_payload.append(item_dict)
+            else:
+                print(f"\nEnter Items manually in {item_currency} (each physical item gets its own 3-row record):")
+                while True:
+                    desc = _prompt("Product / Item Description (brand & size if known)", required=True)
+                    cat, sub = _select_category_interactive(catalog)
+                    pre = quantize_money(_prompt(f"Pre-tax Item Price ({item_currency})", required=True))
+                    tax_amt, tax_mode = _prompt_tax_status(desc)
+                    qty = int(_prompt("Quantity of identical units", "1"))
+                    final_p = quantize_money(pre + (tax_amt or ZERO))
+                    item_dict = {
+                        "description": desc,
+                        "category": cat,
+                        "subcategory": sub,
+                        "pre_tax_price": str(pre),
+                        "tax_amount": str(tax_amt) if tax_amt is not None else None,
+                        "tax_mode": tax_mode,
+                        "final_price": str(final_p),
+                        "quantity": max(1, qty),
+                    }
+                    if is_fx:
+                        item_dict["original_currency"] = purchase_currency
+                        item_dict["original_amount"] = str(final_p)
+                    items_payload.append(item_dict)
+                    if not _prompt_yes_no("Add another item?", default=False):
+                        break
+
+            # Independent receipt totals and bank deduction
+            rec_sub_def = str(ocr_proposal["receipt_subtotal"]) if (ocr_proposal and ocr_proposal.get("receipt_subtotal") is not None) else ""
+            rec_tax_def = str(ocr_proposal["receipt_tax_total"]) if (ocr_proposal and ocr_proposal.get("receipt_tax_total") is not None) else ""
+            rec_tot_def = str(ocr_proposal["receipt_final_total"]) if (ocr_proposal and ocr_proposal.get("receipt_final_total") is not None) else ""
+            bank_def = str(ocr_proposal["bank_deduction"]) if (ocr_proposal and ocr_proposal.get("bank_deduction") is not None) else ""
+
+            rec_sub_in = _prompt(f"Independent Receipt Subtotal ({item_currency}, leave blank if N/A)", default=rec_sub_def)
+            rec_tax_in = _prompt(f"Independent Receipt Tax Total ({item_currency}, leave blank if N/A)", default=rec_tax_def)
+            rec_tot_in = _prompt(f"Independent Receipt Final Total ({item_currency}, leave blank if N/A)", default=rec_tot_def)
+            bank_in = _prompt(
+                f"Independent Bank Deduction ({acc.currency}, required for FX purchase; blank if N/A/Non-Monetary)",
+                default=bank_def,
+                required=is_fx,
+            )
+
+            rec_sub = quantize_money(rec_sub_in) if rec_sub_in else None
+            rec_tax = quantize_money(rec_tax_in) if rec_tax_in else None
+            rec_tot = quantize_money(rec_tot_in) if rec_tot_in else None
+            bank_ded = quantize_money(bank_in) if bank_in else None
+
+            if is_fx:
+                fx_item_sum = sum(
+                    (quantize_money(x["final_price"]) * int(x.get("quantity", 1)) for x in items_payload),
+                    ZERO,
+                )
+                purchase_amount = rec_tot if rec_tot is not None else fx_item_sum
+                if rec_tot is None:
+                    rec_tot = purchase_amount
+                verified_total = bank_ded if bank_ded is not None else quantize_money(
+                    _prompt(f"Verified Account Movement ({acc.currency})", required=True)
+                )
+            else:
+                verified_def = str(bank_ded) if bank_ded is not None else (str(rec_tot) if rec_tot is not None else None)
+                verified_total = quantize_money(
+                    _prompt(f"Verified Account Movement ({acc.currency})", default=verified_def, required=True)
+                )
+
+            # Shared payment obligation creation
+            if tx_type == "shared_payment_treat":
+                friend = _prompt("Friend's Name (whom you treated)", required=True)
+                t_amt = quantize_money(
+                    _prompt(f"Treated Amount ({acc.currency})", default=f"{verified_total:.2f}", required=True)
+                )
+                obligations_payload.append(
+                    {
+                        "obligation_type": "treat",
+                        "counterparty": friend,
+                        "currency": acc.currency,
+                        "original_amount": str(t_amt),
+                        "status": "TREAT",
+                    }
+                )
+            elif tx_type == "shared_payment_i_paid":
+                while True:
+                    friend = _prompt("Friend's Name (who owes reimbursement)", required=True)
+                    f_amt = quantize_money(_prompt(f"Verified Amount {friend} Owes ({acc.currency})", required=True))
+                    obligations_payload.append(
+                        {
+                            "obligation_type": "receivable_shared",
+                            "counterparty": friend,
+                            "currency": acc.currency,
+                            "original_amount": str(f_amt),
+                        }
+                    )
+                    if not _prompt_yes_no("Add another friend expecting reimbursement?", default=False):
+                        break
+            elif tx_type == "shared_payment_friend_paid":
+                friend = _prompt("Friend's Name (who paid on your behalf)", required=True)
+                f_amt = quantize_money(
+                    _prompt(f"Verified Amount You Owe {friend} ({acc.currency})", default=f"{verified_total:.2f}", required=True)
+                )
+                obligations_payload.append(
+                    {
+                        "obligation_type": "payable_shared",
+                        "counterparty": friend,
+                        "currency": acc.currency,
+                        "original_amount": str(f_amt),
+                    }
+                )
+
+    # Assemble normalized payload and construct objects via the SHARED deterministic builder!
+    tx_id = normalize_tx_id(prefill_tx_id) if prefill_tx_id else registry.peek_next_transaction_id()
+    draft_payload: Dict[str, Any] = {
+        "account_id": acc.account_id,
+        "transaction_id": tx_id,
+        "transaction_type": tx_type,
+        "title": title,
+        "summary_description": summary_desc,
+        "local_date": local_dt.isoformat(),
+        "local_time": local_tm.strftime("%H:%M:%S"),
+        "local_timezone": local_tz,
+        "utc_offset": utc_off,
+        "bank_timestamp": bank_ts,
+        "bank_timezone": bank_tz,
+        "country": country,
+        "gps_coordinates": gps_coords,
+        "location_name": loc_name,
+        "merchant": ocr_proposal.get("merchant") if ocr_proposal else None,
+        "receipt_number": ocr_proposal.get("receipt_number") if ocr_proposal else None,
+        "bank_reference": ocr_proposal.get("bank_reference") if ocr_proposal else None,
+        "income_cycle": cycle_title,
+        "start_new_income_cycle": start_new_cycle,
+        "previous_income_cycle": prev_cycle,
+        "opening_balance": str(opening_bal) if opening_bal is not None else None,
+        "balance_before": str(bal_before),
+        "receipt_subtotal": str(rec_sub) if rec_sub is not None else None,
+        "receipt_tax_total": str(rec_tax) if rec_tax is not None else None,
+        "receipt_final_total": str(rec_tot) if rec_tot is not None else None,
+        "bank_deduction": str(bank_ded) if bank_ded is not None else None,
+        "verified_total": str(verified_total),
+        "purchase_currency": purchase_currency,
+        "purchase_amount": str(purchase_amount) if purchase_amount is not None else None,
+        "exchange_rate": str(exchange_rate) if exchange_rate is not None else None,
+        "allocate_fx_to_items": allocate_fx,
+        "related_transaction_ids": related_tx_ids,
+        "items": items_payload,
+        "obligations": obligations_payload,
+        "settlement_targets": settlement_targets,
+        "evidence_files": [
+            {
+                "path": paths.to_relative_posix(p),
+                "evidence_type": ev.evidence_type,
+                "original_filename": ev.original_filename,
+                "ocr_engine": ev.ocr_engine,
+                "raw_ocr_text": ev.raw_ocr_text,
+            }
+            for ev, p in work_source_files
+        ],
+        "ocr_verification": {
+            "verified_by_owner": bool(ocr_proposal),
+            "fully_recognized": bool(ocr_proposal.get("fully_recognized", False)) if ocr_proposal else False,
+            "recognition_status": ocr_proposal.get("recognition_status", "MANUAL") if ocr_proposal else "MANUAL",
+            "fallback_used": bool(ocr_proposal.get("fallback_used", False)) if ocr_proposal else False,
+            "incomplete_evidence": bool(ocr_proposal.get("incomplete_evidence", False)) if ocr_proposal else False,
+            "raw_ocr_outputs": ocr_proposal.get("raw_ocr_outputs", []) if ocr_proposal else [],
+        },
+    }
+    if flow_override:
+        draft_payload["flow_direction"] = flow_override
+    if cp_acc is not None:
+        draft_payload["counterparty_account_id"] = cp_acc.account_id
+        draft_payload["counterparty_amount"] = str(cp_amount_val)
+        if cp_opening is not None:
+            draft_payload["counterparty_opening_balance"] = str(cp_opening)
+
+    tx, work_source_files, cp_tx, settlement_targets, opts = build_transaction_from_payload(
+        paths, registry, draft_payload
+    )
+
+    # Stage 6 & 7 verification / correction loop
+    while True:
+        _display_stage6_items(tx, cp_tx=cp_tx)
+        print("[1] Continue\n[2] Make Corrections\n[3] View Original Receipt\n[4] Save as Pending\n[0] Cancel")
+        act = _prompt_menu_choice(4)
+        if act == 0:
+            print("Cancelled without committing.")
+            return None
+        if act == 2:
+            _interactive_corrections_stage7(tx, catalog, cp_tx=cp_tx)
+            continue
+        if act == 3:
+            if work_source_files:
+                _open_file_in_viewer(work_source_files[0][1])
+            else:
+                print("No source receipt file attached.")
+            continue
+        if act == 4:
+            pending_file = paths.temporary_dir / f"pending_draft_{tx.transaction_id}.json"
+            atomic_write_text(pending_file, json.dumps(serialize_transaction(tx), indent=2) + "\n")
+            print(f"Saved pending draft to {paths.to_relative_posix(pending_file)}")
+            return None
+        if act == 1:
+            # Reconcile evidence filenames if date/time/details changed in Stage 7!
+            if work_source_files:
+                work_source_files = reconcile_zraw_filenames_for_tx(paths, acc, tx, work_source_files)
+            preview = build_accounting_preview(
+                paths,
+                registry,
+                catalog,
+                tx,
+                source_evidence_files=work_source_files,
+                opening_balance_if_uninitialized=opts["opening_balance"],
+                counterparty_tx=cp_tx,
+                counterparty_opening_balance=opts["counterparty_opening_balance"],
+                start_new_income_cycle=opts["start_new_income_cycle"],
+                previous_income_cycle=opts["previous_income_cycle"],
+            )
+            print("\n" + "=" * 68)
+            print("STAGE 8 — ACCOUNTING PREVIEW")
+            print("=" * 68)
+            print(json.dumps(preview, indent=2, ensure_ascii=False))
+            if preview.get("pending_resolution") is not None:
+                print("\nOUT-OF-ORDER TRANSACTION DETECTED — CANNOT SILENTLY APPEND.")
+                if _prompt_yes_no("Save to pending historical resolution queue?", default=True):
+                    p_res = stage_pending_out_of_order_resolution(paths, tx, preview["pending_resolution"])
+                    print(f"Saved pending resolution to: {paths.to_relative_posix(p_res)}")
+                return None
+            if not preview["validation"]["ok"]:
+                print("\nValidation FAILED! Correct the discrepancies before committing.")
+                if _prompt_yes_no("Return to corrections?", default=True):
+                    _interactive_corrections_stage7(tx, catalog, cp_tx=cp_tx)
+                    continue
+                return None
+            break
+
+    result = _interactive_approve_and_commit_prepared(
+        paths,
+        registry,
+        catalog,
+        tx,
+        work_source_files,
+        preview,
+        cp_tx=cp_tx,
+        settlement_targets=settlement_targets,
+        opening_balance=opts["opening_balance"],
+        counterparty_opening_balance=opts["counterparty_opening_balance"],
+        start_new_income_cycle=opts["start_new_income_cycle"],
+        previous_income_cycle=opts["previous_income_cycle"],
+    )
+    if result is None:
+        return None
+
+    # Record separate Transfer / ATM / Conversion Fee as an independent linked expense transaction!
+    if separate_fee_amount > ZERO:
+        print(
+            f"\nPreparing linked separate fee expense ({separate_fee_amount:.2f} {acc.currency} — "
+            f"Financial Charges / {separate_fee_subcat}) linked to Tx {result['transaction_id']}..."
+        )
+        fee_payload: Dict[str, Any] = {
+            "account_id": acc.account_id,
+            "transaction_type": "financial_charge",
+            "title": separate_fee_desc,
+            "summary_description": separate_fee_desc,
+            "primary_category": "Financial Charges",
+            "primary_subcategory": separate_fee_subcat,
+            "local_date": tx.local_date.isoformat(),
+            "local_time": tx.local_time.strftime("%H:%M:%S"),
+            "local_timezone": tx.local_timezone,
+            "utc_offset": tx.utc_offset,
+            "country": tx.country,
+            "gps_coordinates": tx.gps_coordinates,
+            "location_name": tx.location_name,
+            "income_cycle": tx.income_cycle,
+            "related_transaction_ids": [result["transaction_id"]],
+            "items": [
+                {
+                    "description": separate_fee_desc,
+                    "category": "Financial Charges",
+                    "subcategory": separate_fee_subcat,
+                    "pre_tax_price": str(separate_fee_amount),
+                    "tax_amount": "0.00",
+                    "tax_mode": "not_applicable",
+                    "final_price": str(separate_fee_amount),
+                }
+            ],
+        }
+        fee_tx, _, _, _, fee_opts = build_transaction_from_payload(paths, registry, fee_payload)
+        fee_preview = build_accounting_preview(
+            paths,
+            registry,
+            catalog,
+            fee_tx,
+            source_evidence_files=[],
+            opening_balance_if_uninitialized=fee_opts["opening_balance"],
+        )
+        print("\n--- LINKED FEE EXPENSE PREVIEW ---")
+        print(json.dumps(fee_preview, indent=2, ensure_ascii=False))
+        fee_res = _interactive_approve_and_commit_prepared(
+            paths,
+            registry,
+            catalog,
+            fee_tx,
+            [],
+            fee_preview,
+            opening_balance=fee_opts["opening_balance"],
+        )
+        result["separate_fee_transaction"] = fee_res
+
+    return result
+
+
 def _interactive_process_raw(
     paths: ProjectPaths,
     registry: AccountRegistry,
     catalog: CategoryCatalog,
     ocr_engine: Optional[LocalOCREngine] = None,
 ) -> None:
-    """Audit #1 & #3 & #9 corrected batch raw evidence workflow:
-    Groups each account's Z-Raw into INDEPENDENT transaction groups, lets the owner edit
-    groupings (merge/split/mark unrelated), routes bank statements properly, separates
-    already-committed retained files, and processes EACH group as an independent transaction!
+    """Batch raw evidence workflow preserving original incoming filenames, surfacing OCR
+    fallback/incomplete-page warnings, and reverting stale standardized filenames on split/exclude.
     """
     print("\nStage 1 — Discovery: running Raw.py lightweight triage...")
     raw_res = raw_module.process_raw_folders(
@@ -1269,17 +2632,22 @@ def _interactive_process_raw(
         if not files:
             continue
 
+        raw_meta = raw_module._load_raw_metadata(raw_dir)
+        meta_files = raw_meta.get("files") or {}
+
         print(f"\nAccount {acc.account_id} ({acc.display_name}) — scanning {len(files)} file(s) in Z-Raw...")
         candidates: List[RawEvidenceCandidate] = []
         for fp in files:
             if fp.suffix.lower() not in SUPPORTED_RAW_EXTENSIONS:
                 continue
             f_sha = sha256_file(fp)
+            orig_incoming = (meta_files.get(fp.name) or {}).get("original_filename") or fp.name
             if f_sha in committed_hashes:
                 candidates.append(
                     RawEvidenceCandidate(
                         file_path=fp,
                         sha256=f_sha,
+                        original_filename=orig_incoming,
                         already_committed_ref=committed_hashes[f_sha],
                         status="already_committed",
                     )
@@ -1294,6 +2662,7 @@ def _interactive_process_raw(
                     ocr_result=vl_res,
                     parsed=parsed,
                     evidence_type=parsed.evidence_type,
+                    original_filename=orig_incoming,
                     status="ready",
                 )
             )
@@ -1313,7 +2682,6 @@ def _interactive_process_raw(
         if not plan.groups:
             continue
 
-        # Interactive Group Review & Editor before committing anything (Audit #1!)
         while True:
             print(f"\nProposed Independent Transaction Groups for {acc.display_name} ({len(plan.groups)} group(s)):")
             for gi, grp in enumerate(plan.groups, start=1):
@@ -1322,7 +2690,10 @@ def _interactive_process_raw(
                 print(f"  Group [{gi}] {grp.group_id}{tx_lbl}{flag} — basis: {grp.grouping_basis}")
                 for fi, c in enumerate(grp.candidates, start=1):
                     amt_s = f"{c.effective_amount} {c.effective_currency or ''}" if c.effective_amount else "?"
-                    print(f"      ({fi}) {c.file_path.name} [{c.evidence_type}] Date={c.effective_date} Amt={amt_s}")
+                    print(
+                        f"      ({fi}) {c.file_path.name} (orig: {c.original_filename}) "
+                        f"[{c.evidence_type}] Date={c.effective_date} Amt={amt_s}"
+                    )
                 for note in grp.ambiguity_notes:
                     print(f"      ! {note}")
 
@@ -1344,18 +2715,29 @@ def _interactive_process_raw(
                 gi = int(_prompt("Group number to split", required=True)) - 1
                 raw_fi = _prompt("File numbers inside group to move to new group (e.g. 2 or 2,3)", required=True)
                 idxs = [int(x.strip()) - 1 for x in raw_fi.split(",") if x.strip().isdigit()]
-                split_evidence_group(plan, gi, idxs)
+                new_grp = split_evidence_group(plan, gi, idxs)
+                # Audit Round 2 Section 11: Revert any stale final-looking filenames on split-out files!
+                for c in new_grp.candidates:
+                    reverted = _revert_stale_standardized_filename_in_zraw(raw_dir, c.file_path, c.original_filename)
+                    c.file_path = reverted
+                    c.standardized_info = None
+                    c.reserved_tx_id = None
                 continue
             if g_act == 4:
                 gi = int(_prompt("Group number", required=True)) - 1
                 fi = int(_prompt("File number to mark unrelated", required=True)) - 1
                 removed = plan.groups[gi].candidates.pop(fi)
+                reverted = _revert_stale_standardized_filename_in_zraw(
+                    raw_dir, removed.file_path, removed.original_filename
+                )
+                removed.file_path = reverted
+                removed.standardized_info = None
+                removed.reserved_tx_id = None
                 plan.unrelated_files.append(removed)
                 if not plan.groups[gi].candidates:
                     plan.groups.pop(gi)
                 continue
             if g_act == 1:
-                # Process EACH transaction group completely independently!
                 for gi, grp in enumerate(list(plan.groups), start=1):
                     print(f"\n>>> Processing Independent Group [{gi}/{len(plan.groups)}]: {grp.group_id}")
                     ev_pairs: List[Tuple[EvidenceItem, Path]] = []
@@ -1410,8 +2792,13 @@ def _interactive_process_single_bank_statement(
         p_start = _prompt_date_required("Verified Statement Period Start Date (YYYY-MM-DD)")
         p_end = _prompt_date_required("Verified Statement Period End Date (YYYY-MM-DD)")
         insp = inspect_bank_statement(
-            paths, registry, acc.account_id, stmt_path, ocr_result=ocr_result,
-            period_start_override=p_start, period_end_override=p_end,
+            paths,
+            registry,
+            acc.account_id,
+            stmt_path,
+            ocr_result=ocr_result,
+            period_start_override=p_start,
+            period_end_override=p_end,
         )
 
     chosen_year = insp.covered_years[0]
@@ -1427,6 +2814,24 @@ def _interactive_process_single_bank_statement(
 
 
 def _interactive_delayed_evidence_cleanup(paths: ProjectPaths, registry: AccountRegistry) -> None:
+    # First check any interrupted cleanup journals (Audit Round 2 Section 6)
+    pending_journals = list_pending_cleanup_journals(paths)
+    if pending_journals:
+        print(f"\nFound {len(pending_journals)} interrupted evidence cleanup journal(s):")
+        for idx, pj in enumerate(pending_journals, start=1):
+            jp = paths.resolve_relative(pj["_journal_rel"])
+            st = inspect_cleanup_journal_state(paths, registry, jp)
+            print(f"  [{idx}] {pj['_journal_rel']} | Tx {st['transaction_id']} ({st['account_id']}) | can_resume={st['can_resume_safely']}")
+            print(f"      already_deleted={st['already_deleted']} | present_unchanged={st['present_unchanged']} | changed={st['present_changed']} | missing={st['unexpectedly_missing']}")
+        if _prompt_yes_no("Attempt safe resume on pending cleanup journal(s)?", default=True):
+            for pj in pending_journals:
+                jp = paths.resolve_relative(pj["_journal_rel"])
+                try:
+                    res = resume_evidence_cleanup(paths, registry, jp)
+                    print(f"Resumed cleanup cleanly: {res['deleted_raw_files']}")
+                except Exception as exc:
+                    print(f"Cleanup resume halted cleanly: {exc}")
+
     retained = discover_retained_raw_evidence(paths, registry)
     if not retained:
         print("\nNo already-committed retained raw evidence found in any Z-Raw folder.")
@@ -1472,15 +2877,17 @@ def _interactive_delayed_evidence_cleanup(paths: ProjectPaths, registry: Account
     print(f"Deleted verified raw evidence: {res['deleted_raw_files']}")
 
 
-def _interactive_account_management(paths: ProjectPaths, registry: AccountRegistry) -> None:
+def _interactive_account_management(
+    paths: ProjectPaths, registry: AccountRegistry, catalog: CategoryCatalog
+) -> None:
     while True:
         print(
             "\nACCOUNT MANAGEMENT\n\n"
             "[1] View All Accounts\n"
-            "[2] Add Bank Account\n"
+            "[2] Add Bank Account / Replacement Account\n"
             "[3] Add Physical Cash Currency\n"
-            "[4] Add Currency to Existing Account\n"
-            "[5] Close Account\n"
+            "[4] Add Currency to Existing Institution\n"
+            "[5] Close Account (With Full Closing Position Reconciliation)\n"
             "[6] Reactivate Account\n"
             "[7] Rename Account\n"
             "[0] Return to Main Menu"
@@ -1518,13 +2925,54 @@ def _interactive_account_management(paths: ProjectPaths, registry: AccountRegist
                     print(f"Created {rec.account_id}: {rec.display_name} -> {rec.relative_folder}")
             elif choice == 5:
                 acc = _select_account_interactive(registry, "Select Account to Close", include_closed=False)
-                if acc and _prompt_yes_no(
-                    f"Confirm balance reconciled & approve closing {acc.account_id} ({acc.display_name})?"
-                ):
+                if not acc:
+                    continue
+                pos = registry.inspect_account_closing_position(acc.account_id)
+                print("\n--- ACCOUNT CLOSING POSITION RECONCILIATION ---")
+                print(json.dumps(pos, indent=2, ensure_ascii=False))
+                if pos["is_physical_cash"]:
+                    print("NOTE: Physical Cash currencies remain Active even when their balance is 0.00.")
+                    if not _prompt_yes_no("Override and close Physical Cash currency anyway?", default=False):
+                        continue
+                if not pos["is_zero_balance"]:
+                    print(
+                        f"\nAccount still holds a non-zero balance of {pos['actual_balance']} {pos['currency']}. "
+                        "Cannot silently zero balance."
+                    )
+                    if _prompt_yes_no(
+                        "Record a legitimate closing movement now (transfer / cash withdrawal / bank charge)?",
+                        default=True,
+                    ):
+                        _interactive_record_transaction(paths, registry, catalog, prefill_account=acc)
+                        pos = registry.inspect_account_closing_position(acc.account_id)
+                        print("\n--- UPDATED CLOSING POSITION ---")
+                        print(json.dumps(pos, indent=2, ensure_ascii=False))
+                    if not pos["is_zero_balance"]:
+                        print("Account balance is still non-zero; closure aborted cleanly.")
+                        continue
+                allow_obs = False
+                if pos["outstanding_obligations"]:
+                    allow_obs = _prompt_yes_no(
+                        f"Acknowledge {len(pos['outstanding_obligations'])} open obligation(s) and proceed?",
+                        default=False,
+                    )
+                allow_raw = False
+                if pos["retained_raw_files"]:
+                    allow_raw = _prompt_yes_no(
+                        f"Acknowledge {len(pos['retained_raw_files'])} retained raw file(s) and proceed?",
+                        default=False,
+                    )
+                if _prompt_yes_no(f"Approve closing {acc.account_id} ({acc.display_name})?", default=False):
                     close_dt = _prompt_date_required("Verified Closing Date (YYYY-MM-DD)").isoformat()
                     note = _prompt("Reconciliation note", "")
                     rec = registry.close_account(
-                        acc.account_id, closing_date=close_dt, reconciled_balance_note=note, approved=True
+                        acc.account_id,
+                        closing_date=close_dt,
+                        reconciled_balance_note=note,
+                        approved=True,
+                        allow_open_obligations=allow_obs,
+                        allow_retained_raw=allow_raw,
+                        confirm_close_physical_cash=pos["is_physical_cash"],
                     )
                     print(f"Closed {rec.account_id}. Historical folder and records preserved.")
             elif choice == 6:
@@ -1580,7 +3028,7 @@ def run_interactive_menu(
                 rec = inspect_and_recover_interruption(paths, registry, auto_rollback_incomplete=False)
                 print(json.dumps(rec, indent=2, ensure_ascii=False))
                 if rec["interrupted_found"] and not rec.get("halt_required"):
-                    if _prompt_yes_no("Roll back incomplete interrupted checkpoints now?", default=False):
+                    if _prompt_yes_no("Execute safe recovery/rollback on interrupted checkpoints now?", default=False):
                         rec2 = inspect_and_recover_interruption(paths, registry, auto_rollback_incomplete=True)
                         print(json.dumps(rec2, indent=2, ensure_ascii=False))
             elif choice == 3:
@@ -1594,17 +3042,44 @@ def run_interactive_menu(
             elif choice == 5:
                 years = discover_available_years(paths, registry)
                 for y in years:
-                    res = synchronize_master_workbook(paths, registry, y)
-                    print(json.dumps(res, indent=2))
+                    try:
+                        res = synchronize_master_workbook(paths, registry, y)
+                        print(json.dumps(res, indent=2))
+                    except ManualMasterEditError as exc:
+                        print(f"\nMANUAL MASTER EDIT DETECTED FOR {y}: {exc}")
+                        mp = paths.master_workbook(y)
+                        cur_sha = sha256_file(mp)
+                        exp_sha = registry.get_master_sync_hashes().get(str(y), "")
+                        phrase = f"OVERWRITE MASTER {y} {cur_sha[:8].upper()}"
+                        print(f"To approve rebuilding Master {y} from canonical account workbooks, type exactly: {phrase}")
+                        conf = input("> ").strip()
+                        if conf:
+                            m_appr = record_owner_master_overwrite_approval(
+                                paths,
+                                year=y,
+                                current_master_sha256=cur_sha,
+                                expected_master_sha256=exp_sha,
+                                owner_confirmation_text=conf,
+                                interactive_confirmed=True,
+                            )
+                            res = synchronize_master_workbook(
+                                paths, registry, y, master_overwrite_approval_id=m_appr["approval_id"]
+                            )
+                            cleanup_proposal_and_approval(paths, approval_id=m_appr["approval_id"])
+                            print(json.dumps(res, indent=2))
             elif choice == 6:
-                _interactive_account_management(paths, registry)
+                _interactive_account_management(paths, registry, catalog)
             elif choice == 7:
                 _interactive_delayed_evidence_cleanup(paths, registry)
             elif choice == 8:
                 acc = _select_account_interactive(registry, "Select Account for Bank Statement")
                 if acc:
                     raw_dir = paths.account_raw_dir(acc.relative_folder)
-                    files = sorted(p for p in raw_dir.iterdir() if p.is_file() and not p.name.startswith(".")) if raw_dir.exists() else []
+                    files = (
+                        sorted(p for p in raw_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+                        if raw_dir.exists()
+                        else []
+                    )
                     for i, fp in enumerate(files, start=1):
                         print(f"  [{i}] {fp.name}")
                     print("  [0] Cancel")
@@ -1627,6 +3102,11 @@ def verify_all_records(paths: ProjectPaths, registry: AccountRegistry) -> Dict[s
     seen_ids = set()
     results = []
     all_ok = True
+
+    dup_conflicts = registry.find_canonical_duplicate_id_conflicts()
+    if dup_conflicts:
+        all_ok = False
+
     for acc in registry.list_accounts(include_closed=True):
         acc_dir = paths.account_folder(acc.relative_folder)
         if not acc_dir.exists():
@@ -1637,10 +3117,11 @@ def verify_all_records(paths: ProjectPaths, registry: AccountRegistry) -> Dict[s
                 continue
             txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
             for tx in txs:
-                if tx.transaction_id in seen_ids:
+                norm_id = normalize_tx_id(tx.transaction_id)
+                if norm_id in seen_ids:
                     continue
-                seen_ids.add(tx.transaction_id)
-                res = verify_transaction_integrity(paths, registry, tx.transaction_id, check_master=True)
+                seen_ids.add(norm_id)
+                res = verify_transaction_integrity(paths, registry, norm_id, check_master=True)
                 results.append(res)
                 if not res["ok"]:
                     all_ok = False
@@ -1652,9 +3133,111 @@ def verify_all_records(paths: ProjectPaths, registry: AccountRegistry) -> Dict[s
     return {
         "ok": all_ok,
         "transactions_verified": len(results),
+        "global_duplicate_id_conflicts": dup_conflicts,
         "results": results,
         "bank_statements_verification": stmt_res,
     }
+
+
+def prepare_commit_proposal_from_payload(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    catalog: CategoryCatalog,
+    payload: Dict[str, Any],
+    *,
+    operator_mode: str = "ai_assisted",
+    reserve_tx_id: bool = True,
+) -> Dict[str, Any]:
+    """Concurrency-safe Step 1 (`prepare`): validates payload, reserves a unique global canonical
+    Transaction ID under `ExecutionLock` (if canonical and not already supplied/reserved), and
+    persists a complete normalized proposal bound to canonical operation, evidence hashes & state!
+    """
+    with ExecutionLock(paths.temporary_dir, owner_script="Transaction.py", wait_timeout=5.0):
+        working_payload = json.loads(json.dumps(payload))
+        explicit_id = bool(str(working_payload.get("transaction_id") or "").strip())
+
+        tx, ev_pairs, cp_tx, settlements, opts = build_transaction_from_payload(
+            paths, registry, working_payload
+        )
+        preview = build_accounting_preview(
+            paths,
+            registry,
+            catalog,
+            tx,
+            source_evidence_files=ev_pairs,
+            opening_balance_if_uninitialized=opts["opening_balance"],
+            counterparty_tx=cp_tx,
+            counterparty_opening_balance=opts["counterparty_opening_balance"],
+            start_new_income_cycle=opts["start_new_income_cycle"],
+            previous_income_cycle=opts["previous_income_cycle"],
+        )
+        if not preview["validation"]["ok"]:
+            raise ValueError(
+                f"Cannot create commit proposal while validation errors exist: "
+                f"{preview['validation']['errors']}"
+            )
+
+        # Concurrency-safe global ID reservation when preparing without an already-reserved ID!
+        if reserve_tx_id and tx.is_canonical and not explicit_id:
+            ev_hashes_sorted = sorted(sha256_file(p) for _, p in ev_pairs if p.exists())
+            fp_src = (
+                f"{tx.account_id}:{'|'.join(ev_hashes_sorted)}"
+                if ev_hashes_sorted
+                else f"prep:{tx.account_id}:{tx.local_date.isoformat()}:{tx.local_time.strftime('%H:%M:%S')}:{tx.verified_total}:{tx.title}:{hashlib.sha256(json.dumps(working_payload, sort_keys=True).encode('utf-8')).hexdigest()[:16]}"
+            )
+            fp = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:32]
+            reserved_id = registry.reserve_transaction_number(
+                account_id=tx.account_id,
+                source_fingerprint=fp,
+                local_date_str=tx.local_date.isoformat(),
+                local_time_str=tx.local_time.strftime("%H:%M:%S"),
+                original_filenames=[ev.original_filename for ev, _ in ev_pairs],
+            )
+            working_payload["transaction_id"] = reserved_id
+            tx, ev_pairs, cp_tx, settlements, opts = build_transaction_from_payload(
+                paths, registry, working_payload
+            )
+            preview = build_accounting_preview(
+                paths,
+                registry,
+                catalog,
+                tx,
+                source_evidence_files=ev_pairs,
+                opening_balance_if_uninitialized=opts["opening_balance"],
+                counterparty_tx=cp_tx,
+                counterparty_opening_balance=opts["counterparty_opening_balance"],
+                start_new_income_cycle=opts["start_new_income_cycle"],
+                previous_income_cycle=opts["previous_income_cycle"],
+            )
+
+        canonical_op, ev_hashes = build_canonical_approval_document(
+            paths,
+            tx,
+            ev_pairs,
+            counterparty_tx=cp_tx,
+            settlement_targets=settlements,
+            opening_balance_if_uninitialized=opts["opening_balance"],
+            counterparty_opening_balance=opts["counterparty_opening_balance"],
+            start_new_income_cycle=opts["start_new_income_cycle"],
+            previous_income_cycle=opts["previous_income_cycle"],
+        )
+        state_snap = capture_canonical_state_snapshot(
+            paths,
+            registry,
+            tx,
+            counterparty_tx=cp_tx,
+            settlement_targets=settlements,
+        )
+        prop = create_commit_proposal(
+            paths,
+            working_payload,
+            preview,
+            prepared_by=operator_mode,
+            canonical_operation=canonical_op,
+            evidence_hashes=ev_hashes,
+            state_snapshot=state_snap,
+        )
+        return prop
 
 
 def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1678,6 +3261,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 for o in find_all_obligations(paths, registry, only_open=True)
             ],
             "pending_checkpoints": list_pending_checkpoints(paths),
+            "pending_cleanup_journals": list_pending_cleanup_journals(paths),
             "retained_committed_raw_evidence": discover_retained_raw_evidence(paths, registry),
         }
 
@@ -1700,7 +3284,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
 
     if cmd == "preview":
         payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
-        tx, ev_pairs, _, _, opts = build_transaction_from_payload(paths, registry, payload)
+        tx, ev_pairs, cp_tx, _, opts = build_transaction_from_payload(paths, registry, payload)
         return build_accounting_preview(
             paths,
             registry,
@@ -1708,27 +3292,26 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             tx,
             source_evidence_files=ev_pairs,
             opening_balance_if_uninitialized=opts["opening_balance"],
+            counterparty_tx=cp_tx,
+            counterparty_opening_balance=opts["counterparty_opening_balance"],
+            start_new_income_cycle=opts["start_new_income_cycle"],
+            previous_income_cycle=opts["previous_income_cycle"],
         )
 
     if cmd == "prepare":
         payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
-        tx, ev_pairs, _, _, opts = build_transaction_from_payload(paths, registry, payload)
-        preview = build_accounting_preview(
-            paths,
-            registry,
-            catalog,
-            tx,
-            source_evidence_files=ev_pairs,
-            opening_balance_if_uninitialized=opts["opening_balance"],
+        prop = prepare_commit_proposal_from_payload(
+            paths, registry, catalog, payload, operator_mode=args.operator_mode
         )
-        prop = create_commit_proposal(paths, payload, preview, prepared_by=args.operator_mode)
         return {
             "ok": True,
             "proposal_id": prop["proposal_id"],
+            "transaction_id": prop["transaction_id"],
             "payload_sha256": prop["payload_sha256"],
+            "operation_sha256": prop["operation_sha256"],
             "evidence_hashes": prop["evidence_hashes"],
             "next_step": f"Owner must interactively run: Transaction.py --command owner-approve-commit --proposal-id {prop['proposal_id']}",
-            "preview": preview,
+            "preview": prop["preview"],
         }
 
     if cmd == "review-proposal":
@@ -1739,7 +3322,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         prop = load_proposal(paths, args.proposal_id)
         code = prop["payload_sha256"][:8].upper()
         print(json.dumps(prop["preview"], indent=2, ensure_ascii=False))
-        print(f"\nProposal ID: {prop['proposal_id']} | Payload Digest: {prop['payload_sha256']}")
+        print(f"\nProposal ID: {prop['proposal_id']} | Operation Digest: {prop['payload_sha256']}")
         print(f"Type exactly 'APPROVE {code}' to authorize committing this transaction:")
         conf = input("> ").strip()
         appr = record_owner_commit_approval(
@@ -1748,7 +3331,6 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         return {"ok": True, "approval": appr}
 
     if cmd == "commit":
-        # Audit #7: NO AI Boolean self-approval flag! Requires persisted verified approval bound to exact payload & hashes!
         if not args.approval_id:
             raise PermissionError(
                 "Missing required '--approval-id'. Automated callers cannot self-approve commits. "
@@ -1771,9 +3353,8 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             catalog=catalog,
             tx=tx,
             source_evidence_files=ev_pairs,
-            commit_approved=True,
             commit_approval_id=args.approval_id,
-            deletion_approval_id=None,  # Deletion is ALWAYS a separate post-HTML-inspection step!
+            deletion_approval_id=None,
             counterparty_tx=cp_tx,
             settlement_targets=settlements,
             opening_balance_if_uninitialized=opts["opening_balance"],
@@ -1782,7 +3363,6 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             previous_income_cycle=opts["previous_income_cycle"],
             operator_mode=args.operator_mode,
         )
-        mark_approval_consumed(paths, args.approval_id)
         cleanup_proposal_and_approval(paths, proposal_id=args.proposal_id, approval_id=args.approval_id)
         return res
 
@@ -1835,6 +3415,38 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         cleanup_proposal_and_approval(paths, approval_id=args.approval_id)
         return res
 
+    if cmd == "resume-cleanup":
+        journals = list_pending_cleanup_journals(paths)
+        if not journals:
+            return {"ok": True, "resumed": [], "message": "No pending cleanup journals found."}
+        results = []
+        for pj in journals:
+            jp = paths.resolve_relative(pj["_journal_rel"])
+            results.append(resume_evidence_cleanup(paths, registry, jp))
+        return {"ok": True, "resumed": results}
+
+    if cmd == "owner-approve-master-overwrite":
+        if not args.year:
+            raise ValueError("Provide '--year <YYYY>' for owner-approve-master-overwrite.")
+        mp = paths.master_workbook(args.year)
+        if not mp.exists():
+            raise FileNotFoundError(f"Master workbook not found for year {args.year}: {mp}")
+        cur_sha = sha256_file(mp)
+        exp_sha = registry.get_master_sync_hashes().get(str(args.year), "")
+        phrase = f"OVERWRITE MASTER {args.year} {cur_sha[:8].upper()}"
+        print(f"Master {args.year} current SHA-256: {cur_sha} (expected: {exp_sha or 'NONE'})")
+        print(f"Type exactly '{phrase}' to authorize overwriting Master {args.year}:")
+        conf = input("> ").strip()
+        appr = record_owner_master_overwrite_approval(
+            paths,
+            year=args.year,
+            current_master_sha256=cur_sha,
+            expected_master_sha256=exp_sha,
+            owner_confirmation_text=conf,
+            interactive_confirmed=True,
+        )
+        return {"ok": True, "approval": appr}
+
     if cmd == "inspect-statement":
         src = Path(args.statement_file)
         if not src.is_absolute():
@@ -1858,7 +3470,11 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         years = [args.year] if args.year else discover_available_years(paths, registry)
         out = [
             synchronize_master_workbook(
-                paths, registry, y, force_overwrite_manual_edit=bool(args.force_sync)
+                paths,
+                registry,
+                y,
+                force_overwrite_manual_edit=bool(args.force_sync),
+                master_overwrite_approval_id=args.master_approval_id,
             )
             for y in years
         ]
@@ -1873,6 +3489,8 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         action = args.account_action
         if action == "list":
             return {"ok": True, "accounts": [a.to_dict() for a in registry.list_accounts(include_closed=True)]}
+        if action == "closing-position":
+            return {"ok": True, "closing_position": registry.inspect_account_closing_position(args.account_id)}
         if action == "add-bank":
             rec = registry.add_account(
                 institution=args.institution,
@@ -1901,6 +3519,9 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 account_id=args.account_id,
                 closing_date=args.closing_date,
                 approved=bool(args.approve),
+                allow_open_obligations=bool(args.allow_open_obligations),
+                allow_retained_raw=bool(args.allow_retained_raw),
+                confirm_close_physical_cash=bool(args.confirm_close_physical_cash),
             )
             return {"ok": True, "account": rec.to_dict()}
         if action == "reactivate":
@@ -1938,6 +3559,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "retained-evidence",
             "owner-approve-delete",
             "cleanup-evidence",
+            "resume-cleanup",
+            "owner-approve-master-overwrite",
             "inspect-statement",
             "verify",
             "sync-master",
@@ -1949,6 +3572,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--payload", default=None, help="JSON payload file for preview/prepare/commit.")
     p.add_argument("--proposal-id", default=None, help="Persisted proposal ID from prepare.")
     p.add_argument("--approval-id", default=None, help="Persisted owner approval ID.")
+    p.add_argument("--master-approval-id", default=None, help="Persisted Master overwrite approval ID.")
     p.add_argument("--operator-mode", default="ai_assisted", choices=["manual", "ai_assisted", "script"])
     p.add_argument("--tx-id", default=None)
     p.add_argument("--year", type=int, default=None)
@@ -1960,7 +3584,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--period-end", default=None)
     p.add_argument(
         "--account-action",
-        choices=["list", "add-bank", "add-cash", "add-currency", "close", "reactivate", "rename"],
+        choices=["list", "closing-position", "add-bank", "add-cash", "add-currency", "close", "reactivate", "rename"],
         default="list",
     )
     p.add_argument("--account-id", default=None)
@@ -1970,6 +3594,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--currency", default=None)
     p.add_argument("--account-type", default="Bank")
     p.add_argument("--closing-date", default=None)
+    p.add_argument("--allow-open-obligations", action="store_true")
+    p.add_argument("--allow-retained-raw", action="store_true")
+    p.add_argument("--confirm-close-physical-cash", action="store_true")
     p.add_argument("--approve", action="store_true", help="Explicit approval for account management.")
     p.add_argument("--json-output", action="store_true")
     return p
