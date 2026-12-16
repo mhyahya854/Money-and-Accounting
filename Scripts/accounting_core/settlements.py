@@ -24,13 +24,13 @@ from .excel_engine import (
 )
 from .formula_eval import validate_workbook_formulas
 from .json_records import (
-    find_json_for_tx_id,
+    index_transaction_jsons_in_dir,
     merge_and_sync_json_from_excel,
     write_transaction_json,
 )
 from .models import AccountRecord, ObligationRecord, SettlementPaymentRecord, TransactionRecord
 from .money import ZERO, quantize_money
-from .paths import ProjectPaths
+from .paths import ProjectPaths, iter_account_workbooks
 from .registry import AccountRegistry, CanonicalIntegrityError
 
 
@@ -38,50 +38,68 @@ def find_all_obligations_detailed(
     paths: ProjectPaths,
     registry: AccountRegistry,
     only_open: bool = False,
+    *,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Scan ALL canonical account Excel workbooks (active & closed, all years) for obligations,
     recording every unreadable/corrupted canonical workbook instead of silently skipping it.
     """
     results: List[Dict[str, Any]] = []
     errors: List[str] = []
-    for acc in registry.list_accounts(include_closed=True):
-        acc_dir = paths.account_folder(acc.relative_folder)
-        if not acc_dir.exists():
-            continue
-        for year_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
-            wb_path = year_dir / f"{year_dir.name}.xlsx"
-            if not wb_path.exists():
-                continue
-            ev_dir = year_dir / "Transaction Evidence"
+    if _pre_scanned_workbooks is not None:
+        errors.extend(_pre_scanned_workbooks.get("errors") or [])
+        wb_entries = _pre_scanned_workbooks.get("workbooks") or []
+    else:
+        wb_entries = []
+        accounts = registry.list_accounts(include_closed=True)
+        for acc, year_num, y_dir, wb_path in iter_account_workbooks(paths, accounts):
             wb_rel = paths.to_relative_posix(wb_path)
             try:
                 txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
             except Exception as exc:
                 errors.append(
                     f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                    f"({acc.account_id} {acc.display_name}, year {year_dir.name}): "
+                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
                     f"{type(exc).__name__}: {exc}"
                 )
                 continue
-            for tx in txs:
-                for ob in tx.obligations:
-                    ob.refresh_status()
-                    if only_open and ob.status in ("RESOLVED", "FORFEITED", "WRITTEN OFF", "TREAT"):
-                        continue
-                    jp = find_json_for_tx_id(ev_dir, tx.transaction_id)
-                    results.append(
-                        {
-                            "account_id": acc.account_id,
-                            "account_display": acc.display_name,
-                            "year": int(year_dir.name),
-                            "income_cycle": tx.income_cycle,
-                            "transaction_id": tx.transaction_id,
-                            "json_path": jp,
-                            "evidence_dir": ev_dir,
-                            "workbook_path": wb_path,
-                            "obligation": ob,
-                        }
-                    )
+            wb_entries.append(
+                {
+                    "account": acc,
+                    "year": year_num,
+                    "workbook_path": wb_path,
+                    "evidence_dir": y_dir / "Transaction Evidence",
+                    "txs": txs,
+                }
+            )
+
+    for entry in wb_entries:
+        acc = entry["account"]
+        year_num = entry["year"]
+        wb_path = entry["workbook_path"]
+        ev_dir = entry["evidence_dir"]
+        json_idx: Optional[Dict[str, Path]] = None
+        for tx in entry["txs"]:
+            for ob in tx.obligations:
+                ob.refresh_status()
+                if only_open and ob.status in ("RESOLVED", "FORFEITED", "WRITTEN OFF", "TREAT"):
+                    continue
+                if json_idx is None:
+                    json_idx = index_transaction_jsons_in_dir(ev_dir)
+                jp = json_idx.get(tx.transaction_id)
+                results.append(
+                    {
+                        "account_id": acc.account_id,
+                        "account_display": acc.display_name,
+                        "year": year_num,
+                        "income_cycle": tx.income_cycle,
+                        "transaction_id": tx.transaction_id,
+                        "json_path": jp,
+                        "evidence_dir": ev_dir,
+                        "workbook_path": wb_path,
+                        "obligation": ob,
+                    }
+                )
     return results, errors
 
 
@@ -89,9 +107,13 @@ def find_all_obligations(
     paths: ProjectPaths,
     registry: AccountRegistry,
     only_open: bool = False,
+    *,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Scan ALL canonical account Excel workbooks (active & closed, all years) for obligations."""
-    results, errors = find_all_obligations_detailed(paths, registry, only_open=only_open)
+    results, errors = find_all_obligations_detailed(
+        paths, registry, only_open=only_open, _pre_scanned_workbooks=_pre_scanned_workbooks
+    )
     if errors:
         raise CanonicalIntegrityError(
             f"Incomplete canonical obligation scan ({len(errors)} unreadable workbook(s)): "
@@ -113,13 +135,14 @@ def _reload_cycle_transactions_from_excel(
     target_sheet = sanitize_sheet_title(income_cycle)
 
     all_txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
+    json_idx = index_transaction_jsons_in_dir(ev_dir)
     cycle_txs: List[TransactionRecord] = []
     links: Dict[str, Optional[str]] = {}
 
     for tx in all_txs:
         if sanitize_sheet_title(tx.income_cycle) == target_sheet:
             merged, _ = merge_and_sync_json_from_excel(
-                paths, ev_dir, tx, write_updated_json=False
+                paths, ev_dir, tx, write_updated_json=False, _json_index=json_idx
             )
             cycle_txs.append(merged)
             if merged.html_proof_relative_path:
@@ -219,32 +242,35 @@ def apply_settlement_to_obligation(
 
     # 1. Update canonical Excel FIRST (Excel is authoritative!)
     wb = openpyxl.load_workbook(orig_wb_path, data_only=False)
-    orig_sheet_name = sanitize_sheet_title(orig_tx.income_cycle)
+    try:
+        orig_sheet_name = sanitize_sheet_title(orig_tx.income_cycle)
 
-    existing_h4 = wb[orig_sheet_name]["H4"].value if orig_sheet_name in wb.sheetnames else None
-    carry_sheet: Optional[str] = None
-    opening_val: Optional[Decimal] = None
-    if isinstance(existing_h4, str) and existing_h4.startswith("=") and "!" in existing_h4:
-        raw_sheet = existing_h4[1:].split("!", 1)[0]
-        if raw_sheet.startswith("'") and raw_sheet.endswith("'"):
-            raw_sheet = raw_sheet[1:-1].replace("''", "'")
-        carry_sheet = raw_sheet
-    elif existing_h4 is not None:
-        opening_val = quantize_money(existing_h4)
+        existing_h4 = wb[orig_sheet_name]["H4"].value if orig_sheet_name in wb.sheetnames else None
+        carry_sheet: Optional[str] = None
+        opening_val: Optional[Decimal] = None
+        if isinstance(existing_h4, str) and existing_h4.startswith("=") and "!" in existing_h4:
+            raw_sheet = existing_h4[1:].split("!", 1)[0]
+            if raw_sheet.startswith("'") and raw_sheet.endswith("'"):
+                raw_sheet = raw_sheet[1:-1].replace("''", "'")
+            carry_sheet = raw_sheet
+        elif existing_h4 is not None:
+            opening_val = quantize_money(existing_h4)
 
-    rebuild_sheet_with_transactions(
-        wb=wb,
-        year=orig_tx.year,
-        cycle_title=orig_tx.income_cycle,
-        account_display=orig_acc.display_name,
-        currency=orig_acc.currency,
-        transactions=cycle_txs,
-        proof_hyperlinks=links,
-        opening_balance=opening_val,
-        carry_from_sheet=carry_sheet,
-        is_master=False,
-    )
-    atomic_save_workbook(wb, orig_wb_path)
+        rebuild_sheet_with_transactions(
+            wb=wb,
+            year=orig_tx.year,
+            cycle_title=orig_tx.income_cycle,
+            account_display=orig_acc.display_name,
+            currency=orig_acc.currency,
+            transactions=cycle_txs,
+            proof_hyperlinks=links,
+            opening_balance=opening_val,
+            carry_from_sheet=carry_sheet,
+            is_master=False,
+        )
+        atomic_save_workbook(wb, orig_wb_path)
+    finally:
+        wb.close()
 
     # 2. Validate Excel formulas before updating JSON sidecar
     formula_check = validate_workbook_formulas(orig_wb_path)

@@ -618,6 +618,74 @@ class AccountRegistry:
 
     # --- Global Canonical Excel Scanner & Reservation Integrity (Audit Round 2, Section 1) ---
 
+    def scan_workbook_occurrences(
+        self, acc: AccountRecord, year_num: int, wb_path: Path
+    ) -> List[Dict[str, Any]]:
+        """Lightweight read-only scan of transaction headers/META in a single canonical workbook."""
+        from .excel_engine import TX_TITLE_RE
+
+        wb_rel = self.paths.to_relative_posix(wb_path)
+        discovered: List[Dict[str, Any]] = []
+        acc_wb = openpyxl.load_workbook(wb_path, data_only=False, read_only=True)
+        try:
+            for sheet_name in acc_wb.sheetnames:
+                ws = acc_wb[sheet_name]
+                current: Optional[Dict[str, Any]] = None
+                for row_idx, row_vals in enumerate(
+                    ws.iter_rows(min_row=7, min_col=2, max_col=10, values_only=True),
+                    start=7,
+                ):
+                    b_raw = row_vals[0] if len(row_vals) > 0 else None
+                    b_str = str(b_raw or "").strip()
+                    if b_str:
+                        m = TX_TITLE_RE.match(b_str)
+                        if m:
+                            if current is not None:
+                                discovered.append(current)
+                            tid = m.group(1).strip()
+                            current = {
+                                "tx_id": tid,
+                                "normalized_tx_id": normalize_tx_id(tid),
+                                "tx_num": parse_canonical_tx_number(tid),
+                                "account_id": acc.account_id,
+                                "account_display": acc.display_name,
+                                "currency": acc.currency,
+                                "year": year_num,
+                                "sheet_name": sheet_name,
+                                "tx_type": "",
+                                "flow_direction": "outgoing",
+                                "counterparty_account_id": None,
+                                "workbook_rel": wb_rel,
+                                "_start_row": row_idx,
+                            }
+                            continue
+                    if current is None:
+                        continue
+                    if row_idx == current["_start_row"] + 2:
+                        h_val = row_vals[6] if len(row_vals) > 6 else None
+                        current["flow_direction"] = _infer_flow_from_formula(h_val)
+                    elif b_str == "META":
+                        c_val = str(row_vals[1] or "") if len(row_vals) > 1 else ""
+                        if c_val.startswith("type:"):
+                            current["tx_type"] = c_val[5:].strip()
+                        d_val = str(row_vals[2] or "") if len(row_vals) > 2 else ""
+                        if d_val.startswith("flow:"):
+                            current["flow_direction"] = d_val[5:].strip()
+                        j_val = str(row_vals[8] or "") if len(row_vals) > 8 else ""
+                        for seg in j_val.split(";"):
+                            s = seg.strip()
+                            if s.startswith("cp="):
+                                parts = s[3:].split("|")
+                                if parts and parts[0]:
+                                    current["counterparty_account_id"] = parts[0].strip()
+                if current is not None:
+                    discovered.append(current)
+        finally:
+            acc_wb.close()
+        for item in discovered:
+            item.pop("_start_row", None)
+        return discovered
+
     def scan_all_canonical_transactions_detailed(
         self, wb: Optional[openpyxl.Workbook] = None
     ) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -627,8 +695,6 @@ class AccountRegistry:
 
         Never silently skips corrupted canonical workbooks.
         """
-        from .excel_engine import TX_TITLE_RE
-
         accounts = (
             self._accounts_from_wb(wb, include_closed=True)
             if wb is not None
@@ -639,76 +705,14 @@ class AccountRegistry:
 
         for acc, year_num, y_dir, wb_path in iter_account_workbooks(self.paths, accounts):
             wb_rel = self.paths.to_relative_posix(wb_path)
-            acc_wb = None
             try:
-                acc_wb = openpyxl.load_workbook(wb_path, data_only=False, read_only=True)
-                for sheet_name in acc_wb.sheetnames:
-                    ws = acc_wb[sheet_name]
-                    current: Optional[Dict[str, Any]] = None
-                    for row_idx, row_vals in enumerate(
-                        ws.iter_rows(min_row=7, min_col=2, max_col=10, values_only=True),
-                        start=7,
-                    ):
-                        b_raw = row_vals[0] if len(row_vals) > 0 else None
-                        b_str = str(b_raw or "").strip()
-                        if b_str:
-                            m = TX_TITLE_RE.match(b_str)
-                            if m:
-                                if current is not None:
-                                    discovered.append(current)
-                                tid = m.group(1).strip()
-                                current = {
-                                    "tx_id": tid,
-                                    "normalized_tx_id": normalize_tx_id(tid),
-                                    "tx_num": parse_canonical_tx_number(tid),
-                                    "account_id": acc.account_id,
-                                    "account_display": acc.display_name,
-                                    "currency": acc.currency,
-                                    "year": year_num,
-                                    "sheet_name": sheet_name,
-                                    "tx_type": "",
-                                    "flow_direction": "outgoing",
-                                    "counterparty_account_id": None,
-                                    "workbook_rel": wb_rel,
-                                    "_start_row": row_idx,
-                                }
-                                continue
-                        if current is None:
-                            continue
-                        # Row start_row + 2 holds Balance After formula in Col H (index 6 in B..J)
-                        if row_idx == current["_start_row"] + 2:
-                            h_val = row_vals[6] if len(row_vals) > 6 else None
-                            current["flow_direction"] = _infer_flow_from_formula(h_val)
-                        elif b_str == "META":
-                            c_val = str(row_vals[1] or "") if len(row_vals) > 1 else ""
-                            if c_val.startswith("type:"):
-                                current["tx_type"] = c_val[5:].strip()
-                            d_val = str(row_vals[2] or "") if len(row_vals) > 2 else ""
-                            if d_val.startswith("flow:"):
-                                current["flow_direction"] = d_val[5:].strip()
-                            j_val = str(row_vals[8] or "") if len(row_vals) > 8 else ""
-                            for seg in j_val.split(";"):
-                                s = seg.strip()
-                                if s.startswith("cp="):
-                                    parts = s[3:].split("|")
-                                    if parts and parts[0]:
-                                        current["counterparty_account_id"] = parts[0].strip()
-                    if current is not None:
-                        discovered.append(current)
+                discovered.extend(self.scan_workbook_occurrences(acc, year_num, wb_path))
             except Exception as exc:
                 scan_errors.append(
                     f"Unreadable/corrupted canonical workbook '{wb_rel}' "
                     f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
                     f"{type(exc).__name__}: {exc}"
                 )
-            finally:
-                if acc_wb is not None:
-                    try:
-                        acc_wb.close()
-                    except Exception:
-                        pass
-        for item in discovered:
-            item.pop("_start_row", None)
         return discovered, scan_errors
 
     def scan_all_canonical_transactions(

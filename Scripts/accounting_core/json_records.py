@@ -239,6 +239,21 @@ def read_transaction_json(json_path: Path) -> TransactionRecord:
     return deserialize_transaction(data)
 
 
+def index_transaction_jsons_in_dir(evidence_dir: Path) -> Dict[str, Path]:
+    """Scan `evidence_dir` once and return `{tx_id: json_path}` matching `find_json_for_tx_id`."""
+    out: Dict[str, Path] = {}
+    if not evidence_dir.exists():
+        return out
+    for jp in sorted(evidence_dir.glob("*.json")):
+        name = jp.name
+        if name.startswith(".") or "_Transaction" not in name or not name.endswith(".json"):
+            continue
+        tid = name.split("_Transaction", 1)[1][:-5]
+        if tid and name.startswith(f"{tid}_"):
+            out.setdefault(tid, jp)
+    return out
+
+
 def find_json_for_tx_id(evidence_dir: Path, tx_id: str) -> Optional[Path]:
     if not evidence_dir.exists():
         return None
@@ -377,6 +392,8 @@ def merge_and_sync_json_from_excel(
     evidence_dir: Path,
     excel_tx: TransactionRecord,
     write_updated_json: bool = True,
+    *,
+    _json_index: Optional[Dict[str, Path]] = None,
 ) -> Tuple[TransactionRecord, Dict[str, Any]]:
     """Enforce Excel as canonical authority while preserving JSON-only metadata when intact.
 
@@ -386,7 +403,11 @@ def merge_and_sync_json_from_excel(
     - If JSON contradicts Excel financials: flags every discrepancy, updates JSON financials
       from canonical Excel, preserves non-financial OCR/evidence/approval metadata!
     """
-    existing_json_path = find_json_for_tx_id(evidence_dir, excel_tx.transaction_id)
+    existing_json_path = (
+        _json_index.get(excel_tx.transaction_id)
+        if _json_index is not None
+        else find_json_for_tx_id(evidence_dir, excel_tx.transaction_id)
+    )
     report: Dict[str, Any] = {
         "tx_id": excel_tx.transaction_id,
         "json_status": "missing",

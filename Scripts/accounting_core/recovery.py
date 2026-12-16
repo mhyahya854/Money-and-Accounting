@@ -24,30 +24,37 @@ import shutil
 import tempfile
 import uuid
 from datetime import datetime
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import openpyxl
 
 from .approvals import mark_approval_consumed
 from .constants import TRANSFER_TRANSACTION_TYPES
 from .excel_engine import (
+    collect_workbook_proof_hyperlinks,
     parse_canonical_workbook,
     parse_master_workbook,
-    read_canonical_workbook_summary,
     sanitize_sheet_title,
+    tx_record_to_canonical_occurrence,
     verify_transaction_math,
     verify_workbook_block_formula_semantics,
+    workbook_has_content_or_formulas,
 )
-from .formula_eval import validate_workbook_formulas
+from .formula_eval import WorkbookFormulaEvaluator, validate_workbook_formulas
 from .html_proof import sha256_file, verify_html_proof
-from .json_records import atomic_write_text, find_json_for_tx_id, read_transaction_json
+from .json_records import (
+    compare_excel_vs_json,
+    index_transaction_jsons_in_dir,
+    read_transaction_json,
+)
 from .locking import ConcurrencyLockError, ExecutionLock
 from .models import AccountRecord, TransactionRecord
-from .money import ZERO, quantize_money
+from .money import quantize_money
 from .numbering import normalize_tx_id, parse_canonical_tx_number, tx_ids_equivalent
-from .paths import ProjectPaths
+from .paths import ProjectPaths, atomic_write_json, iter_account_workbooks
 from .registry import AccountRegistry, CanonicalIntegrityError
-from .transfers import validate_and_consolidate_same_id_legs, validate_transfer_pair
+from .transfers import validate_and_consolidate_same_id_legs
 
 
 class UnresolvedRecoveryStateError(RuntimeError):
@@ -175,9 +182,6 @@ class TemporaryRollbackSession:
             self.html_proof_rel_path = rel
         self._write_checkpoint()
 
-    def register_created_file(self, path: Path, is_html_proof: bool = False) -> None:
-        self.register_planned_created_file(path, is_html_proof=is_html_proof)
-
     def register_planned_created_dir(self, path: Path) -> None:
         """Register a planned newly created directory BEFORE creating it on disk."""
         rel = self.paths.to_relative_posix(path)
@@ -221,7 +225,7 @@ class TemporaryRollbackSession:
         }
         if extra_meta:
             data["meta"] = {**(existing.get("meta") or {}), **extra_meta}
-        atomic_write_text(self.checkpoint_path, json.dumps(data, indent=2) + "\n")
+        atomic_write_json(self.checkpoint_path, data)
 
     def rollback(
         self, on_restore_step: Optional[Callable[[str], None]] = None
@@ -272,6 +276,55 @@ def _has_any_deleted_raw_evidence(paths: ProjectPaths, data: Dict[str, Any]) -> 
     return False
 
 
+def _cleanup_checkpoint_dir_and_file(
+    paths: ProjectPaths, cp_data: Dict[str, Any], cp_file: Path
+) -> None:
+    session_dir_key = cp_data.get("session_dir_rel") or cp_data.get("session_dir")
+    if session_dir_key:
+        sdir = _resolve_checkpoint_path(paths, session_dir_key)
+        if sdir.exists():
+            shutil.rmtree(sdir, ignore_errors=True)
+    cp_file.unlink(missing_ok=True)
+
+
+def _verify_post_rollback_state(
+    paths: ProjectPaths,
+    snapshots: List[Dict[str, Any]],
+    all_created: List[str],
+    existed_targets: set[Any],
+    planned_created_dirs: List[str],
+) -> List[str]:
+    """Independently verify EVERY restored file's SHA-256 and EVERY removed artifact's absence."""
+    errors: List[str] = []
+    for entry in snapshots:
+        t_key = entry.get("target_rel") or entry.get("target")
+        target = _resolve_checkpoint_path(paths, t_key)
+        if entry.get("existed"):
+            if not target.exists():
+                errors.append(f"Post-rollback verification failed: restored file missing ({t_key})")
+            else:
+                exp_sha = entry.get("original_sha256")
+                if exp_sha and sha256_file(target) != exp_sha:
+                    errors.append(
+                        f"Post-rollback verification failed: SHA-256 mismatch on restored file ({t_key})"
+                    )
+        elif target.exists():
+            errors.append(
+                f"Post-rollback verification failed: newly created file still exists ({t_key})"
+            )
+    for cp_rel in all_created:
+        if cp_rel not in existed_targets and _resolve_checkpoint_path(paths, cp_rel).exists():
+            errors.append(
+                f"Post-rollback verification failed: created artifact still exists ({cp_rel})"
+            )
+    for dir_rel in planned_created_dirs:
+        if _resolve_checkpoint_path(paths, dir_rel).exists():
+            errors.append(
+                f"Post-rollback verification failed: created directory still exists ({dir_rel})"
+            )
+    return errors
+
+
 def rollback_from_checkpoint(
     paths: ProjectPaths,
     checkpoint_path: Path,
@@ -297,11 +350,7 @@ def rollback_from_checkpoint(
     errors: List[str] = []
 
     html_rel = data.get("html_proof_rel_path")
-    raw_already_gone = _has_any_deleted_raw_evidence(paths, data)
-
-    # CRITICAL (Audit Round 2 Section 5): Once irreversible raw deletion has begun,
-    # NEVER automatically roll back financial records while leaving an orphaned HTML proof!
-    if raw_already_gone:
+    if _has_any_deleted_raw_evidence(paths, data):
         if html_rel:
             preserved_html.append(html_rel)
         msg = (
@@ -311,7 +360,7 @@ def rollback_from_checkpoint(
         )
         data["rollback_refused_post_deletion"] = True
         data["rollback_attempted_at"] = datetime.now().isoformat(timespec="seconds")
-        atomic_write_text(checkpoint_path, json.dumps(data, indent=2) + "\n")
+        atomic_write_json(checkpoint_path, data)
         return {
             "ok": False,
             "rollback_refused_post_deletion": True,
@@ -323,12 +372,15 @@ def rollback_from_checkpoint(
             "recovery_files_retained": True,
         }
 
-    # Persist rollback-in-progress state so a second crash during rollback resumes cleanly
     data["rollback_in_progress"] = True
     data["rollback_started_at"] = data.get("rollback_started_at") or datetime.now().isoformat(
         timespec="seconds"
     )
-    atomic_write_text(checkpoint_path, json.dumps(data, indent=2) + "\n")
+    atomic_write_json(checkpoint_path, data)
+
+    def _record_interrupted() -> None:
+        data["rollback_interrupted_at"] = datetime.now().isoformat(timespec="seconds")
+        atomic_write_json(checkpoint_path, data)
 
     snapshots = list(data.get("snapshots") or [])
     for entry in reversed(snapshots):
@@ -355,18 +407,13 @@ def rollback_from_checkpoint(
             if on_restore_step is not None:
                 on_restore_step(f"AFTER_RESTORE:{t_key}")
         except InterruptedError:
-            # Second interruption during rollback: preserve ALL snapshots & checkpoint for safe resume!
-            data["rollback_interrupted_at"] = datetime.now().isoformat(timespec="seconds")
-            atomic_write_text(checkpoint_path, json.dumps(data, indent=2) + "\n")
+            _record_interrupted()
             raise
         except Exception as exc:
             errors.append(f"Failed restoring {t_key}: {exc}")
 
-    # Remove all newly created / planned-created files (only if not snapshotted as existed=True)
     existed_targets = {
-        (e.get("target_rel") or e.get("target"))
-        for e in snapshots
-        if e.get("existed")
+        (e.get("target_rel") or e.get("target")) for e in snapshots if e.get("existed")
     }
     all_created = list(
         dict.fromkeys(
@@ -388,8 +435,7 @@ def rollback_from_checkpoint(
                 if on_restore_step is not None:
                     on_restore_step(f"AFTER_REMOVE_CREATED:{cp_rel}")
             except InterruptedError:
-                data["rollback_interrupted_at"] = datetime.now().isoformat(timespec="seconds")
-                atomic_write_text(checkpoint_path, json.dumps(data, indent=2) + "\n")
+                _record_interrupted()
                 raise
             except Exception as exc:
                 errors.append(f"Failed removing created file {cp_rel}: {exc}")
@@ -407,51 +453,23 @@ def rollback_from_checkpoint(
                 if on_restore_step is not None:
                     on_restore_step(f"AFTER_REMOVE_DIR:{dir_rel}")
             except InterruptedError:
-                data["rollback_interrupted_at"] = datetime.now().isoformat(timespec="seconds")
-                atomic_write_text(checkpoint_path, json.dumps(data, indent=2) + "\n")
+                _record_interrupted()
                 raise
             except Exception as exc:
                 errors.append(f"Failed removing created directory {dir_rel}: {exc}")
 
-    # INDEPENDENT POST-ROLLBACK VERIFICATION before touching temporary rollback artifacts!
     if not errors:
-        for entry in snapshots:
-            t_key = entry.get("target_rel") or entry.get("target")
-            target = _resolve_checkpoint_path(paths, t_key)
-            if entry.get("existed"):
-                if not target.exists():
-                    errors.append(f"Post-rollback verification failed: restored file missing ({t_key})")
-                else:
-                    exp_sha = entry.get("original_sha256")
-                    if exp_sha and sha256_file(target) != exp_sha:
-                        errors.append(
-                            f"Post-rollback verification failed: SHA-256 mismatch on restored file ({t_key})"
-                        )
-            else:
-                if target.exists():
-                    errors.append(
-                        f"Post-rollback verification failed: newly created file still exists ({t_key})"
-                    )
-        for cp_rel in all_created:
-            if cp_rel in existed_targets:
-                continue
-            p = _resolve_checkpoint_path(paths, cp_rel)
-            if p.exists():
-                errors.append(
-                    f"Post-rollback verification failed: created artifact still exists ({cp_rel})"
-                )
-        for dir_rel in planned_created_dirs:
-            d_path = _resolve_checkpoint_path(paths, dir_rel)
-            if d_path.exists():
-                errors.append(
-                    f"Post-rollback verification failed: created directory still exists ({dir_rel})"
-                )
+        errors.extend(
+            _verify_post_rollback_state(
+                paths, snapshots, all_created, existed_targets, planned_created_dirs
+            )
+        )
 
     if errors:
         data["rollback_failed"] = True
         data["rollback_errors"] = errors
         data["rollback_attempted_at"] = datetime.now().isoformat(timespec="seconds")
-        atomic_write_text(checkpoint_path, json.dumps(data, indent=2) + "\n")
+        atomic_write_json(checkpoint_path, data)
         return {
             "ok": False,
             "restored": restored,
@@ -461,14 +479,8 @@ def rollback_from_checkpoint(
             "recovery_files_retained": True,
         }
 
-    # ONLY remove temporary rollback snapshots & checkpoint after 100% independent verification!
-    session_dir_key = data.get("session_dir_rel") or data.get("session_dir")
-    if session_dir_key:
-        sdir = _resolve_checkpoint_path(paths, session_dir_key)
-        if sdir.exists():
-            shutil.rmtree(sdir, ignore_errors=True)
     try:
-        checkpoint_path.unlink(missing_ok=True)
+        _cleanup_checkpoint_dir_and_file(paths, data, checkpoint_path)
     except OSError as exc:
         return {
             "ok": False,
@@ -491,50 +503,90 @@ def rollback_from_checkpoint(
     }
 
 
+def scan_canonical_workbooks(
+    paths: ProjectPaths, registry: AccountRegistry
+) -> Dict[str, Any]:
+    """Single-pass read-only scan of ALL canonical account workbooks across all accounts and years.
+
+    Shared across preview, commit pre-checks, obligations, duplicate checks, and verification so
+    one operation parses every canonical workbook at most ONCE.
+    """
+    accounts = registry.list_accounts(include_closed=True)
+    workbooks: List[Dict[str, Any]] = []
+    by_account: Dict[str, List[Dict[str, Any]]] = {}
+    occurrences: List[Dict[str, Any]] = []
+    unreadable_errors: List[str] = []
+    formula_errors: List[str] = []
+
+    for acc, year_num, y_dir, wb_path in iter_account_workbooks(paths, accounts):
+        ev_dir = y_dir / "Transaction Evidence"
+        wb_rel = paths.to_relative_posix(wb_path)
+        try:
+            txs, formula_res = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+        except Exception as exc:
+            unreadable_errors.append(
+                f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                f"{type(exc).__name__}: {exc}"
+            )
+            continue
+        if not formula_res.ok:
+            formula_errors.append(
+                f"Formula error(s) in canonical workbook '{wb_rel}' "
+                f"({acc.account_id} {acc.display_name}): {formula_res.errors}"
+            )
+        entry = {
+            "account": acc,
+            "year": year_num,
+            "workbook_path": wb_path,
+            "workbook_rel": wb_rel,
+            "evidence_dir": ev_dir,
+            "txs": txs,
+            "formula_res": formula_res,
+        }
+        workbooks.append(entry)
+        by_account.setdefault(acc.account_id, []).append(entry)
+        for tx in txs:
+            occurrences.append(tx_record_to_canonical_occurrence(tx, acc, year_num, wb_rel))
+
+    return {
+        "accounts": accounts,
+        "workbooks": workbooks,
+        "by_account": by_account,
+        "occurrences": occurrences,
+        "errors": unreadable_errors,
+        "formula_errors": formula_errors,
+    }
+
+
 def scan_all_committed_transactions_detailed(
     paths: ProjectPaths, registry: AccountRegistry
 ) -> Tuple[Dict[str, List[Dict[str, Any]]], List[str]]:
     """Discover ALL committed transactions DIRECTLY from canonical account Excel workbooks (read-only),
     recording EVERY unreadable/corrupted canonical workbook instead of silently skipping it.
     """
+    scan = scan_canonical_workbooks(paths, registry)
     found: Dict[str, List[Dict[str, Any]]] = {}
-    scan_errors: List[str] = []
-    for acc in registry.list_accounts(include_closed=True):
-        acc_dir = paths.account_folder(acc.relative_folder)
-        if not acc_dir.exists():
+    scan_errors: List[str] = list(scan["errors"]) + list(scan["formula_errors"])
+    for wb_entry in scan["workbooks"]:
+        acc = wb_entry["account"]
+        year_num = wb_entry["year"]
+        wb_path = wb_entry["workbook_path"]
+        txs = wb_entry["txs"]
+        if not txs:
             continue
-        for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
-            wb_path = y_dir / f"{y_dir.name}.xlsx"
-            if not wb_path.exists():
-                continue
-            ev_dir = y_dir / "Transaction Evidence"
-            wb_rel = paths.to_relative_posix(wb_path)
-            try:
-                txs, formula_res = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
-            except Exception as exc:
-                scan_errors.append(
-                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                continue
-            if not formula_res.ok:
-                scan_errors.append(
-                    f"Formula error(s) in canonical workbook '{wb_rel}' "
-                    f"({acc.account_id} {acc.display_name}): {formula_res.errors}"
-                )
-            for tx in txs:
-                norm_id = normalize_tx_id(tx.transaction_id)
-                jp = find_json_for_tx_id(ev_dir, tx.transaction_id)
-                found.setdefault(norm_id, []).append(
-                    {
-                        "tx": tx,
-                        "account": acc,
-                        "year": int(y_dir.name),
-                        "json_path": jp,
-                        "workbook_path": wb_path,
-                    }
-                )
+        json_idx = index_transaction_jsons_in_dir(wb_entry["evidence_dir"])
+        for tx in txs:
+            norm_id = normalize_tx_id(tx.transaction_id)
+            found.setdefault(norm_id, []).append(
+                {
+                    "tx": tx,
+                    "account": acc,
+                    "year": year_num,
+                    "json_path": json_idx.get(tx.transaction_id),
+                    "workbook_path": wb_path,
+                }
+            )
     return found, scan_errors
 
 
@@ -554,128 +606,6 @@ def _find_all_committed_transactions(
             errors=scan_errors,
         )
     return found
-
-
-def _compare_canonical_vs_json_full(
-    excel_tx: TransactionRecord, json_tx: TransactionRecord
-) -> List[str]:
-    """Complete record-level financial comparison between canonical Excel and derived JSON sidecar."""
-    diffs: List[str] = []
-    if not tx_ids_equivalent(excel_tx.transaction_id, json_tx.transaction_id):
-        diffs.append(f"transaction_id: Excel={excel_tx.transaction_id} vs JSON={json_tx.transaction_id}")
-    if excel_tx.account_id != json_tx.account_id:
-        diffs.append(f"account_id: Excel={excel_tx.account_id} vs JSON={json_tx.account_id}")
-    if excel_tx.currency.upper() != json_tx.currency.upper():
-        diffs.append(f"currency: Excel={excel_tx.currency} vs JSON={json_tx.currency}")
-    if excel_tx.flow_direction != json_tx.flow_direction:
-        diffs.append(f"flow_direction: Excel={excel_tx.flow_direction} vs JSON={json_tx.flow_direction}")
-    if excel_tx.local_date != json_tx.local_date:
-        diffs.append(f"local_date: Excel={excel_tx.local_date} vs JSON={json_tx.local_date}")
-    if excel_tx.local_time.replace(second=0) != json_tx.local_time.replace(second=0):
-        diffs.append(f"local_time: Excel={excel_tx.local_time} vs JSON={json_tx.local_time}")
-    if excel_tx.country != json_tx.country:
-        diffs.append(f"country: Excel={excel_tx.country!r} vs JSON={json_tx.country!r}")
-    if excel_tx.primary_category != json_tx.primary_category or excel_tx.primary_subcategory != json_tx.primary_subcategory:
-        diffs.append(
-            f"primary_category: Excel=({excel_tx.primary_category}/{excel_tx.primary_subcategory}) "
-            f"vs JSON=({json_tx.primary_category}/{json_tx.primary_subcategory})"
-        )
-    if quantize_money(excel_tx.verified_total) != quantize_money(json_tx.verified_total):
-        diffs.append(
-            f"verified_total: Excel={quantize_money(excel_tx.verified_total):.2f} "
-            f"vs JSON={quantize_money(json_tx.verified_total):.2f}"
-        )
-    if quantize_money(excel_tx.balance_before) != quantize_money(json_tx.balance_before):
-        diffs.append(
-            f"balance_before: Excel={quantize_money(excel_tx.balance_before):.2f} "
-            f"vs JSON={quantize_money(json_tx.balance_before):.2f}"
-        )
-    if quantize_money(excel_tx.balance_after) != quantize_money(json_tx.balance_after):
-        diffs.append(
-            f"balance_after: Excel={quantize_money(excel_tx.balance_after):.2f} "
-            f"vs JSON={quantize_money(json_tx.balance_after):.2f}"
-        )
-
-    # Independent receipt & bank totals (when recorded in canonical Excel META)
-    for field_name in ("receipt_subtotal", "receipt_tax_total", "receipt_final_total", "bank_deduction"):
-        ev = getattr(excel_tx, field_name)
-        jv = getattr(json_tx, field_name)
-        if ev is not None and (jv is None or quantize_money(ev) != quantize_money(jv)):
-            diffs.append(f"{field_name}: Excel={ev} vs JSON={jv}")
-
-    # Related transactions & counterparty transfer links
-    if sorted(set(excel_tx.related_transaction_ids)) != sorted(set(json_tx.related_transaction_ids)):
-        diffs.append(
-            f"related_transaction_ids: Excel={excel_tx.related_transaction_ids} "
-            f"vs JSON={json_tx.related_transaction_ids}"
-        )
-    if (excel_tx.counterparty_account_id or None) != (json_tx.counterparty_account_id or None):
-        diffs.append(
-            f"counterparty_account_id: Excel={excel_tx.counterparty_account_id} "
-            f"vs JSON={json_tx.counterparty_account_id}"
-        )
-
-    # Evidence hyperlink destination consistency
-    if (excel_tx.html_proof_relative_path or None) != (json_tx.html_proof_relative_path or None):
-        diffs.append(
-            f"html_proof_relative_path: Excel={excel_tx.html_proof_relative_path} "
-            f"vs JSON={json_tx.html_proof_relative_path}"
-        )
-
-    # Item-by-item complete comparison (including running balance!)
-    if len(excel_tx.items) != len(json_tx.items):
-        diffs.append(f"item_count: Excel={len(excel_tx.items)} vs JSON={len(json_tx.items)}")
-    else:
-        for ei, ji in zip(excel_tx.items, json_tx.items):
-            if ei.item_id != ji.item_id:
-                diffs.append(f"item_id: Excel={ei.item_id} vs JSON={ji.item_id}")
-            if ei.description != ji.description:
-                diffs.append(f"item {ei.item_id} description: Excel={ei.description!r} vs JSON={ji.description!r}")
-            if ei.category != ji.category or ei.subcategory != ji.subcategory:
-                diffs.append(
-                    f"item {ei.item_id} category: Excel=({ei.category}/{ei.subcategory}) "
-                    f"vs JSON=({ji.category}/{ji.subcategory})"
-                )
-            if quantize_money(ei.final_price) != quantize_money(ji.final_price):
-                diffs.append(f"item {ei.item_id} final_price: Excel={ei.final_price} vs JSON={ji.final_price}")
-            if (ei.pre_tax_price is not None) != (ji.pre_tax_price is not None) or (
-                ei.pre_tax_price is not None and quantize_money(ei.pre_tax_price) != quantize_money(ji.pre_tax_price)
-            ):
-                diffs.append(f"item {ei.item_id} pre_tax_price: Excel={ei.pre_tax_price} vs JSON={ji.pre_tax_price}")
-            if (ei.tax_amount is not None) != (ji.tax_amount is not None) or (
-                ei.tax_amount is not None and quantize_money(ei.tax_amount) != quantize_money(ji.tax_amount)
-            ):
-                diffs.append(f"item {ei.item_id} tax_amount: Excel={ei.tax_amount} vs JSON={ji.tax_amount}")
-            if (ei.running_balance is not None and ji.running_balance is not None) and (
-                quantize_money(ei.running_balance) != quantize_money(ji.running_balance)
-            ):
-                diffs.append(
-                    f"item {ei.item_id} running_balance: Excel={ei.running_balance} vs JSON={ji.running_balance}"
-                )
-
-    # Obligations & settlements comparison
-    if len(excel_tx.obligations) != len(json_tx.obligations):
-        diffs.append(f"obligations_count: Excel={len(excel_tx.obligations)} vs JSON={len(json_tx.obligations)}")
-    else:
-        for eo, jo in zip(excel_tx.obligations, json_tx.obligations):
-            eo.refresh_status()
-            jo.refresh_status()
-            if eo.obligation_id != jo.obligation_id:
-                diffs.append(f"obligation_id: Excel={eo.obligation_id} vs JSON={jo.obligation_id}")
-            if eo.status != jo.status:
-                diffs.append(f"obligation {eo.obligation_id} status: Excel={eo.status} vs JSON={jo.status}")
-            if quantize_money(eo.original_amount) != quantize_money(jo.original_amount):
-                diffs.append(f"obligation {eo.obligation_id} original_amount: Excel={eo.original_amount} vs JSON={jo.original_amount}")
-            if quantize_money(eo.settled_amount) != quantize_money(jo.settled_amount):
-                diffs.append(f"obligation {eo.obligation_id} settled_amount: Excel={eo.settled_amount} vs JSON={jo.settled_amount}")
-            if quantize_money(eo.remaining_amount) != quantize_money(jo.remaining_amount):
-                diffs.append(f"obligation {eo.obligation_id} remaining_amount: Excel={eo.remaining_amount} vs JSON={jo.remaining_amount}")
-            e_set = [(s.settlement_tx_id, str(quantize_money(s.amount))) for s in eo.settlements]
-            j_set = [(s.settlement_tx_id, str(quantize_money(s.amount))) for s in jo.settlements]
-            if e_set != j_set:
-                diffs.append(f"obligation {eo.obligation_id} settlements: Excel={e_set} vs JSON={j_set}")
-
-    return diffs
 
 
 def _compare_expected_vs_master_record(
@@ -820,17 +750,115 @@ def _compare_expected_vs_master_record(
     return diffs
 
 
+def _verify_single_account_wb(
+    wb_path: Path,
+    account: Optional[AccountRecord] = None,
+    project_root: Optional[Path] = None,
+    *,
+    parse_txs: bool = False,
+    skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
+) -> Dict[str, Any]:
+    """Open an account workbook ONCE to run formula evaluation, LibreOffice check,
+    semantic validation, hyperlink extraction, and optional canonical parsing.
+    """
+    skip_lo = bool(
+        skip_libreoffice_shas
+        and (wb_path.resolve(), sha256_file(wb_path)) in skip_libreoffice_shas
+    )
+    wb = openpyxl.load_workbook(wb_path, data_only=False)
+    try:
+        ev = WorkbookFormulaEvaluator(wb)
+        eval_res = ev.evaluate_all()
+        preloaded = (wb, ev, eval_res)
+        formula_res = validate_workbook_formulas(
+            wb_path,
+            use_libreoffice_if_available=not skip_lo,
+            pre_evaluated=eval_res,
+        )
+        sem_res = verify_workbook_block_formula_semantics(
+            wb_path, is_master=False, _preloaded=preloaded
+        )
+        proof_links = collect_workbook_proof_hyperlinks(wb)
+        txs: List[TransactionRecord] = []
+        if parse_txs and account is not None:
+            txs, _ = parse_canonical_workbook(
+                wb_path, account, project_root=project_root, _preloaded=preloaded
+            )
+    finally:
+        wb.close()
+    return {
+        "eval_res": eval_res,
+        "formula_res": formula_res,
+        "sem_res": sem_res,
+        "proof_links": proof_links,
+        "txs": txs,
+    }
+
+
+def _verify_single_master_wb(
+    master_path: Path,
+    project_root: Path,
+    *,
+    skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
+) -> Dict[str, Any]:
+    """Open a Master workbook ONCE for formula validation, semantic checks, and full parsing."""
+    skip_lo = bool(
+        skip_libreoffice_shas
+        and (master_path.resolve(), sha256_file(master_path)) in skip_libreoffice_shas
+    )
+    wb = openpyxl.load_workbook(master_path, data_only=False)
+    try:
+        ev = WorkbookFormulaEvaluator(wb)
+        eval_res = ev.evaluate_all()
+        preloaded = (wb, ev, eval_res)
+        m_formula = validate_workbook_formulas(
+            master_path,
+            use_libreoffice_if_available=not skip_lo,
+            pre_evaluated=eval_res,
+        )
+        m_sem = verify_workbook_block_formula_semantics(
+            master_path, is_master=True, _preloaded=preloaded
+        )
+        m_records, _ = parse_master_workbook(
+            master_path, project_root=project_root, _preloaded=preloaded
+        )
+    finally:
+        wb.close()
+    by_norm_id: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in m_records:
+        by_norm_id.setdefault(normalize_tx_id(rec["tx_id"]), []).append(rec)
+    return {
+        "formula_res": m_formula,
+        "sem_res": m_sem,
+        "by_norm_id": by_norm_id,
+    }
+
+
 def verify_transaction_integrity(
     paths: ProjectPaths,
     registry: AccountRegistry,
     tx_id: str,
     check_master: bool = True,
+    *,
+    _preloaded_context: Optional[Dict[str, Any]] = None,
+    _skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
 ) -> Dict[str, Any]:
     """Complete read-only record-level verification anchored to canonical Excel (Audit Round 2 Section 7)."""
     errors: List[str] = []
     warnings: List[str] = []
     norm_id = normalize_tx_id(tx_id)
-    all_txs, scan_errors = scan_all_committed_transactions_detailed(paths, registry)
+    if _preloaded_context is not None:
+        all_txs = _preloaded_context["all_txs"]
+        scan_errors = _preloaded_context["scan_errors"]
+        accounts_by_id = _preloaded_context["accounts_by_id"]
+        wb_verified_map = _preloaded_context["wb_verified"]
+        master_verified_map = _preloaded_context["master_verified"]
+    else:
+        all_txs, scan_errors = scan_all_committed_transactions_detailed(paths, registry)
+        accounts_by_id = {a.account_id: a for a in registry.list_accounts(include_closed=True)}
+        wb_verified_map = {}
+        master_verified_map = {}
+
     if scan_errors:
         errors.extend([f"Incomplete canonical scan: {e}" for e in scan_errors])
     entries = all_txs.get(norm_id)
@@ -847,8 +875,6 @@ def verify_transaction_integrity(
             "errors": errors + [not_found_msg],
             "warnings": [],
         }
-
-    accounts_by_id = {a.account_id: a for a in registry.list_accounts(include_closed=True)}
 
     # 1. Verify transfer pairing & global uniqueness of this tx_id across all canonical workbooks
     if len(entries) > 1:
@@ -890,23 +916,29 @@ def verify_transaction_integrity(
             errors.append(f"Canonical workbook missing for {acc.display_name}: {wb_path}")
             continue
 
-        # 2. Formula syntax + LibreOffice Calc recalculation + semantic accounting checks
-        formula_res = validate_workbook_formulas(wb_path)
+        # 2. Formula syntax + LibreOffice Calc recalculation + semantic checks + hyperlinks (single open!)
+        wb_key = wb_path.resolve()
+        wb_info = wb_verified_map.get(wb_key)
+        if wb_info is None:
+            wb_info = _verify_single_account_wb(
+                wb_path, skip_libreoffice_shas=_skip_libreoffice_shas
+            )
+            wb_verified_map[wb_key] = wb_info
+
+        formula_res = wb_info["formula_res"]
         if not formula_res.ok:
             errors.append(f"Formula error in {wb_path.name} ({acc.display_name}): {formula_res.errors}")
 
-        sem_res = verify_workbook_block_formula_semantics(wb_path, is_master=False)
+        sem_res = wb_info["sem_res"]
         for sem_err in sem_res["by_tx_id"].get(tx.transaction_id, []):
             errors.append(f"[{acc.display_name}] {sem_err}")
-        # Also detect continuity errors caused on subsequent transactions in the same sheet
         for sem_err in sem_res["errors"]:
             if "Balance continuity broken" in sem_err and sem_err not in errors:
                 if f"Tx {tx.transaction_id} " in sem_err:
                     continue
-                # Check if sheet continuity overall is broken
                 errors.append(f"[{acc.display_name}] {sem_err}")
 
-        # 3. Independent transaction math check (receipt totals, bank deduction, item math, running balances)
+        # 3. Independent transaction math check
         math_rep = verify_transaction_math(tx)
         for m_err in math_rep.errors:
             errors.append(f"Tx {norm_id} ({acc.display_name}) math error: {m_err}")
@@ -916,8 +948,7 @@ def verify_transaction_integrity(
         if jp is not None and jp.exists():
             try:
                 json_tx = read_transaction_json(jp)
-                json_diffs = _compare_canonical_vs_json_full(tx, json_tx)
-                for d in json_diffs:
+                for d in compare_excel_vs_json(tx, json_tx, full=True):
                     errors.append(f"Tx {norm_id} ({acc.display_name}) Excel vs JSON mismatch — {d}")
             except Exception as exc:
                 errors.append(f"Tx {norm_id} ({acc.display_name}) corrupted JSON sidecar '{jp.name}': {exc}")
@@ -928,25 +959,8 @@ def verify_transaction_integrity(
             )
 
         # 5. Verify ALL Excel proof hyperlinks (total row AND every item row) & HTML proof ownership/hashes
-        wb_open = __import__("openpyxl").load_workbook(wb_path, data_only=False)
-        try:
-            sheet_key = sanitize_sheet_title(tx.income_cycle)
-            excel_links: List[str] = []
-            if sheet_key in wb_open.sheetnames:
-                ws = wb_open[sheet_key]
-                from .excel_engine import find_transaction_blocks
-
-                for blk in find_transaction_blocks(ws):
-                    if tx_ids_equivalent(blk["tx_id"], norm_id):
-                        for rr in range(blk["header_row"] + 1, blk["end_row"] + 1):
-                            b_v = str(ws.cell(rr, 2).value or "").strip()
-                            if b_v == "META" or b_v.startswith("OB-") or b_v.startswith("↳"):
-                                break
-                            c10 = ws.cell(rr, 10)
-                            if c10.hyperlink and c10.hyperlink.target:
-                                excel_links.append(c10.hyperlink.target)
-        finally:
-            wb_open.close()
+        sheet_key = sanitize_sheet_title(tx.income_cycle)
+        excel_links = wb_info["proof_links"].get((sheet_key, norm_id), [])
 
         html_rel = tx.html_proof_relative_path or (json_tx.html_proof_relative_path if json_tx else None)
         if not html_rel and (
@@ -958,7 +972,6 @@ def verify_transaction_integrity(
             )
         if html_rel:
             proof_path = paths.resolve_relative(html_rel)
-            # Verify placement inside expected account Transaction Evidence directory
             resolved_proof = proof_path.resolve()
             if not any(resolved_proof.parent == d for d in allowed_evidence_dirs):
                 errors.append(
@@ -1010,23 +1023,29 @@ def verify_transaction_integrity(
                             f"hyperlink points to '{lnk}' instead of canonical '{html_rel}'."
                         )
 
-    # 6. Complete Master Workbook Consolidation Verification (read-only!)
+    # 6. Complete Master Workbook Consolidation Verification (read-only, single open!)
     if check_master:
         for year in sorted(checked_years):
             master_path = paths.master_workbook(year)
             if not master_path.exists():
                 errors.append(f"Master workbook missing for year {year}: {master_path}")
                 continue
-            m_formula = validate_workbook_formulas(master_path)
+            m_info = master_verified_map.get(year)
+            if m_info is None:
+                m_info = _verify_single_master_wb(
+                    master_path, paths.root, skip_libreoffice_shas=_skip_libreoffice_shas
+                )
+                master_verified_map[year] = m_info
+
+            m_formula = m_info["formula_res"]
             if not m_formula.ok:
                 errors.append(f"Formula error in Master workbook {master_path.name}: {m_formula.errors}")
 
-            m_sem = verify_workbook_block_formula_semantics(master_path, is_master=True)
+            m_sem = m_info["sem_res"]
             for m_err in m_sem["by_tx_id"].get(expected_master_tx.transaction_id, []):
                 errors.append(f"[Master {year}] {m_err}")
 
-            m_records, _ = parse_master_workbook(master_path, project_root=paths.root)
-            matching_master = [r for r in m_records if tx_ids_equivalent(r["tx_id"], norm_id)]
+            matching_master = m_info["by_norm_id"].get(norm_id, [])
             if not matching_master:
                 errors.append(f"Tx {norm_id} is missing from Master workbook {master_path.name}.")
             elif len(matching_master) > 1:
@@ -1036,11 +1055,9 @@ def verify_transaction_integrity(
                 )
             else:
                 m_rec = matching_master[0]
-                m_diffs = _compare_expected_vs_master_record(expected_master_tx, m_rec)
-                for md in m_diffs:
+                for md in _compare_expected_vs_master_record(expected_master_tx, m_rec):
                     errors.append(f"Tx {norm_id} Master {year} verification failed — {md}")
 
-                # Verify Master hyperlink resolves to the exact canonical HTML proof
                 if expected_master_tx.html_proof_relative_path:
                     if not m_rec["proof_hyperlink"]:
                         errors.append(f"Tx {norm_id} missing proof hyperlink in Master workbook {master_path.name}.")
@@ -1061,6 +1078,138 @@ def verify_transaction_integrity(
         "accounts": checked_accounts,
         "errors": errors,
         "warnings": warnings,
+    }
+
+
+def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry) -> Dict[str, Any]:
+    """Single-pass O(N) read-only verification of ALL canonical account workbooks,
+    Master consolidation, JSON sidecars, HTML proofs, and finalized bank statements.
+
+    Opens each populated/formula-bearing canonical workbook and each Master workbook ONCE,
+    never skipping unreadable workbooks or formula errors on empty/zero-transaction workbooks.
+    """
+    from .bank_statements import verify_finalized_bank_statements
+
+    accounts = registry.list_accounts(include_closed=True)
+    accounts_by_id = {a.account_id: a for a in accounts}
+    all_txs: Dict[str, List[Dict[str, Any]]] = {}
+    ordered_unique_ids: List[str] = []
+    seen_ids: set[str] = set()
+    canonical_occurrences: List[Dict[str, Any]] = []
+    workbook_errors: List[str] = []
+    scan_errors: List[str] = []
+    wb_verified: Dict[Path, Dict[str, Any]] = {}
+    years_needed: set[int] = set()
+    all_ok = True
+
+    for acc, year_num, y_dir, wb_path in iter_account_workbooks(paths, accounts):
+        wb_rel = paths.to_relative_posix(wb_path)
+        ev_dir = y_dir / "Transaction Evidence"
+        try:
+            has_content = workbook_has_content_or_formulas(wb_path)
+        except Exception as exc:
+            err_msg = (
+                f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                f"{type(exc).__name__}: {exc}"
+            )
+            workbook_errors.append(err_msg)
+            scan_errors.append(err_msg)
+            all_ok = False
+            continue
+        if not has_content:
+            continue
+
+        try:
+            wb_info = _verify_single_account_wb(
+                wb_path, account=acc, project_root=paths.root, parse_txs=True
+            )
+        except Exception as exc:
+            err_msg = (
+                f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                f"{type(exc).__name__}: {exc}"
+            )
+            workbook_errors.append(err_msg)
+            scan_errors.append(err_msg)
+            all_ok = False
+            continue
+
+        wb_verified[wb_path.resolve()] = wb_info
+        if not wb_info["eval_res"].ok:
+            f_err = (
+                f"Formula error(s) in canonical workbook '{wb_rel}' "
+                f"({acc.account_id} {acc.display_name}): {wb_info['eval_res'].errors}"
+            )
+            workbook_errors.append(f_err)
+            scan_errors.append(f_err)
+            all_ok = False
+        elif not wb_info["formula_res"].ok:
+            workbook_errors.append(
+                f"Formula error(s) in canonical workbook '{wb_rel}' "
+                f"({acc.account_id} {acc.display_name}): {wb_info['formula_res'].errors}"
+            )
+            all_ok = False
+
+        txs = wb_info["txs"]
+        if not txs:
+            continue
+        json_idx = index_transaction_jsons_in_dir(ev_dir)
+        for tx in txs:
+            norm_id = normalize_tx_id(tx.transaction_id)
+            canonical_occurrences.append(tx_record_to_canonical_occurrence(tx, acc, year_num, wb_rel))
+            all_txs.setdefault(norm_id, []).append(
+                {
+                    "tx": tx,
+                    "account": acc,
+                    "year": year_num,
+                    "json_path": json_idx.get(tx.transaction_id),
+                    "workbook_path": wb_path,
+                }
+            )
+            years_needed.add(year_num)
+            if norm_id not in seen_ids:
+                seen_ids.add(norm_id)
+                ordered_unique_ids.append(norm_id)
+
+    dup_conflicts = registry.find_canonical_duplicate_id_conflicts(occurrences=canonical_occurrences)
+    if dup_conflicts:
+        all_ok = False
+
+    master_verified: Dict[int, Dict[str, Any]] = {}
+    for year in sorted(years_needed):
+        master_path = paths.master_workbook(year)
+        if master_path.exists():
+            master_verified[year] = _verify_single_master_wb(master_path, paths.root)
+
+    preloaded_ctx = {
+        "all_txs": all_txs,
+        "scan_errors": scan_errors,
+        "accounts_by_id": accounts_by_id,
+        "wb_verified": wb_verified,
+        "master_verified": master_verified,
+    }
+
+    results: List[Dict[str, Any]] = []
+    for norm_id in ordered_unique_ids:
+        res = verify_transaction_integrity(
+            paths, registry, norm_id, check_master=True, _preloaded_context=preloaded_ctx
+        )
+        results.append(res)
+        if not res["ok"]:
+            all_ok = False
+
+    stmt_res = verify_finalized_bank_statements(paths, registry)
+    if not stmt_res["ok"]:
+        all_ok = False
+
+    return {
+        "ok": all_ok,
+        "transactions_verified": len(results),
+        "workbook_errors": workbook_errors,
+        "global_duplicate_id_conflicts": dup_conflicts,
+        "results": results,
+        "bank_statements_verification": stmt_res,
     }
 
 
@@ -1161,6 +1310,234 @@ def assert_no_unresolved_recovery_state(
         )
 
 
+def _recover_bank_statement_checkpoint(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    cp: Dict[str, Any],
+    cp_file: Path,
+    *,
+    auto_rollback_incomplete: bool,
+    allow_forward_recovery: bool,
+) -> Tuple[Dict[str, Any], bool]:
+    """Recover an interrupted bank-statement checkpoint. Returns `(report, halted)`."""
+    tx_id = str(cp.get("transaction_id") or "")
+    stage = str(cp.get("stage") or "UNKNOWN")
+    raw_gone = _has_any_deleted_raw_evidence(paths, cp)
+    act_res = None
+    halted = False
+    if raw_gone:
+        rec_action = (
+            f"Interrupted bank statement finalization ('{tx_id}') after source removal. "
+            "Refusing rollback so sole finalized statement copy is preserved; forward-verify instead."
+        )
+        if allow_forward_recovery and auto_rollback_incomplete:
+            from .bank_statements import verify_finalized_bank_statements
+
+            st_chk = verify_finalized_bank_statements(paths, registry)
+            if st_chk["ok"]:
+                _cleanup_checkpoint_dir_and_file(paths, cp, cp_file)
+                act_res = {"ok": True, "action": "forward_recovery_bank_statement_verified"}
+            else:
+                halted = True
+                act_res = {"ok": False, "errors": st_chk["errors"], "recovery_files_retained": True}
+    else:
+        rec_action = (
+            f"Interrupted bank statement finalization ('{tx_id}') at stage '{stage}'. "
+            "Safe to roll back partial destination file and statement registry atomically."
+        )
+        if auto_rollback_incomplete:
+            act_res = rollback_from_checkpoint(paths, cp_file)
+            if not act_res["ok"]:
+                halted = True
+    return (
+        {
+            "operation_type": "bank_statement",
+            "interrupted_tx_id": tx_id,
+            "stage": stage,
+            "checkpoint_file_rel": cp["_checkpoint_file_rel"],
+            "recommended_action": rec_action,
+            "action_result": act_res,
+        },
+        halted,
+    )
+
+
+def _recover_transaction_checkpoint(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    cp: Dict[str, Any],
+    cp_file: Path,
+    *,
+    committed_nums: List[Tuple[Optional[int], str]],
+    pending_journals: List[Dict[str, Any]],
+    handled_journal_rels: set[str],
+    auto_rollback_incomplete: bool,
+    allow_forward_recovery: bool,
+    resume_cleanup_fn: Callable[..., Any],
+) -> Tuple[Dict[str, Any], bool]:
+    """Recover an interrupted transaction-commit checkpoint. Returns `(report, halted)`."""
+    op_type = str(cp.get("operation_type") or "transaction_commit")
+    tx_id = str(cp.get("transaction_id") or "")
+    stage = str(cp.get("stage") or "UNKNOWN")
+    interrupted_num = parse_canonical_tx_number(tx_id)
+    prior_checks: List[Dict[str, Any]] = []
+    corrupted_prior: List[str] = []
+    verified_anchor: Optional[str] = None
+    halted = False
+
+    if interrupted_num is not None:
+        earlier = [tid for num, tid in committed_nums if num is not None and num < interrupted_num]
+        for prev_tid in reversed(earlier):
+            res = verify_transaction_integrity(paths, registry, prev_tid, check_master=True)
+            prior_checks.append(res)
+            if res["ok"]:
+                verified_anchor = prev_tid
+                break
+            corrupted_prior.append(prev_tid)
+
+    tx_check = (
+        verify_transaction_integrity(paths, registry, tx_id, check_master=True)
+        if tx_id
+        else {"ok": False, "errors": ["Missing transaction_id in checkpoint."]}
+    )
+    raw_already_gone = _has_any_deleted_raw_evidence(paths, cp)
+    deleted_raws = list(cp.get("deleted_raw_files") or [])
+    approval_id = (cp.get("meta") or {}).get("commit_approval_id")
+    matching_journals = [
+        pj
+        for pj in pending_journals
+        if pj.get("stage") != "CORRUPTED"
+        and tx_id
+        and tx_ids_equivalent(str(pj.get("transaction_id") or ""), tx_id)
+    ]
+
+    recommended_action = ""
+    action_result: Optional[Dict[str, Any]] = None
+
+    if corrupted_prior:
+        halted = True
+        recommended_action = (
+            f"HALT: Preceding transaction(s) {corrupted_prior} failed integrity verification "
+            f"(earliest healthy anchor below corruption: {verified_anchor or 'NONE'}). "
+            f"Resolve corruption in {corrupted_prior} before recovering interrupted Tx '{tx_id}'."
+        )
+    elif raw_already_gone or stage in ("DELETING_RAW", "CLEANING_TEMP", "APPROVAL_CONSUMED"):
+        recommended_action = (
+            f"Interrupted at post-commit/deletion stage '{stage}' (deleted raw files: {deleted_raws}). "
+            "Refusing rollback of financial records; safe forward-recovery required while preserving "
+            "finalized HTML proof unconditionally."
+        )
+        if allow_forward_recovery and auto_rollback_incomplete:
+            cleanup_errors: List[str] = []
+            for pj in matching_journals:
+                jp = paths.resolve_relative(pj["_journal_rel"])
+                handled_journal_rels.add(pj["_journal_rel"])
+                try:
+                    resume_cleanup_fn(paths, registry, jp)
+                except Exception as exc:
+                    cleanup_errors.append(str(exc))
+            if cleanup_errors:
+                halted = True
+                recommended_action = (
+                    f"HALT: Interrupted cleanup journal for Tx '{tx_id}' could not resume safely: "
+                    f"{'; '.join(cleanup_errors)}. Preserving all records & artifacts."
+                )
+                action_result = {
+                    "ok": False,
+                    "action": "halted_cleanup_resume_failed",
+                    "recovery_files_retained": True,
+                    "errors": cleanup_errors,
+                }
+            else:
+                if matching_journals:
+                    tx_check = verify_transaction_integrity(paths, registry, tx_id, check_master=True)
+                if approval_id and tx_check["ok"]:
+                    mark_approval_consumed(paths, approval_id, committed_tx_id=tx_id)
+                if tx_check["ok"]:
+                    _cleanup_checkpoint_dir_and_file(paths, cp, cp_file)
+                    action_result = {
+                        "ok": True,
+                        "action": "forward_recovery_completed_preserving_finalized_evidence",
+                        "tx_verified": True,
+                        "approval_replay_blocked": bool(approval_id),
+                    }
+                else:
+                    halted = True
+                    recommended_action = (
+                        f"HALT: Forward recovery impossible for Tx '{tx_id}' after raw evidence "
+                        f"deletion began (errors: {tx_check.get('errors')}). Preserving all remaining "
+                        "records, finalized HTML proof, snapshots, and checkpoint for manual inspection."
+                    )
+                    action_result = {
+                        "ok": False,
+                        "action": "halted_forward_recovery_impossible",
+                        "recovery_files_retained": True,
+                        "errors": tx_check.get("errors") or [],
+                    }
+        elif not tx_check["ok"]:
+            halted = True
+    elif stage in ("SYNCHRONIZED", "EVIDENCE_APPROVED"):
+        if tx_check["ok"]:
+            recommended_action = (
+                f"Transaction '{tx_id}' is already committed, synchronized, and verified. "
+                "Forward-recover by consuming approval (preventing replay) and cleaning temp without recommitting."
+            )
+            if allow_forward_recovery and auto_rollback_incomplete:
+                if approval_id:
+                    mark_approval_consumed(paths, approval_id, committed_tx_id=tx_id)
+                _cleanup_checkpoint_dir_and_file(paths, cp, cp_file)
+                action_result = {
+                    "ok": True,
+                    "action": "forward_recovery_consumed_approval_and_cleaned_temp",
+                    "tx_verified": True,
+                }
+        else:
+            recommended_action = (
+                f"Transaction '{tx_id}' reached '{stage}' but failed verification: "
+                f"{tx_check.get('errors')}. Safe rollback required."
+            )
+            if auto_rollback_incomplete:
+                action_result = rollback_from_checkpoint(paths, cp_file)
+                if not action_result["ok"]:
+                    halted = True
+                elif tx_id:
+                    registry.mark_reservation_status(tx_id, "ROLLED_BACK_ID_RETIRED")
+    elif stage in (
+        "RENAMING", "RESERVED", "DISCOVERED", "STAGED", "HTML_GENERATED",
+        "PRIMARY_COMMITTED", "COUNTERPARTY_COMMITTED", "CYCLE_PROVISIONED",
+        "SETTLEMENTS_UPDATED", "JSON_WRITTEN",
+    ):
+        recommended_action = (
+            f"Interrupted at stage '{stage}'. Safe to roll back partial state atomically using "
+            f"temporary snapshots (retiring ID '{tx_id}' permanently without reuse)."
+        )
+        if auto_rollback_incomplete:
+            action_result = rollback_from_checkpoint(paths, cp_file)
+            if not action_result["ok"]:
+                halted = True
+            elif tx_id:
+                registry.mark_reservation_status(tx_id, "ROLLED_BACK_ID_RETIRED")
+    else:
+        recommended_action = f"Corrupted or unrecognized checkpoint stage '{stage}'; manual inspection required."
+        halted = True
+
+    return (
+        {
+            "operation_type": op_type,
+            "interrupted_tx_id": tx_id,
+            "stage": stage,
+            "checkpoint_file_rel": cp["_checkpoint_file_rel"],
+            "verified_prior_anchor": verified_anchor,
+            "corrupted_prior_transactions": corrupted_prior,
+            "prior_verification_checks": prior_checks,
+            "interrupted_tx_integrity": tx_check,
+            "recommended_action": recommended_action,
+            "action_result": action_result,
+        },
+        halted,
+    )
+
+
 def inspect_and_recover_interruption(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -1168,14 +1545,9 @@ def inspect_and_recover_interruption(
     *,
     allow_forward_recovery: bool = True,
 ) -> Dict[str, Any]:
-    """Execute Section 28 & Audit Round 2/3 Interruption Recovery Protocol consistently across:
-    - Pending transaction commits (verifying immediately preceding Tx N-1 FIRST; halting on any
-      corrupted prior transaction OR unreadable canonical workbook)
-    - Interrupted Master synchronization (`sync_master`)
-    - Interrupted account management (`account_management`)
-    - Interrupted bank statement finalization (`bank_statement`)
-    - Interrupted raw renaming (`raw_rename`)
-    - Interrupted raw-evidence cleanup journals (`cleanup_journal_*.json`).
+    """Execute Section 28 & Audit Round 2/3 Interruption Recovery Protocol consistently across
+    pending transaction commits, Master sync, account management, bank statements, raw renaming,
+    and raw-evidence cleanup journals.
     """
     from .evidence_cleanup import (
         inspect_cleanup_journal_state,
@@ -1215,7 +1587,6 @@ def inspect_and_recover_interruption(
             stage = str(cp.get("stage") or "UNKNOWN")
             cp_file = paths.resolve_relative(cp["_checkpoint_file_rel"])
 
-            # Corrupted checkpoint JSON -> HALT immediately regardless of filename prefix
             if stage == "CORRUPTED":
                 overall_ok = False
                 halt_required = True
@@ -1234,43 +1605,32 @@ def inspect_and_recover_interruption(
                 )
                 continue
 
-            # Standalone Master synchronization checkpoint recovery (Section 8)
             if op_type == "sync_master" or cp_file.name.startswith("checkpoint_sync_master_"):
-                rec_action = (
-                    f"Interrupted standalone Master synchronization at stage '{stage}'. "
-                    "Safe to roll back partial JSON/Master/Registry changes atomically."
-                )
-                act_res = None
-                if auto_rollback_incomplete:
-                    act_res = rollback_from_checkpoint(paths, cp_file)
-                    if not act_res["ok"]:
-                        overall_ok = False
-                        halt_required = True
+                act_res = rollback_from_checkpoint(paths, cp_file) if auto_rollback_incomplete else None
+                if act_res is not None and not act_res["ok"]:
+                    overall_ok = False
+                    halt_required = True
                 reports.append(
                     {
                         "operation_type": "sync_master",
                         "interrupted_tx_id": tx_id,
                         "stage": stage,
                         "checkpoint_file_rel": cp["_checkpoint_file_rel"],
-                        "recommended_action": rec_action,
+                        "recommended_action": (
+                            f"Interrupted standalone Master synchronization at stage '{stage}'. "
+                            "Safe to roll back partial JSON/Master/Registry changes atomically."
+                        ),
                         "action_result": act_res,
                     }
                 )
                 continue
 
-            # Account-management checkpoint recovery (add/close/reactivate/rename account)
             if op_type == "account_management" or cp_file.name.startswith("checkpoint_account_"):
                 acc_action = str((cp.get("meta") or {}).get("account_action") or "manage")
-                rec_action = (
-                    f"Interrupted account management operation ('{acc_action}', id='{tx_id}') at stage '{stage}'. "
-                    "Safe to roll back Account Registry and any newly provisioned folder/workbook atomically."
-                )
-                act_res = None
-                if auto_rollback_incomplete:
-                    act_res = rollback_from_checkpoint(paths, cp_file)
-                    if not act_res["ok"]:
-                        overall_ok = False
-                        halt_required = True
+                act_res = rollback_from_checkpoint(paths, cp_file) if auto_rollback_incomplete else None
+                if act_res is not None and not act_res["ok"]:
+                    overall_ok = False
+                    halt_required = True
                 reports.append(
                     {
                         "operation_type": "account_management",
@@ -1278,58 +1638,30 @@ def inspect_and_recover_interruption(
                         "account_action": acc_action,
                         "stage": stage,
                         "checkpoint_file_rel": cp["_checkpoint_file_rel"],
-                        "recommended_action": rec_action,
+                        "recommended_action": (
+                            f"Interrupted account management operation ('{acc_action}', id='{tx_id}') at stage '{stage}'. "
+                            "Safe to roll back Account Registry and any newly provisioned folder/workbook atomically."
+                        ),
                         "action_result": act_res,
                     }
                 )
                 continue
 
-            # Bank statement finalization checkpoint recovery
             if op_type == "bank_statement" or cp_file.name.startswith("checkpoint_bank_statement_"):
-                raw_gone = _has_any_deleted_raw_evidence(paths, cp)
-                act_res = None
-                if raw_gone:
-                    rec_action = (
-                        f"Interrupted bank statement finalization ('{tx_id}') after source removal. "
-                        "Refusing rollback so sole finalized statement copy is preserved; forward-verify instead."
-                    )
-                    if allow_forward_recovery and auto_rollback_incomplete:
-                        from .bank_statements import verify_finalized_bank_statements
-
-                        st_chk = verify_finalized_bank_statements(paths, registry)
-                        if st_chk["ok"]:
-                            session_dir_key = cp.get("session_dir_rel") or cp.get("session_dir")
-                            if session_dir_key:
-                                shutil.rmtree(_resolve_checkpoint_path(paths, session_dir_key), ignore_errors=True)
-                            cp_file.unlink(missing_ok=True)
-                            act_res = {"ok": True, "action": "forward_recovery_bank_statement_verified"}
-                        else:
-                            overall_ok = False
-                            halt_required = True
-                            act_res = {"ok": False, "errors": st_chk["errors"], "recovery_files_retained": True}
-                else:
-                    rec_action = (
-                        f"Interrupted bank statement finalization ('{tx_id}') at stage '{stage}'. "
-                        "Safe to roll back partial destination file and statement registry atomically."
-                    )
-                    if auto_rollback_incomplete:
-                        act_res = rollback_from_checkpoint(paths, cp_file)
-                        if not act_res["ok"]:
-                            overall_ok = False
-                            halt_required = True
-                reports.append(
-                    {
-                        "operation_type": "bank_statement",
-                        "interrupted_tx_id": tx_id,
-                        "stage": stage,
-                        "checkpoint_file_rel": cp["_checkpoint_file_rel"],
-                        "recommended_action": rec_action,
-                        "action_result": act_res,
-                    }
+                rep, halted = _recover_bank_statement_checkpoint(
+                    paths,
+                    registry,
+                    cp,
+                    cp_file,
+                    auto_rollback_incomplete=auto_rollback_incomplete,
+                    allow_forward_recovery=allow_forward_recovery,
                 )
+                if halted:
+                    overall_ok = False
+                    halt_required = True
+                reports.append(rep)
                 continue
 
-            # If ANY canonical workbook was unreadable during scan, HALT before touching a transaction checkpoint!
             if scan_errors:
                 overall_ok = False
                 halt_required = True
@@ -1349,186 +1681,23 @@ def inspect_and_recover_interruption(
                 )
                 continue
 
-            interrupted_num = parse_canonical_tx_number(tx_id)
-            prior_checks: List[Dict[str, Any]] = []
-            corrupted_prior: List[str] = []
-            verified_anchor: Optional[str] = None
-
-            if interrupted_num is not None:
-                earlier = [tid for num, tid in committed_nums if num is not None and num < interrupted_num]
-                for prev_tid in reversed(earlier):
-                    res = verify_transaction_integrity(paths, registry, prev_tid, check_master=True)
-                    prior_checks.append(res)
-                    if res["ok"]:
-                        verified_anchor = prev_tid
-                        break
-                    corrupted_prior.append(prev_tid)
-
-            tx_check = (
-                verify_transaction_integrity(paths, registry, tx_id, check_master=True)
-                if tx_id
-                else {"ok": False, "errors": ["Missing transaction_id in checkpoint."]}
+            rep, halted = _recover_transaction_checkpoint(
+                paths,
+                registry,
+                cp,
+                cp_file,
+                committed_nums=committed_nums,
+                pending_journals=pending_journals,
+                handled_journal_rels=handled_journal_rels,
+                auto_rollback_incomplete=auto_rollback_incomplete,
+                allow_forward_recovery=allow_forward_recovery,
+                resume_cleanup_fn=resume_evidence_cleanup,
             )
-            raw_already_gone = _has_any_deleted_raw_evidence(paths, cp)
-            deleted_raws = list(cp.get("deleted_raw_files") or [])
-            approval_id = (cp.get("meta") or {}).get("commit_approval_id")
-
-            # Find any pending cleanup journals associated with this exact interrupted transaction
-            matching_journals = [
-                pj for pj in pending_journals
-                if pj.get("stage") != "CORRUPTED" and tx_id and tx_ids_equivalent(str(pj.get("transaction_id") or ""), tx_id)
-            ]
-
-            recommended_action = ""
-            action_result: Optional[Dict[str, Any]] = None
-
-            if corrupted_prior:
+            if halted:
                 overall_ok = False
                 halt_required = True
-                recommended_action = (
-                    f"HALT: Preceding transaction(s) {corrupted_prior} failed integrity verification "
-                    f"(earliest healthy anchor below corruption: {verified_anchor or 'NONE'}). "
-                    f"Resolve corruption in {corrupted_prior} before recovering interrupted Tx '{tx_id}'."
-                )
-            elif raw_already_gone or stage in ("DELETING_RAW", "CLEANING_TEMP", "APPROVAL_CONSUMED"):
-                # Irreversible deletion phase or post-commit finalization -> FORWARD RECOVERY ONLY!
-                recommended_action = (
-                    f"Interrupted at post-commit/deletion stage '{stage}' (deleted raw files: {deleted_raws}). "
-                    "Refusing rollback of financial records; safe forward-recovery required while preserving "
-                    "finalized HTML proof unconditionally."
-                )
-                if allow_forward_recovery and auto_rollback_incomplete:
-                    cleanup_failed = False
-                    cleanup_errors: List[str] = []
-                    for pj in matching_journals:
-                        jp = paths.resolve_relative(pj["_journal_rel"])
-                        handled_journal_rels.add(pj["_journal_rel"])
-                        try:
-                            resume_evidence_cleanup(paths, registry, jp)
-                        except Exception as exc:
-                            cleanup_failed = True
-                            cleanup_errors.append(str(exc))
-                    if cleanup_failed:
-                        overall_ok = False
-                        halt_required = True
-                        recommended_action = (
-                            f"HALT: Interrupted cleanup journal for Tx '{tx_id}' could not resume safely: "
-                            f"{'; '.join(cleanup_errors)}. Preserving all records & artifacts."
-                        )
-                        action_result = {
-                            "ok": False,
-                            "action": "halted_cleanup_resume_failed",
-                            "recovery_files_retained": True,
-                            "errors": cleanup_errors,
-                        }
-                    else:
-                        if matching_journals:
-                            tx_check = verify_transaction_integrity(paths, registry, tx_id, check_master=True)
-                        if approval_id and tx_check["ok"]:
-                            mark_approval_consumed(paths, approval_id, committed_tx_id=tx_id)
-                        if tx_check["ok"]:
-                            session_dir_key = cp.get("session_dir_rel") or cp.get("session_dir")
-                            if session_dir_key:
-                                shutil.rmtree(_resolve_checkpoint_path(paths, session_dir_key), ignore_errors=True)
-                            cp_file.unlink(missing_ok=True)
-                            action_result = {
-                                "ok": True,
-                                "action": "forward_recovery_completed_preserving_finalized_evidence",
-                                "tx_verified": True,
-                                "approval_replay_blocked": bool(approval_id),
-                            }
-                        else:
-                            # Forward recovery impossible -> HALT and preserve EVERY record & recovery artifact!
-                            overall_ok = False
-                            halt_required = True
-                            recommended_action = (
-                                f"HALT: Forward recovery impossible for Tx '{tx_id}' after raw evidence "
-                                f"deletion began (errors: {tx_check.get('errors')}). Preserving all remaining "
-                                "records, finalized HTML proof, snapshots, and checkpoint for manual inspection."
-                            )
-                            action_result = {
-                                "ok": False,
-                                "action": "halted_forward_recovery_impossible",
-                                "recovery_files_retained": True,
-                                "errors": tx_check.get("errors") or [],
-                            }
-                elif not tx_check["ok"]:
-                    overall_ok = False
-                    halt_required = True
-            elif stage in ("SYNCHRONIZED", "EVIDENCE_APPROVED"):
-                if tx_check["ok"]:
-                    recommended_action = (
-                        f"Transaction '{tx_id}' is already committed, synchronized, and verified. "
-                        "Forward-recover by consuming approval (preventing replay) and cleaning temp without recommitting."
-                    )
-                    if allow_forward_recovery and auto_rollback_incomplete:
-                        if approval_id:
-                            mark_approval_consumed(paths, approval_id, committed_tx_id=tx_id)
-                        session_dir_key = cp.get("session_dir_rel") or cp.get("session_dir")
-                        if session_dir_key:
-                            shutil.rmtree(_resolve_checkpoint_path(paths, session_dir_key), ignore_errors=True)
-                        cp_file.unlink(missing_ok=True)
-                        action_result = {
-                            "ok": True,
-                            "action": "forward_recovery_consumed_approval_and_cleaned_temp",
-                            "tx_verified": True,
-                        }
-                else:
-                    recommended_action = (
-                        f"Transaction '{tx_id}' reached '{stage}' but failed verification: "
-                        f"{tx_check.get('errors')}. Safe rollback required."
-                    )
-                    if auto_rollback_incomplete:
-                        action_result = rollback_from_checkpoint(paths, cp_file)
-                        if not action_result["ok"]:
-                            overall_ok = False
-                            halt_required = True
-                        elif tx_id:
-                            registry.mark_reservation_status(tx_id, "ROLLED_BACK_ID_RETIRED")
-            elif stage in (
-                "RENAMING",
-                "RESERVED",
-                "DISCOVERED",
-                "STAGED",
-                "HTML_GENERATED",
-                "PRIMARY_COMMITTED",
-                "COUNTERPARTY_COMMITTED",
-                "CYCLE_PROVISIONED",
-                "SETTLEMENTS_UPDATED",
-                "JSON_WRITTEN",
-            ):
-                recommended_action = (
-                    f"Interrupted at stage '{stage}'. Safe to roll back partial state atomically using "
-                    f"temporary snapshots (retiring ID '{tx_id}' permanently without reuse)."
-                )
-                if auto_rollback_incomplete:
-                    action_result = rollback_from_checkpoint(paths, cp_file)
-                    if not action_result["ok"]:
-                        overall_ok = False
-                        halt_required = True
-                    elif tx_id:
-                        registry.mark_reservation_status(tx_id, "ROLLED_BACK_ID_RETIRED")
-            else:
-                recommended_action = f"Corrupted or unrecognized checkpoint stage '{stage}'; manual inspection required."
-                overall_ok = False
-                halt_required = True
+            reports.append(rep)
 
-            reports.append(
-                {
-                    "operation_type": op_type,
-                    "interrupted_tx_id": tx_id,
-                    "stage": stage,
-                    "checkpoint_file_rel": cp["_checkpoint_file_rel"],
-                    "verified_prior_anchor": verified_anchor,
-                    "corrupted_prior_transactions": corrupted_prior,
-                    "prior_verification_checks": prior_checks,
-                    "interrupted_tx_integrity": tx_check,
-                    "recommended_action": recommended_action,
-                    "action_result": action_result,
-                }
-            )
-
-        # Standalone interrupted raw-evidence cleanup journals (consistent recovery handling!)
         for pj in pending_journals:
             j_rel = pj["_journal_rel"]
             if j_rel in handled_journal_rels:

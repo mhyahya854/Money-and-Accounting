@@ -37,12 +37,15 @@ from .excel_engine import (
     create_blank_master_workbook,
     parse_canonical_workbook,
     rebuild_sheet_with_transactions,
+    tx_record_to_canonical_occurrence,
     verify_workbook_block_formula_semantics,
+    workbook_has_content_or_formulas,
 )
-from .formula_eval import validate_workbook_formulas
+from .formula_eval import WorkbookFormulaEvaluator, validate_workbook_formulas
 from .html_proof import sha256_file
 from .json_records import (
     find_json_for_tx_id,
+    index_transaction_jsons_in_dir,
     merge_and_sync_json_from_excel,
     transaction_json_path,
     write_transaction_json,
@@ -50,9 +53,9 @@ from .json_records import (
 from .locking import ExecutionLock
 from .models import TransactionRecord
 from .numbering import normalize_tx_id, parse_canonical_tx_number
-from .paths import ProjectPaths
+from .paths import ProjectPaths, iter_account_workbooks
 from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
-from .registry import AccountRegistry
+from .registry import AccountRegistry, CanonicalIntegrityError
 from .transfers import validate_and_consolidate_same_id_legs
 from .travel import _resolve_verified_utc
 
@@ -213,14 +216,8 @@ def synchronize_master_workbook(
                         "explicit owner approval (`owner-approve-master-overwrite`)."
                     )
 
-        # 2. Global canonical duplicate-ID guard across all years/accounts BEFORE rebuilding
-        global_dup_conflicts = registry.find_canonical_duplicate_id_conflicts()
-        if global_dup_conflicts:
-            raise ValueError(
-                f"Cannot synchronize Master {year}: canonical Excel duplicate Transaction ID "
-                f"conflict(s) detected: {'; '.join(global_dup_conflicts)}"
-            )
-
+        # 2. Single-pass read-only discovery across ALL years (global duplicate-ID guard)
+        #    and full formula/semantic validation for target `year` (opening each populated workbook ONCE!)
         accounts = registry.list_accounts(include_closed=True)
         accounts_by_id = {a.account_id: a for a in accounts}
         discrepancies: List[str] = []
@@ -229,31 +226,99 @@ def synchronize_master_workbook(
         pending_json_writes: List[Tuple[Path, TransactionRecord, Path]] = []
         cycle_tx_map: Dict[str, List[TransactionRecord]] = {}
 
-        # Phase A: Read-only discovery, validation, and in-memory JSON reconciliation (ZERO mutations yet!)
-        for acc in accounts:
-            wb_path = paths.account_workbook(acc.relative_folder, year)
-            ev_dir = paths.account_evidence_dir(acc.relative_folder, year)
-            if not wb_path.exists():
+        all_occurrences: List[Dict[str, Any]] = []
+        scan_errors: List[str] = []
+        year_validation_errors: List[str] = []
+        year_parsed: List[Tuple[Any, Path, List[TransactionRecord]]] = []
+
+        for acc, wb_year, y_dir, wb_path in iter_account_workbooks(paths, accounts):
+            wb_rel = paths.to_relative_posix(wb_path)
+            if wb_year != year:
+                try:
+                    all_occurrences.extend(registry.scan_workbook_occurrences(acc, wb_year, wb_path))
+                except Exception as exc:
+                    scan_errors.append(
+                        f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                        f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                        f"{type(exc).__name__}: {exc}"
+                    )
                 continue
 
-            excel_txs, formula_res = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
-            if not formula_res.ok:
-                raise RuntimeError(
-                    f"Canonical workbook formula error in {wb_path}: {formula_res.errors}"
+            try:
+                has_content = workbook_has_content_or_formulas(wb_path)
+            except Exception as exc:
+                scan_errors.append(
+                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                    f"{type(exc).__name__}: {exc}"
                 )
-            sem_res = verify_workbook_block_formula_semantics(wb_path, is_master=False)
+                continue
+            if not has_content:
+                continue
+
+            acc_wb = None
+            try:
+                acc_wb = openpyxl.load_workbook(wb_path, data_only=False)
+                ev = WorkbookFormulaEvaluator(acc_wb)
+                f_res = ev.evaluate_all()
+                preloaded = (acc_wb, ev, f_res)
+                excel_txs, _ = parse_canonical_workbook(
+                    wb_path, acc, project_root=paths.root, _preloaded=preloaded
+                )
+                sem_res = verify_workbook_block_formula_semantics(
+                    wb_path, is_master=False, _preloaded=preloaded
+                )
+            except Exception as exc:
+                scan_errors.append(
+                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                continue
+            finally:
+                if acc_wb is not None:
+                    acc_wb.close()
+
+            for tx in excel_txs:
+                all_occurrences.append(tx_record_to_canonical_occurrence(tx, acc, wb_year, wb_rel))
+            if not f_res.ok:
+                year_validation_errors.append(
+                    f"Canonical workbook formula error in {wb_path}: {f_res.errors}"
+                )
             if not sem_res["ok"]:
-                raise RuntimeError(
+                year_validation_errors.append(
                     f"Canonical workbook accounting error in {wb_path}: {sem_res['errors']}"
                 )
+            year_parsed.append((acc, y_dir / "Transaction Evidence", excel_txs))
 
+        if scan_errors:
+            raise CanonicalIntegrityError(
+                f"Incomplete canonical transaction scan ({len(scan_errors)} unreadable workbook(s)): "
+                + "; ".join(scan_errors),
+                errors=scan_errors,
+            )
+
+        global_dup_conflicts = registry.find_canonical_duplicate_id_conflicts(
+            occurrences=all_occurrences
+        )
+        if global_dup_conflicts:
+            raise ValueError(
+                f"Cannot synchronize Master {year}: canonical Excel duplicate Transaction ID "
+                f"conflict(s) detected: {'; '.join(global_dup_conflicts)}"
+            )
+        if year_validation_errors:
+            raise RuntimeError(year_validation_errors[0])
+
+        # Phase A (cont.): In-memory JSON reconciliation (ZERO mutations yet!)
+        for acc, ev_dir, excel_txs in year_parsed:
+            json_idx = index_transaction_jsons_in_dir(ev_dir)
             for excel_tx in excel_txs:
-                # Reconcile IN MEMORY FIRST (`write_updated_json=False`) so no partial JSON updates occur on failure!
                 reconciled_tx, j_rep = merge_and_sync_json_from_excel(
                     paths=paths,
                     evidence_dir=ev_dir,
                     excel_tx=excel_tx,
                     write_updated_json=False,
+                    _json_index=json_idx,
                 )
                 json_reconciliation_reports.append(j_rep)
                 for d in j_rep["discrepancies"]:
@@ -328,13 +393,25 @@ def synchronize_master_workbook(
                 if default_sheet.title in wb.sheetnames and len(wb.sheetnames) > 1:
                     del wb[default_sheet.title]
                 atomic_save_workbook(wb, staged_master)
+                wb.close()
 
-            formula_res = validate_workbook_formulas(staged_master)
-            if not formula_res.ok:
-                raise RuntimeError(f"Master workbook formula validation failed: {formula_res.errors}")
-            master_sem = verify_workbook_block_formula_semantics(staged_master, is_master=True)
-            if not master_sem["ok"]:
-                raise RuntimeError(f"Master workbook accounting validation failed: {master_sem['errors']}")
+            sm_wb = openpyxl.load_workbook(staged_master, data_only=False)
+            try:
+                sm_ev = WorkbookFormulaEvaluator(sm_wb)
+                sm_eval = sm_ev.evaluate_all()
+                formula_res = validate_workbook_formulas(staged_master, pre_evaluated=sm_eval)
+                if not formula_res.ok:
+                    raise RuntimeError(f"Master workbook formula validation failed: {formula_res.errors}")
+                master_sem = verify_workbook_block_formula_semantics(
+                    staged_master, is_master=True, _preloaded=(sm_wb, sm_ev, sm_eval)
+                )
+                if not master_sem["ok"]:
+                    raise RuntimeError(f"Master workbook accounting validation failed: {master_sem['errors']}")
+                fin_digest = compute_workbook_financial_digest(
+                    staged_master, _preloaded=(sm_wb, sm_ev)
+                )
+            finally:
+                sm_wb.close()
 
             if on_sync_step is not None:
                 on_sync_step("AFTER_STAGED_MASTER_VALIDATED")
@@ -399,14 +476,10 @@ def synchronize_master_workbook(
                 if on_sync_step is not None:
                     on_sync_step("AFTER_REGISTRY_UPDATE")
 
-                fin_digest = compute_workbook_financial_digest(master_path)
-
                 if owns_session:
                     session.update_stage("COMPLETED")
                     session.cleanup()
 
-                # Update report entries to reflect actual JSON writes
-                written_set = set(written_jsons)
                 for rep in json_reconciliation_reports:
                     if rep.get("json_status") in ("missing", "corrupted", "reconciled_from_excel") and regenerate_json_from_excel:
                         rep["json_updated"] = True

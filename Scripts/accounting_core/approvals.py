@@ -35,11 +35,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .excel_engine import get_latest_account_balance
 from .html_proof import sha256_file
-from .json_records import atomic_write_text
 from .models import EvidenceItem, TransactionRecord
-from .money import ZERO, money_str, quantize_money
+from .money import money_str, quantize_money
 from .numbering import normalize_tx_id, tx_ids_equivalent
-from .paths import ProjectPaths
+from .paths import ProjectPaths, atomic_write_json
 from .registry import AccountRegistry
 
 
@@ -49,20 +48,50 @@ def canonical_payload_digest(payload: Dict[str, Any]) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _proposals_dir(paths: ProjectPaths) -> Path:
-    return paths.temporary_dir / "proposals"
-
-
-def _approvals_dir(paths: ProjectPaths) -> Path:
-    return paths.temporary_dir / "approvals"
-
-
 def approval_file_path(paths: ProjectPaths, approval_id: str) -> Path:
-    return _approvals_dir(paths) / f"{approval_id}.json"
+    return paths.temporary_dir / "approvals" / f"{approval_id}.json"
 
 
 def proposal_file_path(paths: ProjectPaths, proposal_id: str) -> Path:
-    return _proposals_dir(paths) / f"{proposal_id}.json"
+    return paths.temporary_dir / "proposals" / f"{proposal_id}.json"
+
+
+def _require_interactive_phrase(
+    interactive_confirmed: bool,
+    owner_confirmation_text: str,
+    expected_phrase: str,
+    *,
+    non_interactive_msg: str,
+    mismatch_label: str,
+) -> None:
+    if not interactive_confirmed:
+        raise PermissionError(non_interactive_msg)
+    if owner_confirmation_text.strip().upper() != expected_phrase:
+        raise PermissionError(
+            f"{mismatch_label} mismatch. Expected '{expected_phrase}', "
+            f"got '{owner_confirmation_text.strip()}'."
+        )
+
+
+def _load_typed_approval(
+    paths: ProjectPaths,
+    approval_id: str,
+    expected_action_type: str,
+    *,
+    missing_msg: str,
+    wrong_type_msg: str,
+    consumed_msg: str,
+    allow_consumed: bool = False,
+) -> Dict[str, Any]:
+    target = approval_file_path(paths, approval_id)
+    if not target.exists():
+        raise PermissionError(missing_msg)
+    approval = json.loads(target.read_text(encoding="utf-8"))
+    if approval.get("action_type") != expected_action_type:
+        raise PermissionError(wrong_type_msg)
+    if approval.get("used") and not allow_consumed:
+        raise PermissionError(consumed_msg)
+    return approval
 
 
 def _normalize_payload_evidence_paths(
@@ -227,6 +256,7 @@ def capture_canonical_state_snapshot(
     *,
     counterparty_tx: Optional[TransactionRecord] = None,
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Capture relevant canonical state at review/approval time to detect stale approvals before commit."""
     acc = registry.get_account(tx.account_id)
@@ -255,7 +285,9 @@ def capture_canonical_state_snapshot(
     if settlement_targets:
         from .settlements import find_all_obligations
 
-        all_obs = find_all_obligations(paths, registry, only_open=False)
+        all_obs = find_all_obligations(
+            paths, registry, only_open=False, _pre_scanned_workbooks=_pre_scanned_workbooks
+        )
         for st in settlement_targets:
             orig_tid = normalize_tx_id(str(st["original_tx_id"]))
             ob_id = str(st["obligation_id"])
@@ -351,7 +383,7 @@ def create_commit_proposal(
         "preview": preview,
     }
     target = proposal_file_path(paths, proposal_id)
-    atomic_write_text(target, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_json(target, record)
     return record
 
 
@@ -377,14 +409,15 @@ def record_owner_commit_approval(
             "Commit approval MUST be performed interactively by the owner after reviewing the proposal."
         )
     proposal = load_proposal(paths, proposal_id)
-    expected_prefix = proposal["payload_sha256"][:8].upper()
-    expected_phrase = f"APPROVE {expected_prefix}"
-    if owner_confirmation_text.strip().upper() != expected_phrase:
-        raise PermissionError(
-            f"Owner confirmation mismatch. Expected '{expected_phrase}', got '{owner_confirmation_text.strip()}'."
-        )
+    expected_phrase = f"APPROVE {proposal['payload_sha256'][:8].upper()}"
+    _require_interactive_phrase(
+        interactive_confirmed,
+        owner_confirmation_text,
+        expected_phrase,
+        non_interactive_msg="Commit approval MUST be performed interactively by the owner after reviewing the proposal.",
+        mismatch_label="Owner confirmation",
+    )
 
-    # Re-verify current evidence hashes right at approval time!
     for rel_p, recorded_sha in (proposal.get("evidence_hashes") or {}).items():
         abs_p = paths.resolve_relative(rel_p)
         if not abs_p.exists():
@@ -413,8 +446,7 @@ def record_owner_commit_approval(
         "invalidated": False,
         "invalidation_reason": None,
     }
-    target = approval_file_path(paths, approval_id)
-    atomic_write_text(target, json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_json(approval_file_path(paths, approval_id), approval)
     return approval
 
 
@@ -426,7 +458,7 @@ def _invalidate_approval_file(paths: ProjectPaths, approval_id: str, reason: str
             data["invalidated"] = True
             data["invalidation_reason"] = reason
             data["invalidated_at"] = datetime.now().isoformat(timespec="seconds")
-            atomic_write_text(target, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            atomic_write_json(target, data)
         except Exception as exc:
             return f"Warning: could not persist invalidation to '{target.name}': {exc}"
     return None
@@ -447,6 +479,9 @@ def verify_commit_approval(
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
     check_state_freshness: bool = True,
+    check_canonical_replay: bool = True,
+    canonical_txs: Optional[List[Dict[str, Any]]] = None,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Step 4 Guard: Independently verify persisted commit approval against:
     1. Exact complete normalized operation (`operation_sha256`) and/or raw payload (`raw_payload_sha256`)
@@ -459,27 +494,27 @@ def verify_commit_approval(
             "Valid persisted owner commit approval ID is required. "
             "An unverified Boolean flag cannot substitute for a persisted approval record."
         )
-    target = approval_file_path(paths, approval_id)
-    if not target.exists():
-        raise PermissionError(
+    approval = _load_typed_approval(
+        paths,
+        approval_id,
+        "commit",
+        missing_msg=(
             f"Valid persisted owner commit approval '{approval_id}' not found. "
             "Run owner approval interactively before committing."
-        )
-    approval = json.loads(target.read_text(encoding="utf-8"))
-    if approval.get("action_type") != "commit":
-        raise PermissionError(f"Approval '{approval_id}' is not a commit approval.")
-    if approval.get("used"):
-        raise PermissionError(f"Commit approval '{approval_id}' has already been consumed (replay blocked).")
+        ),
+        wrong_type_msg=f"Approval '{approval_id}' is not a commit approval.",
+        consumed_msg=f"Commit approval '{approval_id}' has already been consumed (replay blocked).",
+    )
     if approval.get("invalidated"):
         raise PermissionError(
             f"APPROVAL INVALIDATED: Approval '{approval_id}' was previously invalidated: "
             f"{approval.get('invalidation_reason')}. Review and approve an updated proposal."
         )
 
-    # Replay guard if prior execution crashed AFTER commit but BEFORE marking approval consumed!
     approved_tx_id = str(approval.get("transaction_id") or "").strip()
-    if registry is not None and approved_tx_id:
-        for occ in registry.scan_all_canonical_transactions():
+    if check_canonical_replay and registry is not None and approved_tx_id:
+        tx_list = canonical_txs if canonical_txs is not None else registry.scan_all_canonical_transactions()
+        for occ in tx_list:
             if tx_ids_equivalent(occ["tx_id"], approved_tx_id):
                 mark_approval_consumed(paths, approval_id, committed_tx_id=approved_tx_id)
                 raise PermissionError(
@@ -489,7 +524,6 @@ def verify_commit_approval(
 
     approved_ev = approval.get("evidence_hashes") or {}
 
-    # Verify complete normalized operation when TransactionRecord is provided (production commit path!)
     if tx is not None:
         canonical_op, current_ev_hashes = build_canonical_approval_document(
             paths=paths,
@@ -515,7 +549,6 @@ def verify_commit_approval(
                 "APPROVAL INVALIDATED: One or more evidence files changed or were substituted after owner approval."
             )
 
-        # Verify canonical state freshness (balances, obligations, account status, active cycle)
         saved_state = approval.get("state_snapshot")
         if check_state_freshness and registry is not None and saved_state is not None:
             current_state = capture_canonical_state_snapshot(
@@ -524,6 +557,7 @@ def verify_commit_approval(
                 tx,
                 counterparty_tx=counterparty_tx,
                 settlement_targets=settlement_targets,
+                _pre_scanned_workbooks=_pre_scanned_workbooks,
             )
             if current_state != saved_state:
                 reason = (
@@ -536,7 +570,6 @@ def verify_commit_approval(
                     f"APPROVAL INVALIDATED: {reason} Regenerate preview and obtain fresh owner approval.{suffix}"
                 )
 
-    # Also verify raw payload dict when provided (CLI pre-check & backwards compatibility)
     if payload is not None:
         norm_payload, current_ev_hashes_raw = _normalize_payload_evidence_paths(paths, payload)
         current_raw_digest = canonical_payload_digest(norm_payload)
@@ -570,7 +603,7 @@ def mark_approval_consumed(
         data["consumed_at"] = datetime.now().isoformat(timespec="seconds")
         if committed_tx_id:
             data["committed_tx_id"] = committed_tx_id
-        atomic_write_text(target, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        atomic_write_json(target, data)
 
 
 def record_owner_deletion_approval(
@@ -595,12 +628,14 @@ def record_owner_deletion_approval(
     if not raw_file_hashes:
         raise ValueError("Cannot create deletion approval for zero raw files.")
 
-    expected_prefix = html_proof_sha256[:8].upper()
-    expected_phrase = f"DELETE {expected_prefix}"
-    if owner_confirmation_text.strip().upper() != expected_phrase:
-        raise PermissionError(
-            f"Deletion confirmation mismatch. Expected '{expected_phrase}', got '{owner_confirmation_text.strip()}'."
-        )
+    expected_phrase = f"DELETE {html_proof_sha256[:8].upper()}"
+    _require_interactive_phrase(
+        interactive_confirmed,
+        owner_confirmation_text,
+        expected_phrase,
+        non_interactive_msg="Raw evidence deletion approval MUST be granted interactively by the owner after inspecting HTML proof.",
+        mismatch_label="Deletion confirmation",
+    )
 
     approval_id = f"APPR-DELETE-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
     approval = {
@@ -616,8 +651,7 @@ def record_owner_deletion_approval(
         "confirmation_token": expected_phrase,
         "used": False,
     }
-    target = approval_file_path(paths, approval_id)
-    atomic_write_text(target, json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_json(approval_file_path(paths, approval_id), approval)
     return approval
 
 
@@ -627,17 +661,15 @@ def load_deletion_approval(
     *,
     allow_consumed: bool = False,
 ) -> Dict[str, Any]:
-    target = approval_file_path(paths, approval_id)
-    if not target.exists():
-        raise PermissionError(
-            f"Valid persisted owner deletion approval '{approval_id}' not found."
-        )
-    approval = json.loads(target.read_text(encoding="utf-8"))
-    if approval.get("action_type") != "delete_raw":
-        raise PermissionError(f"Approval '{approval_id}' is not a raw-evidence deletion approval.")
-    if approval.get("used") and not allow_consumed:
-        raise PermissionError(f"Deletion approval '{approval_id}' has already been consumed.")
-    return approval
+    return _load_typed_approval(
+        paths,
+        approval_id,
+        "delete_raw",
+        missing_msg=f"Valid persisted owner deletion approval '{approval_id}' not found.",
+        wrong_type_msg=f"Approval '{approval_id}' is not a raw-evidence deletion approval.",
+        consumed_msg=f"Deletion approval '{approval_id}' has already been consumed.",
+        allow_consumed=allow_consumed,
+    )
 
 
 def record_owner_master_overwrite_approval(
@@ -650,16 +682,14 @@ def record_owner_master_overwrite_approval(
     interactive_confirmed: bool = False,
 ) -> Dict[str, Any]:
     """Explicit owner-approved resolution for overwriting a manually edited Master workbook (Section 8)."""
-    if not interactive_confirmed:
-        raise PermissionError(
-            "Master overwrite resolution approval MUST be granted interactively by the owner."
-        )
     expected_phrase = f"OVERWRITE MASTER {year} {current_master_sha256[:8].upper()}"
-    if owner_confirmation_text.strip().upper() != expected_phrase:
-        raise PermissionError(
-            f"Master overwrite confirmation mismatch. Expected '{expected_phrase}', "
-            f"got '{owner_confirmation_text.strip()}'."
-        )
+    _require_interactive_phrase(
+        interactive_confirmed,
+        owner_confirmation_text,
+        expected_phrase,
+        non_interactive_msg="Master overwrite resolution approval MUST be granted interactively by the owner.",
+        mismatch_label="Master overwrite confirmation",
+    )
     approval_id = f"APPR-MASTER-{year}-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
     approval = {
         "approval_id": approval_id,
@@ -672,8 +702,7 @@ def record_owner_master_overwrite_approval(
         "confirmation_token": expected_phrase,
         "used": False,
     }
-    target = approval_file_path(paths, approval_id)
-    atomic_write_text(target, json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_json(approval_file_path(paths, approval_id), approval)
     return approval
 
 
@@ -684,14 +713,14 @@ def verify_master_overwrite_approval(
     year: int,
     current_master_sha256: str,
 ) -> Dict[str, Any]:
-    target = approval_file_path(paths, approval_id)
-    if not target.exists():
-        raise PermissionError(f"Master overwrite approval '{approval_id}' not found.")
-    approval = json.loads(target.read_text(encoding="utf-8"))
-    if approval.get("action_type") != "master_overwrite":
-        raise PermissionError(f"Approval '{approval_id}' is not a master_overwrite approval.")
-    if approval.get("used"):
-        raise PermissionError(f"Master overwrite approval '{approval_id}' was already consumed.")
+    approval = _load_typed_approval(
+        paths,
+        approval_id,
+        "master_overwrite",
+        missing_msg=f"Master overwrite approval '{approval_id}' not found.",
+        wrong_type_msg=f"Approval '{approval_id}' is not a master_overwrite approval.",
+        consumed_msg=f"Master overwrite approval '{approval_id}' was already consumed.",
+    )
     if int(approval.get("year") or 0) != int(year):
         raise PermissionError(
             f"Master overwrite approval '{approval_id}' is for year {approval.get('year')}, not {year}."

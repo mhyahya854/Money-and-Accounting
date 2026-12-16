@@ -47,7 +47,7 @@ from .models import (
     ValidationReport,
 )
 from .money import ZERO, currency_number_format, quantize_money, to_decimal
-from .numbering import assign_item_ids
+from .numbering import assign_item_ids, normalize_tx_id, parse_canonical_tx_number
 
 COLUMN_HEADERS = [
     "Transaction ID",          # B (2)
@@ -1797,21 +1797,45 @@ def _parse_block_obligations(
     return parsed
 
 
-def collect_workbook_proof_hyperlinks(wb: openpyxl.Workbook) -> Dict[str, List[Optional[str]]]:
-    """Collect column-J proof hyperlinks for every item/total row in every transaction block."""
-    by_tx: Dict[str, List[Optional[str]]] = {}
+def tx_record_to_canonical_occurrence(
+    tx: TransactionRecord,
+    account: AccountRecord,
+    year: int,
+    workbook_rel: str,
+) -> Dict[str, Any]:
+    """Convert a parsed canonical TransactionRecord into the registry occurrence dict schema."""
+    return {
+        "tx_id": tx.transaction_id,
+        "normalized_tx_id": normalize_tx_id(tx.transaction_id),
+        "tx_num": parse_canonical_tx_number(tx.transaction_id),
+        "account_id": account.account_id,
+        "account_display": account.display_name,
+        "currency": account.currency,
+        "year": year,
+        "sheet_name": sanitize_sheet_title(tx.income_cycle),
+        "tx_type": tx.transaction_type,
+        "flow_direction": tx.flow_direction,
+        "counterparty_account_id": tx.counterparty_account_id,
+        "workbook_rel": workbook_rel,
+    }
+
+
+def collect_workbook_proof_hyperlinks(wb: openpyxl.Workbook) -> Dict[Tuple[str, str], List[str]]:
+    """Collect column-J proof hyperlinks for every transaction block, keyed by `(sheet_name, norm_tx_id)`."""
+    by_sheet_tx: Dict[Tuple[str, str], List[str]] = {}
     for sn in wb.sheetnames:
         ws = wb[sn]
         for blk in find_transaction_blocks(ws):
-            tid = blk["tx_id"]
-            links: List[Optional[str]] = []
+            norm_tid = normalize_tx_id(blk["tx_id"])
+            links = by_sheet_tx.setdefault((sn, norm_tid), [])
             for rr in range(blk["header_row"] + 1, blk["end_row"] + 1):
                 b_val = str(ws.cell(rr, 2).value or "").strip()
-                if b_val == tid or b_val.startswith(f"{tid}."):
-                    c_j = ws.cell(rr, 10)
-                    links.append(c_j.hyperlink.target if c_j.hyperlink else None)
-            by_tx[tid] = links
-    return by_tx
+                if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
+                    break
+                c_j = ws.cell(rr, 10)
+                if c_j.hyperlink and c_j.hyperlink.target:
+                    links.append(c_j.hyperlink.target)
+    return by_sheet_tx
 
 
 def parse_canonical_workbook(

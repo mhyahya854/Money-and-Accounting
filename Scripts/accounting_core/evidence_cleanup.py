@@ -25,8 +25,6 @@ Audit Round 2 upgrades (Section 6 — Correct Delayed Evidence Deletion Recovery
 from __future__ import annotations
 
 import json
-import os
-import stat
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -35,7 +33,6 @@ from .approvals import load_deletion_approval, mark_approval_consumed
 from .excel_engine import parse_canonical_workbook
 from .html_proof import extract_embedded_files, sha256_file, verify_html_proof
 from .json_records import (
-    atomic_write_text,
     find_json_for_tx_id,
     merge_and_sync_json_from_excel,
     read_transaction_json,
@@ -43,15 +40,18 @@ from .json_records import (
 )
 from .locking import ExecutionLock
 from .numbering import normalize_tx_id, tx_ids_equivalent
-from .paths import ProjectPaths
+from .paths import (
+    ProjectPaths,
+    atomic_write_json,
+    is_symlink_or_junction,
+    iter_account_workbooks,
+)
 from .recovery import (
     TemporaryRollbackSession,
     assert_no_unresolved_recovery_state,
     verify_transaction_integrity,
 )
 from .registry import AccountRegistry, CanonicalIntegrityError
-
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 
 class UnsafeDeletionPathError(PermissionError):
@@ -64,17 +64,6 @@ class CleanupRecoveryAnomalyError(RuntimeError):
     def __init__(self, message: str, classification: Dict[str, Any]):
         super().__init__(message)
         self.classification = classification
-
-
-def _is_symlink_or_junction(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    file_attrs = getattr(st, "st_file_attributes", 0)
-    return bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def assert_safe_z_raw_target(
@@ -90,16 +79,16 @@ def assert_safe_z_raw_target(
     if ".." in Path(raw_str).parts:
         raise UnsafeDeletionPathError(f"Path traversal ('..') prohibited in deletion target: {raw_str}")
 
-    if not target_path.exists() and not _is_symlink_or_junction(target_path):
+    if not target_path.exists() and not is_symlink_or_junction(target_path):
         raise FileNotFoundError(f"Raw evidence file does not exist: {target_path}")
 
-    if _is_symlink_or_junction(target_path):
+    if is_symlink_or_junction(target_path):
         raise UnsafeDeletionPathError(f"Refusing to delete symlink or NTFS junction: {target_path}")
 
     root_resolved = paths.root.resolve()
     curr = target_path.parent
     while True:
-        if _is_symlink_or_junction(curr):
+        if is_symlink_or_junction(curr):
             raise UnsafeDeletionPathError(
                 f"Refusing deletion through symlink/junction ancestor directory: {curr}"
             )
@@ -137,60 +126,54 @@ def discover_retained_raw_evidence_detailed(
     """
     committed_by_hash: Dict[str, Dict[str, Any]] = {}
     errors: List[str] = []
-    for acc in registry.list_accounts(include_closed=True):
-        acc_dir = paths.account_folder(acc.relative_folder)
-        if not acc_dir.exists():
+    accounts = registry.list_accounts(include_closed=True)
+    for acc, year_num, y_dir, wb_path in iter_account_workbooks(paths, accounts):
+        wb_rel = paths.to_relative_posix(wb_path)
+        try:
+            txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+        except Exception as exc:
+            errors.append(
+                f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+                f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
+                f"{type(exc).__name__}: {exc}"
+            )
             continue
-        for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
-            wb_path = y_dir / f"{y_dir.name}.xlsx"
-            if not wb_path.exists():
+        for tx in txs:
+            if not tx.html_proof_relative_path:
                 continue
-            wb_rel = paths.to_relative_posix(wb_path)
-            try:
-                txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
-            except Exception as exc:
+            hp = paths.resolve_relative(tx.html_proof_relative_path)
+            if not hp.exists():
                 errors.append(
-                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                    f"{type(exc).__name__}: {exc}"
+                    f"Missing finalized HTML proof '{tx.html_proof_relative_path}' "
+                    f"referenced by canonical Tx {tx.transaction_id} ({acc.display_name})."
                 )
                 continue
-            for tx in txs:
-                if not tx.html_proof_relative_path:
-                    continue
-                hp = paths.resolve_relative(tx.html_proof_relative_path)
-                if not hp.exists():
-                    errors.append(
-                        f"Missing finalized HTML proof '{tx.html_proof_relative_path}' "
-                        f"referenced by canonical Tx {tx.transaction_id} ({acc.display_name})."
-                    )
-                    continue
-                try:
-                    html_sha = sha256_file(hp)
-                    extracted = extract_embedded_files(hp)
-                    for item in extracted:
-                        committed_by_hash[item["actual_sha256"]] = {
-                            "transaction_id": tx.transaction_id,
-                            "account_id": acc.account_id,
-                            "account_display": acc.display_name,
-                            "year": int(y_dir.name),
-                            "html_proof_relative_path": tx.html_proof_relative_path,
-                            "html_proof_sha256": html_sha,
-                            "standardized_filename": item["standardized_filename"],
-                        }
-                except Exception as exc:
-                    errors.append(
-                        f"Corrupted/unreadable finalized HTML proof '{tx.html_proof_relative_path}' "
-                        f"(Tx {tx.transaction_id}, {acc.display_name}): {type(exc).__name__}: {exc}"
-                    )
+            try:
+                html_sha = sha256_file(hp)
+                extracted = extract_embedded_files(hp)
+                for item in extracted:
+                    committed_by_hash[item["actual_sha256"]] = {
+                        "transaction_id": tx.transaction_id,
+                        "account_id": acc.account_id,
+                        "account_display": acc.display_name,
+                        "year": year_num,
+                        "html_proof_relative_path": tx.html_proof_relative_path,
+                        "html_proof_sha256": html_sha,
+                        "standardized_filename": item["standardized_filename"],
+                    }
+            except Exception as exc:
+                errors.append(
+                    f"Corrupted/unreadable finalized HTML proof '{tx.html_proof_relative_path}' "
+                    f"(Tx {tx.transaction_id}, {acc.display_name}): {type(exc).__name__}: {exc}"
+                )
 
     retained: List[Dict[str, Any]] = []
-    for acc in registry.list_accounts(include_closed=True):
+    for acc in accounts:
         raw_dir = paths.account_raw_dir(acc.relative_folder)
         if not raw_dir.exists():
             continue
         for fp in sorted(p for p in raw_dir.iterdir() if p.is_file() and not p.name.startswith(".")):
-            if _is_symlink_or_junction(fp):
+            if is_symlink_or_junction(fp):
                 continue
             h = sha256_file(fp)
             match = committed_by_hash.get(h)
@@ -267,14 +250,11 @@ def _locate_canonical_tx_for_cleanup(
     if not acc_dir.exists():
         raise FileNotFoundError(f"Account folder not found for {account_id}: {acc_dir}")
 
-    for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
-        wb_path = y_dir / f"{y_dir.name}.xlsx"
-        if not wb_path.exists():
-            continue
+    for _, year_num, y_dir, wb_path in iter_account_workbooks(paths, [acc]):
         txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
         for tx in txs:
             if tx_ids_equivalent(tx.transaction_id, transaction_id):
-                return tx, int(y_dir.name), wb_path, y_dir / "Transaction Evidence"
+                return tx, year_num, wb_path, y_dir / "Transaction Evidence"
     raise FileNotFoundError(
         f"Canonical transaction '{transaction_id}' not found in any yearly Excel workbook for account '{account_id}'."
     )
@@ -348,7 +328,7 @@ def _verify_canonical_html_ownership(
 
 def _save_journal(j_path: Path, journal: Dict[str, Any]) -> None:
     journal["updated_at"] = datetime.now().isoformat(timespec="seconds")
-    atomic_write_text(j_path, json.dumps(journal, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_json(j_path, journal)
 
 
 def inspect_cleanup_journal_state(
@@ -461,7 +441,7 @@ def inspect_cleanup_journal_state(
         j_status = str(entry.get("status") or "PENDING")
         candidate = paths.root / Path(rel_p)
 
-        exists_on_disk = candidate.exists() or _is_symlink_or_junction(candidate)
+        exists_on_disk = candidate.exists() or is_symlink_or_junction(candidate)
 
         if j_status == "DELETED":
             if not exists_on_disk:
@@ -523,6 +503,205 @@ def inspect_cleanup_journal_state(
     return state
 
 
+def _check_already_completed_cleanup(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    norm_tx: str,
+    acc_up: str,
+    approval_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Return an idempotent success result if this consumed approval already completed cleanup."""
+    appr_consumed = load_deletion_approval(paths, approval_id, allow_consumed=True)
+    if not appr_consumed.get("used"):
+        return None
+    canonical_tx, _, _, ev_dir = _locate_canonical_tx_for_cleanup(paths, registry, norm_tx, acc_up)
+    jp = find_json_for_tx_id(ev_dir, canonical_tx.transaction_id)
+    if not (jp and jp.exists()):
+        return None
+    jtx = read_transaction_json(jp)
+    if jtx.owner_approval.get("raw_deletion_approval_id") != approval_id:
+        return None
+    all_gone = all(
+        not (paths.root / Path(rp)).exists()
+        for rp in (appr_consumed.get("raw_file_hashes") or {})
+    )
+    if not all_gone:
+        return None
+    return {
+        "ok": True,
+        "already_completed": True,
+        "transaction_id": norm_tx,
+        "account_id": acc_up,
+        "approval_id": approval_id,
+        "deleted_raw_files": list(jtx.owner_approval.get("deleted_raw_files") or []),
+        "html_proof_verified": appr_consumed["html_proof_relative_path"],
+        "deleted_at": jtx.owner_approval.get("raw_deleted_at"),
+    }
+
+
+def _init_or_resume_cleanup_journal(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    *,
+    j_path: Path,
+    resuming_existing: bool,
+    norm_tx: str,
+    acc_up: str,
+    year: int,
+    html_rel: str,
+    approval: Dict[str, Any],
+    approval_id: str,
+    approved_files: Dict[str, str],
+    extracted_by_sha: Dict[str, bytes],
+) -> Dict[str, Any]:
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    if resuming_existing:
+        journal = json.loads(j_path.read_text(encoding="utf-8"))
+        classification = inspect_cleanup_journal_state(paths, registry, j_path)
+        if not classification["can_resume_safely"]:
+            journal["stage"] = "HALTED_ANOMALY"
+            journal["last_classification"] = classification
+            _save_journal(j_path, journal)
+            raise CleanupRecoveryAnomalyError(
+                f"ABORTED CLEANUP RESUME: {'; '.join(classification['reasons'])}",
+                classification=classification,
+            )
+        already_del_set = set(classification["already_deleted"])
+        for f_entry in journal["files"]:
+            if f_entry["raw_relative_path"] in already_del_set and f_entry["status"] != "DELETED":
+                f_entry["status"] = "DELETED"
+                f_entry["deleted_at"] = f_entry.get("deleted_at") or now_iso
+        _save_journal(j_path, journal)
+        return journal
+
+    file_entries: List[Dict[str, Any]] = []
+    for rel_path, approved_sha in sorted(approved_files.items()):
+        safe_path = assert_safe_z_raw_target(
+            paths, registry, paths.root / Path(rel_path), expected_account_id=acc_up
+        )
+        current_sha = sha256_file(safe_path)
+        if current_sha != approved_sha:
+            raise ValueError(
+                f"ABORTED DELETION: File '{rel_path}' changed after approval! "
+                f"(approved SHA-256 {approved_sha[:12]}... != current {current_sha[:12]}...)"
+            )
+        if current_sha not in extracted_by_sha:
+            raise ValueError(
+                f"ABORTED DELETION: File '{rel_path}' bytes not found losslessly embedded inside {html_rel}."
+            )
+        if safe_path.read_bytes() != extracted_by_sha[current_sha]:
+            raise ValueError(
+                f"ABORTED DELETION: Byte-for-byte comparison failed between '{rel_path}' and HTML embedded payload."
+            )
+        file_entries.append(
+            {
+                "raw_relative_path": rel_path,
+                "approved_sha256": approved_sha,
+                "status": "PENDING",
+                "deleted_at": None,
+                "error": None,
+            }
+        )
+
+    journal = {
+        "journal_id": f"CLN-{norm_tx}-{acc_up}-{approval_id}",
+        "transaction_id": norm_tx,
+        "account_id": acc_up,
+        "year": year,
+        "finalized_html_path": html_rel,
+        "finalized_html_sha256": str(approval["html_proof_sha256"]),
+        "approval_id": approval_id,
+        "approval_confirmed_at": approval.get("approved_at"),
+        "stage": "INITIALIZED",
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "files": file_entries,
+    }
+    _save_journal(j_path, journal)
+    return journal
+
+
+def _execute_journaled_unlinks(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    *,
+    j_path: Path,
+    journal: Dict[str, Any],
+    acc_up: str,
+    html_abs: Path,
+    expected_html_sha: str,
+    extracted_by_sha: Dict[str, bytes],
+    active_session: Optional[TemporaryRollbackSession],
+    simulate_interrupt_after_count: Optional[int],
+    on_before_unlink: Optional[Callable[[str, Path], None]],
+) -> None:
+    deleted_this_run = 0
+    for f_entry in journal["files"]:
+        if f_entry["status"] == "DELETED":
+            if active_session is not None:
+                active_session.record_deleted_raw_file(f_entry["raw_relative_path"])
+            continue
+
+        rel_path = str(f_entry["raw_relative_path"])
+        expected_sha = str(f_entry["approved_sha256"])
+        candidate_path = paths.root / Path(rel_path)
+
+        if not html_abs.exists() or sha256_file(html_abs) != expected_html_sha:
+            journal["stage"] = "HALTED_ANOMALY"
+            f_entry["error"] = "Finalized HTML proof changed or disappeared mid-cleanup."
+            _save_journal(j_path, journal)
+            raise CleanupRecoveryAnomalyError(
+                "ABORTED DELETION: Finalized HTML proof changed during cleanup!",
+                classification=inspect_cleanup_journal_state(paths, registry, j_path),
+            )
+
+        if on_before_unlink is not None:
+            on_before_unlink(rel_path, candidate_path)
+
+        try:
+            rechecked_safe = assert_safe_z_raw_target(
+                paths, registry, candidate_path, expected_account_id=acc_up
+            )
+            final_sha = sha256_file(rechecked_safe)
+            if final_sha != expected_sha:
+                raise ValueError(
+                    f"ABORTED DELETION AT FINAL CHECK: '{rel_path}' modified immediately prior to deletion!"
+                )
+            if final_sha not in extracted_by_sha or rechecked_safe.read_bytes() != extracted_by_sha[final_sha]:
+                raise ValueError(
+                    f"ABORTED DELETION AT FINAL CHECK: '{rel_path}' bytes mismatch embedded HTML payload!"
+                )
+
+            f_entry["status"] = "DELETING"
+            _save_journal(j_path, journal)
+
+            rechecked_safe.unlink()
+
+            f_entry["status"] = "DELETED"
+            f_entry["deleted_at"] = datetime.now().isoformat(timespec="seconds")
+            f_entry["error"] = None
+            _save_journal(j_path, journal)
+            deleted_this_run += 1
+
+            if active_session is not None:
+                active_session.record_deleted_raw_file(rel_path)
+
+            if (
+                simulate_interrupt_after_count is not None
+                and deleted_this_run >= simulate_interrupt_after_count
+            ):
+                raise InterruptedError(
+                    f"Simulated power loss after deleting {deleted_this_run} file(s)."
+                )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            f_entry["error"] = str(exc)
+            journal["stage"] = "HALTED_ANOMALY"
+            _save_journal(j_path, journal)
+            raise
+
+
 def delete_approved_raw_evidence(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -546,7 +725,6 @@ def delete_approved_raw_evidence(
         j_path = cleanup_journal_path(paths, norm_tx, acc_up, approval_id)
         resuming_existing = j_path.exists()
 
-        # Block starting/running evidence cleanup if unrelated prior interruptions remain unresolved!
         ignore_cps: set[Path] = set()
         if active_session is not None:
             ignore_cps.add(active_session.checkpoint_path)
@@ -566,37 +744,12 @@ def delete_approved_raw_evidence(
             ignore_cleanup_journal_paths=({j_path} if resuming_existing else None),
         )
 
-        # Check if already cleanly completed earlier (idempotent retry!)
         try:
             approval = load_deletion_approval(paths, approval_id, allow_consumed=resuming_existing)
         except PermissionError:
-            # Check whether this exact approval was already fully recorded in transaction JSON (idempotent!)
-            appr_consumed = load_deletion_approval(paths, approval_id, allow_consumed=True)
-            if appr_consumed.get("used"):
-                canonical_tx, year, wb_path, ev_dir = _locate_canonical_tx_for_cleanup(
-                    paths, registry, norm_tx, acc_up
-                )
-                jp = find_json_for_tx_id(ev_dir, canonical_tx.transaction_id)
-                if jp and jp.exists():
-                    jtx = read_transaction_json(jp)
-                    if jtx.owner_approval.get("raw_deletion_approval_id") == approval_id:
-                        all_gone = all(
-                            not (paths.root / Path(rp)).exists()
-                            for rp in (appr_consumed.get("raw_file_hashes") or {})
-                        )
-                        if all_gone:
-                            return {
-                                "ok": True,
-                                "already_completed": True,
-                                "transaction_id": norm_tx,
-                                "account_id": acc_up,
-                                "approval_id": approval_id,
-                                "deleted_raw_files": list(
-                                    jtx.owner_approval.get("deleted_raw_files") or []
-                                ),
-                                "html_proof_verified": appr_consumed["html_proof_relative_path"],
-                                "deleted_at": jtx.owner_approval.get("raw_deleted_at"),
-                            }
+            done_res = _check_already_completed_cleanup(paths, registry, norm_tx, acc_up, approval_id)
+            if done_res is not None:
+                return done_res
             raise
 
         if (
@@ -612,15 +765,14 @@ def delete_approved_raw_evidence(
         if not approved_files:
             raise ValueError("Deletion approval lists zero raw files.")
 
-        # 1. Locate exact canonical Excel transaction & reconcile missing/corrupted JSON BEFORE cleanup!
         canonical_tx, year, wb_path, ev_dir = _locate_canonical_tx_for_cleanup(
             paths, registry, norm_tx, acc_up
         )
         acc = registry.get_account(acc_up)
         assert acc is not None
 
-        # 2. Verify finalized HTML proof strictly belongs to this canonical transaction & account!
         html_rel = str(approval["html_proof_relative_path"])
+        expected_html_sha = str(approval["html_proof_sha256"])
         html_abs, extracted_by_sha = _verify_canonical_html_ownership(
             paths,
             registry,
@@ -628,10 +780,9 @@ def delete_approved_raw_evidence(
             account_id=acc_up,
             year=year,
             supplied_html_rel=html_rel,
-            expected_html_sha256=str(approval["html_proof_sha256"]),
+            expected_html_sha256=expected_html_sha,
         )
 
-        # 3. Reconcile missing or corrupted JSON sidecar from canonical Excel + immutable HTML BEFORE destructive cleanup
         existing_jp = find_json_for_tx_id(ev_dir, canonical_tx.transaction_id)
         json_reconciled_before_cleanup = False
         needs_json_recon = existing_jp is None or not existing_jp.exists()
@@ -646,7 +797,6 @@ def delete_approved_raw_evidence(
             )
             json_reconciled_before_cleanup = True
 
-        # 4. Run FULL read-only integrity verification (canonical Excel, Master, JSON, HTML & hyperlinks) INSIDE LOCK!
         integrity = verify_transaction_integrity(
             paths, registry, norm_tx, check_master=check_master
         )
@@ -656,73 +806,20 @@ def delete_approved_raw_evidence(
                 f"verification: {integrity['errors']}"
             )
 
-        # 5. Load existing cleanup journal OR initialize & persist fresh journal BEFORE deleting ANY file!
-        now_iso = datetime.now().isoformat(timespec="seconds")
-        if resuming_existing:
-            journal = json.loads(j_path.read_text(encoding="utf-8"))
-            classification = inspect_cleanup_journal_state(paths, registry, j_path)
-            if not classification["can_resume_safely"]:
-                journal["stage"] = "HALTED_ANOMALY"
-                journal["last_classification"] = classification
-                _save_journal(j_path, journal)
-                raise CleanupRecoveryAnomalyError(
-                    f"ABORTED CLEANUP RESUME: {'; '.join(classification['reasons'])}",
-                    classification=classification,
-                )
-            # Upgrade any DELETING file that is confirmed already gone to DELETED
-            already_del_set = set(classification["already_deleted"])
-            for f_entry in journal["files"]:
-                if f_entry["raw_relative_path"] in already_del_set and f_entry["status"] != "DELETED":
-                    f_entry["status"] = "DELETED"
-                    f_entry["deleted_at"] = f_entry.get("deleted_at") or now_iso
-            _save_journal(j_path, journal)
-        else:
-            # First-time execution: validate EVERY target path & SHA-256 BEFORE persisting journal or deleting any file!
-            file_entries: List[Dict[str, Any]] = []
-            for rel_path, approved_sha in sorted(approved_files.items()):
-                candidate_path = paths.root / Path(rel_path)
-                safe_path = assert_safe_z_raw_target(
-                    paths, registry, candidate_path, expected_account_id=acc_up
-                )
-                current_sha = sha256_file(safe_path)
-                if current_sha != approved_sha:
-                    raise ValueError(
-                        f"ABORTED DELETION: File '{rel_path}' changed after approval! "
-                        f"(approved SHA-256 {approved_sha[:12]}... != current {current_sha[:12]}...)"
-                    )
-                if current_sha not in extracted_by_sha:
-                    raise ValueError(
-                        f"ABORTED DELETION: File '{rel_path}' bytes not found losslessly embedded inside {html_rel}."
-                    )
-                if safe_path.read_bytes() != extracted_by_sha[current_sha]:
-                    raise ValueError(
-                        f"ABORTED DELETION: Byte-for-byte comparison failed between '{rel_path}' and HTML embedded payload."
-                    )
-                file_entries.append(
-                    {
-                        "raw_relative_path": rel_path,
-                        "approved_sha256": approved_sha,
-                        "status": "PENDING",
-                        "deleted_at": None,
-                        "error": None,
-                    }
-                )
-
-            journal = {
-                "journal_id": f"CLN-{norm_tx}-{acc_up}-{approval_id}",
-                "transaction_id": norm_tx,
-                "account_id": acc_up,
-                "year": year,
-                "finalized_html_path": html_rel,
-                "finalized_html_sha256": str(approval["html_proof_sha256"]),
-                "approval_id": approval_id,
-                "approval_confirmed_at": approval.get("approved_at"),
-                "stage": "INITIALIZED",
-                "created_at": now_iso,
-                "updated_at": now_iso,
-                "files": file_entries,
-            }
-            _save_journal(j_path, journal)
+        journal = _init_or_resume_cleanup_journal(
+            paths,
+            registry,
+            j_path=j_path,
+            resuming_existing=resuming_existing,
+            norm_tx=norm_tx,
+            acc_up=acc_up,
+            year=year,
+            html_rel=html_rel,
+            approval=approval,
+            approval_id=approval_id,
+            approved_files=approved_files,
+            extracted_by_sha=extracted_by_sha,
+        )
 
         if active_session is not None:
             active_session.update_stage("DELETING_RAW")
@@ -730,75 +827,20 @@ def delete_approved_raw_evidence(
         journal["stage"] = "DELETING"
         _save_journal(j_path, journal)
 
-        deleted_this_run = 0
-        for f_entry in journal["files"]:
-            if f_entry["status"] == "DELETED":
-                if active_session is not None:
-                    active_session.record_deleted_raw_file(f_entry["raw_relative_path"])
-                continue
+        _execute_journaled_unlinks(
+            paths,
+            registry,
+            j_path=j_path,
+            journal=journal,
+            acc_up=acc_up,
+            html_abs=html_abs,
+            expected_html_sha=expected_html_sha,
+            extracted_by_sha=extracted_by_sha,
+            active_session=active_session,
+            simulate_interrupt_after_count=simulate_interrupt_after_count,
+            on_before_unlink=on_before_unlink,
+        )
 
-            rel_path = str(f_entry["raw_relative_path"])
-            expected_sha = str(f_entry["approved_sha256"])
-            candidate_path = paths.root / Path(rel_path)
-
-            # Re-verify HTML proof unchanged right before EACH individual file deletion!
-            if not html_abs.exists() or sha256_file(html_abs) != str(approval["html_proof_sha256"]):
-                journal["stage"] = "HALTED_ANOMALY"
-                f_entry["error"] = "Finalized HTML proof changed or disappeared mid-cleanup."
-                _save_journal(j_path, journal)
-                raise CleanupRecoveryAnomalyError(
-                    "ABORTED DELETION: Finalized HTML proof changed during cleanup!",
-                    classification=inspect_cleanup_journal_state(paths, registry, j_path),
-                )
-
-            if on_before_unlink is not None:
-                on_before_unlink(rel_path, candidate_path)
-
-            # Step 13: Re-check safe path, symlink/junction guard, & SHA-256 IMMEDIATELY before unlink()!
-            try:
-                rechecked_safe = assert_safe_z_raw_target(
-                    paths, registry, candidate_path, expected_account_id=acc_up
-                )
-                final_sha = sha256_file(rechecked_safe)
-                if final_sha != expected_sha:
-                    raise ValueError(
-                        f"ABORTED DELETION AT FINAL CHECK: '{rel_path}' modified immediately prior to deletion!"
-                    )
-                if final_sha not in extracted_by_sha or rechecked_safe.read_bytes() != extracted_by_sha[final_sha]:
-                    raise ValueError(
-                        f"ABORTED DELETION AT FINAL CHECK: '{rel_path}' bytes mismatch embedded HTML payload!"
-                    )
-
-                f_entry["status"] = "DELETING"
-                _save_journal(j_path, journal)
-
-                rechecked_safe.unlink()
-
-                f_entry["status"] = "DELETED"
-                f_entry["deleted_at"] = datetime.now().isoformat(timespec="seconds")
-                f_entry["error"] = None
-                _save_journal(j_path, journal)
-                deleted_this_run += 1
-
-                if active_session is not None:
-                    active_session.record_deleted_raw_file(rel_path)
-
-                if (
-                    simulate_interrupt_after_count is not None
-                    and deleted_this_run >= simulate_interrupt_after_count
-                ):
-                    raise InterruptedError(
-                        f"Simulated power loss after deleting {deleted_this_run} file(s)."
-                    )
-            except InterruptedError:
-                raise
-            except Exception as exc:
-                f_entry["error"] = str(exc)
-                journal["stage"] = "HALTED_ANOMALY"
-                _save_journal(j_path, journal)
-                raise
-
-        # 6. Record complete deletion audit persistently in transaction JSON (Excel & HTML stay untouched!)
         journal["stage"] = "RECORDING_JSON"
         _save_journal(j_path, journal)
 
@@ -832,7 +874,6 @@ def delete_approved_raw_evidence(
         merged_tx.owner_approval["deleted_raw_audit"] = per_file_audit
         write_transaction_json(ev_dir, merged_tx)
 
-        # 7. Final post-cleanup read-only verification BEFORE marking approval consumed & clearing journal!
         journal["stage"] = "VERIFYING"
         _save_journal(j_path, journal)
 
@@ -846,7 +887,7 @@ def delete_approved_raw_evidence(
             raise RuntimeError(
                 f"Post-cleanup verification failed (journal & approval preserved): {post_verify['errors']}"
             )
-        if sha256_file(html_abs) != str(approval["html_proof_sha256"]):
+        if sha256_file(html_abs) != expected_html_sha:
             journal["stage"] = "HALTED_ANOMALY"
             _save_journal(j_path, journal)
             raise RuntimeError("Finalized HTML proof hash changed during cleanup verification!")
@@ -867,7 +908,7 @@ def delete_approved_raw_evidence(
             "deleted_raw_files": all_deleted_paths,
             "deleted_raw_audit": per_file_audit,
             "html_proof_verified": html_rel,
-            "html_proof_sha256": str(approval["html_proof_sha256"]),
+            "html_proof_sha256": expected_html_sha,
             "deleted_at": completed_iso,
         }
 
