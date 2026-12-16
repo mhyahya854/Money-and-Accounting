@@ -36,9 +36,37 @@ def format_canonical_tx_id(number: int) -> str:
 def parse_canonical_tx_number(tx_id: str) -> Optional[int]:
     """Return integer canonical ID if `tx_id` is canonical numeric, else None."""
     text = str(tx_id).strip()
-    if re.fullmatch(r"\d{2,}", text):
-        return int(text)
+    if re.fullmatch(r"\d+", text):
+        num = int(text)
+        return num if num >= 1 else None
     return None
+
+
+def normalize_tx_id(tx_id: str) -> str:
+    """Normalize a transaction ID (canonical numeric IDs become zero-padded `01`, `02`, ...)."""
+    text = str(tx_id).strip()
+    num = parse_canonical_tx_number(text)
+    if num is not None:
+        return format_canonical_tx_id(num)
+    return text
+
+
+def tx_ids_equivalent(a: str, b: str) -> bool:
+    """Compare two transaction IDs using canonical numeric identity when numeric."""
+    sa = str(a or "").strip()
+    sb = str(b or "").strip()
+    if not sa or not sb:
+        return False
+    na = parse_canonical_tx_number(sa)
+    nb = parse_canonical_tx_number(sb)
+    if na is not None and nb is not None:
+        return na == nb
+    return sa.upper() == sb.upper()
+
+
+def is_retired_reservation_status(status: str) -> bool:
+    """Return True if a reservation status marks the transaction ID permanently retired."""
+    return "RETIRED" in str(status or "").strip().upper()
 
 
 def is_canonical_date(tx_date: date) -> bool:

@@ -69,6 +69,7 @@ from accounting_core.html_proof import sha256_file  # noqa: E402
 from accounting_core.json_records import atomic_write_text  # noqa: E402
 from accounting_core.numbering import (  # noqa: E402
     build_evidence_filename,
+    is_retired_reservation_status,
     is_standardized_evidence_filename,
     parse_evidence_filename,
 )
@@ -247,10 +248,70 @@ def process_raw_folders(
                     )
                     continue
 
-                # Already standardized reserved filename -> load cached metadata & keep available for late-arrival grouping
+                # Already standardized filename -> verify reservation is active & owned by this account!
                 if is_standardized_evidence_filename(fpath.name):
                     pf = parse_evidence_filename(fpath.name)
                     cached_entry = metadata.get("files", {}).get(fpath.name) or {}
+                    preserved_orig_name = cached_entry.get("original_filename") or fpath.name
+                    res_rec = registry.get_reservation(pf["tx_id"]) if pf else None
+
+                    if res_rec is not None and is_retired_reservation_status(res_rec["status"]):
+                        # Retired ID must NEVER be reactivated! Re-run OCR / re-assign fresh ID cleanly,
+                        # preserving the original incoming filename.
+                        ocr_res = ocr.run_ppocr(fpath)
+                        if not ocr_res.success:
+                            summary["pending_verification"].append(
+                                {
+                                    "account_id": acc.account_id,
+                                    "account": acc.display_name,
+                                    "filename": fpath.name,
+                                    "reason": (
+                                        f"Filename carries retired Transaction ID '{pf['tx_id']}' "
+                                        f"({res_rec['status']}) and OCR failed during reprocessing: {ocr_res.error}"
+                                    ),
+                                }
+                            )
+                            continue
+                        parsed = parse_evidence_text(ocr_res)
+                        if parsed.local_date is None and pf:
+                            parsed.local_date = date.fromisoformat(pf["date"])
+                        if parsed.local_time is None and pf:
+                            t_s = pf["time"]
+                            parsed.local_time = time(int(t_s[0:2]), int(t_s[2:4]), int(t_s[4:6]))
+                        if not parsed.evidence_type and pf:
+                            parsed.evidence_type = pf["ev_type"]
+                        candidates.append(
+                            RawEvidenceCandidate(
+                                file_path=fpath,
+                                sha256=f_sha,
+                                ocr_result=ocr_res,
+                                parsed=parsed,
+                                evidence_type=parsed.evidence_type or (pf["ev_type"] if pf else "AdditionalProof"),
+                                reserved_tx_id=None,
+                                standardized_info=None,
+                                original_filename=preserved_orig_name,
+                                status="ready",
+                                ignore_standardized_filename=True,
+                            )
+                        )
+                        continue
+
+                    ok_res, res_reason = (
+                        registry.validate_attached_reservation(pf["tx_id"], acc.account_id)
+                        if pf
+                        else (False, "Malformed standardized filename")
+                    )
+                    if not ok_res:
+                        summary["pending_verification"].append(
+                            {
+                                "account_id": acc.account_id,
+                                "account": acc.display_name,
+                                "filename": fpath.name,
+                                "reason": f"Invalid standardized reservation in Z-Raw: {res_reason}",
+                            }
+                        )
+                        continue
+
                     cached_parsed_dict = cached_entry.get("parsed") or {}
                     parsed_stub = ParsedEvidenceInfo(
                         evidence_type=pf["ev_type"] if pf else cached_parsed_dict.get("evidence_type"),
@@ -269,7 +330,7 @@ def process_raw_folders(
                             sha256=f_sha,
                             parsed=parsed_stub,
                             standardized_info=pf,
-                            original_filename=cached_entry.get("original_filename") or fpath.name,
+                            original_filename=preserved_orig_name,
                             status="reserved",
                         )
                     )
@@ -419,8 +480,21 @@ def process_raw_folders(
                 if not unrenamed:
                     continue
 
-                # Determine Tx ID: reuse group's existing reserved ID if late-arriving evidence matched it!
+                # Determine Tx ID: reuse group's existing reserved ID ONLY if active & owned by this account!
                 if grp.reserved_tx_id:
+                    ok_res, res_reason = registry.validate_attached_reservation(
+                        grp.reserved_tx_id, acc.account_id
+                    )
+                    if not ok_res:
+                        summary["pending_verification"].append(
+                            {
+                                "account_id": acc.account_id,
+                                "account": acc.display_name,
+                                "filename": ", ".join(c.file_path.name for c in unrenamed),
+                                "reason": f"Cannot attach evidence to Tx '{grp.reserved_tx_id}': {res_reason}",
+                            }
+                        )
+                        continue
                     tx_id = grp.reserved_tx_id
                     # Find representative date/time & max existing sequence from already-named files in group
                     existing_std = [c for c in grp.candidates if c.standardized_info]
@@ -437,17 +511,35 @@ def process_raw_folders(
                     group_fp = hashlib.sha256(
                         f"{acc.account_id}:{group_fp_src}".encode("utf-8")
                     ).hexdigest()[:32]
-                    orig_names = [c.file_path.name for c in grp.candidates]
+                    orig_names = [c.original_filename or c.file_path.name for c in grp.candidates]
                     if dry_run:
                         tx_id = "PREVIEW"
                     else:
-                        tx_id = registry.reserve_transaction_number(
-                            account_id=acc.account_id,
-                            source_fingerprint=group_fp,
-                            local_date_str=tx_date.isoformat(),
-                            local_time_str=tx_time.strftime("%H:%M:%S"),
-                            original_filenames=orig_names,
-                        )
+                        try:
+                            tx_id = registry.reserve_transaction_number(
+                                account_id=acc.account_id,
+                                source_fingerprint=group_fp,
+                                local_date_str=tx_date.isoformat(),
+                                local_time_str=tx_time.strftime("%H:%M:%S"),
+                                original_filenames=orig_names,
+                            )
+                        except (ValueError, PermissionError) as exc:
+                            summary["errors"].append(
+                                {
+                                    "account_id": acc.account_id,
+                                    "filename": ", ".join(c.file_path.name for c in unrenamed),
+                                    "error": str(exc),
+                                }
+                            )
+                            summary["pending_verification"].append(
+                                {
+                                    "account_id": acc.account_id,
+                                    "account": acc.display_name,
+                                    "filename": ", ".join(c.file_path.name for c in unrenamed),
+                                    "reason": str(exc),
+                                }
+                            )
+                            continue
                     next_seq = 1
 
                 # Write atomic rename checkpoint before mutating filenames (Audit #8)
@@ -496,8 +588,11 @@ def process_raw_folders(
                             continue
                         src_path.rename(dest_path)
 
+                    orig_incoming_name = cand.original_filename or src_path.name
+                    if not dry_run and src_path.name != new_name and src_path.name in metadata["files"]:
+                        metadata["files"].pop(src_path.name, None)
                     metadata["files"][new_name] = {
-                        "original_filename": src_path.name,
+                        "original_filename": orig_incoming_name,
                         "standardized_filename": new_name,
                         "transaction_id": tx_id,
                         "sequence": next_seq - 1,
@@ -518,7 +613,7 @@ def process_raw_folders(
                         "transaction_id": tx_id,
                         "sequence": next_seq - 1,
                         "evidence_type": ev_type,
-                        "original_filename": src_path.name,
+                        "original_filename": orig_incoming_name,
                         "new_filename": new_name,
                         "sha256": cand.sha256,
                         "grouping_basis": grp.grouping_basis,

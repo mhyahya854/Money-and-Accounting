@@ -43,17 +43,22 @@ class RawEvidenceCandidate:
     already_committed_ref: Optional[str] = None
     status: str = "unclassified"  # ready, reserved, ambiguous, bank_statement, already_committed, pending, unrelated
     pending_reason: Optional[str] = None
+    ignore_standardized_filename: bool = False
 
     def __post_init__(self) -> None:
         if not self.original_filename:
             self.original_filename = self.file_path.name
-        if self.standardized_info is None:
-            self.standardized_info = parse_evidence_filename(self.file_path.name)
-        if self.standardized_info:
-            self.reserved_tx_id = self.standardized_info["tx_id"]
-            if not self.evidence_type:
-                self.evidence_type = self.standardized_info["ev_type"]
-        elif self.parsed and not self.evidence_type:
+        if self.ignore_standardized_filename:
+            self.standardized_info = None
+            self.reserved_tx_id = None
+        else:
+            if self.standardized_info is None:
+                self.standardized_info = parse_evidence_filename(self.file_path.name)
+            if self.standardized_info:
+                self.reserved_tx_id = self.standardized_info["tx_id"]
+                if not self.evidence_type:
+                    self.evidence_type = self.standardized_info["ev_type"]
+        if self.parsed and not self.evidence_type:
             self.evidence_type = self.parsed.evidence_type
 
     @property

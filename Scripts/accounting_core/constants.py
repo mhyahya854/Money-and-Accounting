@@ -7,6 +7,33 @@ from datetime import date
 CANONICAL_START_DATE = date(2026, 12, 21)
 SCHEMA_VERSION = "1.0.0"
 
+# Transaction types representing movements between two of the owner's own accounts.
+# Counterparty leg is MANDATORY and both legs share the exact same Transaction ID.
+TRANSFER_TRANSACTION_TYPES = frozenset(
+    {
+        "internal_transfer",
+        "cash_withdrawal",
+        "cash_deposit",
+        "currency_exchange",
+    }
+)
+
+SAME_CURRENCY_TRANSFER_TYPES = frozenset(
+    {
+        "internal_transfer",
+        "cash_withdrawal",
+        "cash_deposit",
+    }
+)
+
+RETIRED_RESERVATION_STATUSES = frozenset(
+    {
+        "CANCELLED_ID_RETIRED",
+        "ROLLED_BACK_ID_RETIRED",
+        "RETIRED",
+    }
+)
+
 SUPPORTED_IMAGE_EXTENSIONS = {
     ".jpg",
     ".jpeg",
