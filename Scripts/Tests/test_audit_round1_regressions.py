@@ -150,14 +150,24 @@ def sandbox(tmp_path: Path) -> Tuple[ProjectPaths, AccountRegistry, CategoryCata
 
 
 def _commit(paths, reg, cat, payload, *, deletion_approval_id=None, simulate_interrupt=None):
-    tx, evs, cp_tx, settles, opts = tx_module.build_transaction_from_payload(paths, reg, payload)
+    prop = tx_module.prepare_commit_proposal_from_payload(
+        paths, reg, cat, payload, operator_mode="script"
+    )
+    digest8 = prop["payload_sha256"][:8].upper()
+    appr = record_owner_commit_approval(
+        paths,
+        prop["proposal_id"],
+        owner_confirmation_text=f"APPROVE {digest8}",
+        interactive_confirmed=True,
+    )
+    tx, evs, cp_tx, settles, opts = tx_module.build_transaction_from_payload(paths, reg, prop["payload"])
     return commit_transaction(
         paths,
         reg,
         cat,
         tx,
         evs,
-        commit_approved=True,
+        commit_approval_id=appr["approval_id"],
         deletion_approval_id=deletion_approval_id,
         counterparty_tx=cp_tx,
         settlement_targets=settles,
@@ -980,27 +990,38 @@ def test_audit14_scripted_interactive_cli_batch_ocr_and_manual_unknown_tax(sandb
         # --- Group 1 (ALPHA GROCER, 20.00 MYR, OCR pre-populated!) ---
         "1",  # Outgoing
         "1",  # Purchase
+        "1",  # Shared payment check -> [1] I paid for myself only
         "",   # Accept OCR Date 2026-12-26
         "",   # Accept OCR Time 10:00:00
         "Malaysia",  # Country
+        "",   # Local Timezone (blank)
+        "",   # Local UTC Offset (blank)
+        "",   # Bank Timestamp (blank)
+        "",   # Bank Timezone (blank)
+        "",   # GPS Coordinates (blank)
+        "",   # Location Name (blank)
         "",   # Accept OCR Title
         "",   # Accept Summary
         "25 Dec 2026 - 25 Jan 2027",  # Income cycle (required — no default!)
+        "500.00",  # Opening balance (required — no default!)
+        "n",  # Foreign currency purchase? No
         "1", "4",  # Category Basic Needs (1), Subcategory Rice (4) for auto-extracted item 1!
         "", "", "", "",  # Accept OCR receipt sub/tax/total & blank bank deduction
         "",   # Accept verified total 20.00
-        "500.00",  # Opening balance (required — no default!)
         "1",  # Stage 6 -> Continue
         "__AUTO_APPROVE__",  # Genuine interactive APPROVE <code8>
         "",   # Stage 10 -> Press Enter to RETAIN raw file
         # --- Group 2 (BETA BAKERY, 10.00 MYR, OCR pre-populated!) ---
         "1",  # Outgoing
         "1",  # Purchase
+        "1",  # Shared payment check -> [1] I paid for myself only
         "",   # Accept OCR Date
         "",   # Accept OCR Time
         "Malaysia",
-        "", "",
+        "", "", "", "", "", "",  # TZ, UTC offset, bank TS/TZ, GPS, location name
+        "", "",  # Title, Summary
         "25 Dec 2026 - 25 Jan 2027",
+        "n",  # Foreign currency purchase? No
         "1", "1",  # Basic Needs / Groceries for auto-extracted Bread Loaf
         "", "", "", "",
         "",

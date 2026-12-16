@@ -149,8 +149,18 @@ def _commit_payload(
     approve_delete_raw: bool = False,
     simulate_interrupt: str | None = None,
 ) -> Dict:
+    prop = tx_module.prepare_commit_proposal_from_payload(
+        paths, registry, catalog, payload, operator_mode="script"
+    )
+    digest8 = prop["payload_sha256"][:8].upper()
+    appr = record_owner_commit_approval(
+        paths,
+        prop["proposal_id"],
+        owner_confirmation_text=f"APPROVE {digest8}",
+        interactive_confirmed=True,
+    )
     tx, ev_pairs, cp_tx, settlements, opts = tx_module.build_transaction_from_payload(
-        paths, registry, payload
+        paths, registry, prop["payload"]
     )
     res = commit_transaction(
         paths=paths,
@@ -158,7 +168,7 @@ def _commit_payload(
         catalog=catalog,
         tx=tx,
         source_evidence_files=ev_pairs,
-        commit_approved=True,
+        commit_approval_id=appr["approval_id"],
         counterparty_tx=cp_tx,
         settlement_targets=settlements,
         opening_balance_if_uninitialized=opts["opening_balance"],
