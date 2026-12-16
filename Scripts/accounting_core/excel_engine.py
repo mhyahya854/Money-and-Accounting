@@ -12,9 +12,12 @@ Implements Sections 17–23 + Audit Round 1 Corrections (#2, #4, #8, #11, #12):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import tempfile
+import zipfile
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -85,23 +88,71 @@ REP_TX_RE = re.compile(r"Tx\s+([A-Za-z0-9\-]+)")
 OB_AMT_RE = re.compile(r"([0-9,]+\.\d{2})\s+([A-Z]{3,5})")
 
 
+_DETERMINISTIC_XLSX_DT = datetime(2026, 12, 21, 0, 0, 0)
+_DETERMINISTIC_ZIP_DT = (2026, 12, 21, 0, 0, 0)
+
+
+def _normalize_xlsx_zip_deterministically(src_xlsx: Path, dst_xlsx: Path) -> None:
+    """Rewrite `.xlsx` ZIP entries with deterministic sorted order & fixed timestamps so identical
+    financial workbooks produce deterministic output without incidental ZIP/clock variance.
+    """
+    with zipfile.ZipFile(src_xlsx, "r") as zin:
+        entries = sorted(zin.infolist(), key=lambda info: info.filename)
+        with zipfile.ZipFile(dst_xlsx, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in entries:
+                raw = zin.read(info.filename)
+                if info.filename == "docProps/core.xml":
+                    try:
+                        xml_txt = raw.decode("utf-8")
+                        xml_txt = re.sub(
+                            r"(<dcterms:(?:created|modified)[^>]*>)[^<]*(</dcterms:(?:created|modified)>)",
+                            r"\g<1>2026-12-21T00:00:00Z\g<2>",
+                            xml_txt,
+                        )
+                        raw = xml_txt.encode("utf-8")
+                    except Exception:
+                        pass
+                zi = zipfile.ZipInfo(filename=info.filename, date_time=_DETERMINISTIC_ZIP_DT)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o644 << 16
+                zout.writestr(zi, raw)
+
+
 def atomic_save_workbook(wb: openpyxl.Workbook, target_path: Path) -> None:
-    """Save an OpenPyXL workbook atomically via sibling temp file + `os.replace()`."""
+    """Save an OpenPyXL workbook deterministically & atomically via sibling temp file + `os.replace()`."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
+    # Normalize volatile workbook timestamps so regenerated workbooks stay deterministic
+    try:
+        wb.properties.creator = "Money and Accounting"
+        wb.properties.lastModifiedBy = "Money and Accounting"
+        wb.properties.created = _DETERMINISTIC_XLSX_DT
+        wb.properties.modified = _DETERMINISTIC_XLSX_DT
+    except Exception:
+        pass
+
+    fd1, raw_tmp = tempfile.mkstemp(
+        prefix=f".{target_path.stem}_raw_", suffix=".tmp.xlsx", dir=str(target_path.parent)
+    )
+    os.close(fd1)
+    fd2, norm_tmp = tempfile.mkstemp(
         prefix=f".{target_path.stem}_", suffix=".tmp.xlsx", dir=str(target_path.parent)
     )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
+    os.close(fd2)
+    raw_path = Path(raw_tmp)
+    tmp_path = Path(norm_tmp)
     try:
-        wb.save(tmp_path)
+        wb.save(raw_path)
+        _normalize_xlsx_zip_deterministically(raw_path, tmp_path)
+        raw_path.unlink(missing_ok=True)
         os.replace(str(tmp_path), str(target_path))
     except PermissionError as exc:
+        raw_path.unlink(missing_ok=True)
         tmp_path.unlink(missing_ok=True)
         raise PermissionError(
             f"Cannot save workbook (file locked or open in another app?): {target_path}"
         ) from exc
     except Exception:
+        raw_path.unlink(missing_ok=True)
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -1116,6 +1167,12 @@ def append_transaction_to_sheet(
         j_parts.append(f"tz={tx.local_timezone}")
     if tx.utc_offset:
         j_parts.append(f"utc={tx.utc_offset}")
+    if tx.bank_timestamp:
+        j_parts.append(f"bank_ts={tx.bank_timestamp}")
+    if tx.bank_timezone:
+        j_parts.append(f"bank_tz={tx.bank_timezone}")
+    if tx.owner_approval and tx.owner_approval.get("commit_approval_id"):
+        j_parts.append(f"appr={tx.owner_approval['commit_approval_id']}")
     ws.cell(mr, 10, " ; ".join(j_parts))
 
     for cc in range(2, 11):
@@ -1514,6 +1571,29 @@ def parse_canonical_workbook(
     Works completely independently of JSON sidecars — including manually hand-authored
     canonical Excel transactions with or without a `META` row.
     """
+    # Fast read-only pre-check: skip heavy XML stylesheet parsing on blank/empty workbooks
+    has_tx_blocks = False
+    has_formula_or_err = False
+    ro_wb = openpyxl.load_workbook(workbook_path, data_only=False, read_only=True)
+    try:
+        for sn in ro_wb.sheetnames:
+            rws = ro_wb[sn]
+            for r_vals in rws.iter_rows(min_row=1, max_col=10, values_only=True):
+                b_val = r_vals[1] if len(r_vals) > 1 else None
+                if isinstance(b_val, str) and b_val.strip().startswith("TRANSACTION "):
+                    has_tx_blocks = True
+                    break
+                for v in r_vals:
+                    if isinstance(v, str) and (v.startswith("=") or v.strip().startswith("#")):
+                        has_formula_or_err = True
+            if has_tx_blocks:
+                break
+    finally:
+        ro_wb.close()
+
+    if not has_tx_blocks and not has_formula_or_err:
+        return [], FormulaValidationResult(ok=True, formula_count=0)
+
     wb = openpyxl.load_workbook(workbook_path, data_only=False)
     evaluator = WorkbookFormulaEvaluator(wb)
     formula_res = evaluator.evaluate_all()
@@ -1673,6 +1753,9 @@ def parse_canonical_workbook(
             cp_ccy: Optional[str] = None
             local_tz: Optional[str] = None
             utc_off: Optional[str] = None
+            bank_ts: Optional[str] = None
+            bank_tz: Optional[str] = None
+            meta_appr_id: Optional[str] = None
 
             # Parse heading meta badge if no META row exists (e.g. manually entered transaction)
             title_badge = str(ws.cell(r_title, 8).value or "")
@@ -1751,6 +1834,12 @@ def parse_canonical_workbook(
                         local_tz = p[3:].strip() or None
                     elif p.startswith("utc="):
                         utc_off = p[4:].strip() or None
+                    elif p.startswith("bank_ts="):
+                        bank_ts = p[8:].strip() or None
+                    elif p.startswith("bank_tz="):
+                        bank_tz = p[8:].strip() or None
+                    elif p.startswith("appr="):
+                        meta_appr_id = p[5:].strip() or None
 
             # Parse all obligation blocks (`OB-...`) and their `↳ Tx ...` settlement sub-rows!
             obligations: List[ObligationRecord] = []
@@ -1853,6 +1942,8 @@ def parse_canonical_workbook(
                 balance_after=bal_after,
                 local_timezone=local_tz,
                 utc_offset=utc_off,
+                bank_timestamp=bank_ts,
+                bank_timezone=bank_tz,
                 gps_coordinates=gps,
                 location_name=loc_name,
                 merchant=merchant,
@@ -1875,6 +1966,7 @@ def parse_canonical_workbook(
                 obligations=obligations,
                 evidence=_parse_proof_labels_to_evidence(proof_text, proof_link),
                 html_proof_relative_path=proof_rel_from_root,
+                owner_approval=({"commit_approval_id": meta_appr_id} if meta_appr_id else {}),
                 is_canonical=local_dt >= CANONICAL_START_DATE,
             )
             records.append(tx)
@@ -1974,3 +2066,468 @@ def read_canonical_workbook_summary(workbook_path: Path) -> Dict[str, Any]:
         },
         "sheets": sheets_out,
     }
+
+
+def _extract_currency_from_num_format(num_fmt: Optional[str]) -> str:
+    if not num_fmt:
+        return ""
+    m = re.search(r'"([A-Z]{3,5})"', str(num_fmt))
+    return m.group(1).upper() if m else ""
+
+
+def parse_master_workbook(
+    master_path: Path,
+    project_root: Optional[Path] = None,
+) -> Tuple[List[Dict[str, Any]], FormulaValidationResult]:
+    """Read-only full financial parser for Master workbooks (handles mixed accounts & currencies)."""
+    wb = openpyxl.load_workbook(master_path, data_only=False)
+    evaluator = WorkbookFormulaEvaluator(wb)
+    formula_res = evaluator.evaluate_all()
+
+    records: List[Dict[str, Any]] = []
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        blocks = find_transaction_blocks(ws)
+        if not blocks:
+            continue
+        cycle_heading = str(ws["B2"].value or "").strip()
+        if not cycle_heading or "Uninitialized" in cycle_heading:
+            cycle_heading = sheet_name
+
+        for blk in blocks:
+            tx_id = blk["tx_id"]
+            r_title = blk["start_row"]
+            r_before = blk["bal_before_row"]
+            r_after = blk["bal_after_row"]
+            r_hdr = blk["header_row"]
+            end_r = blk["end_row"]
+
+            currency = _extract_currency_from_num_format(ws.cell(r_title, 7).number_format)
+            verified_raw = evaluator.get_cell_value(sheet_name, f"G{r_title}")
+            bal_before_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
+            bal_after_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
+            verified_total = quantize_money(verified_raw if verified_raw is not None else ZERO)
+            bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO)
+            bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before)
+            flow_direction = _infer_flow_from_formula(ws.cell(r_after, 8).value)
+
+            items: List[Dict[str, Any]] = []
+            total_row: Optional[int] = None
+            rr = r_hdr + 1
+            while rr <= end_r:
+                b_val = str(ws.cell(rr, 2).value or "").strip()
+                if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
+                    break
+                if b_val == tx_id:
+                    total_row = rr
+                    break
+                if ITEM_ID_RE.match(b_val):
+                    r1, r2, r3 = rr, rr + 1, rr + 2
+                    final_v = evaluator.get_cell_value(sheet_name, f"G{r1}")
+                    pre_v = evaluator.get_cell_value(sheet_name, f"G{r2}")
+                    tax_v = evaluator.get_cell_value(sheet_name, f"G{r3}")
+                    run_bal_v = evaluator.get_cell_value(sheet_name, f"H{r1}")
+                    item_link = ws.cell(r1, 10).hyperlink.target if ws.cell(r1, 10).hyperlink else None
+                    items.append(
+                        {
+                            "item_id": b_val,
+                            "description": str(ws.cell(r1, 6).value or "").strip(),
+                            "category": str(ws.cell(r1, 5).value or "").strip(),
+                            "subcategory": str(ws.cell(r2, 5).value or "").strip(),
+                            "pre_tax_price": str(quantize_money(pre_v)) if pre_v is not None else None,
+                            "tax_amount": str(quantize_money(tax_v)) if tax_v is not None else None,
+                            "final_price": str(quantize_money(final_v if final_v is not None else ZERO)),
+                            "running_balance": str(quantize_money(run_bal_v)) if run_bal_v is not None else None,
+                            "proof_hyperlink": item_link,
+                        }
+                    )
+                    rr += 3
+                    continue
+                rr += 1
+
+            anchor_r = total_row if total_row is not None else (r_hdr + 1)
+            local_dt = _coerce_excel_date(ws.cell(anchor_r, 3).value)
+            local_tm = _coerce_excel_time(ws.cell(anchor_r + 1, 3).value)
+            country = str(ws.cell(anchor_r + 2, 3).value or "").strip()
+            acc_display = str(ws.cell(anchor_r, 4).value or ws.cell(r_before, 9).value or "").strip()
+            primary_cat = str(ws.cell(anchor_r, 5).value or "").strip()
+            primary_sub = str(ws.cell(anchor_r + 1, 5).value or "").strip()
+            summary_desc = str(ws.cell(anchor_r, 6).value or "").strip()
+            tot_final = evaluator.get_cell_value(sheet_name, f"G{anchor_r}") if total_row else None
+            tot_bal = evaluator.get_cell_value(sheet_name, f"H{anchor_r}") if total_row else None
+
+            proof_cell = ws.cell(anchor_r, 10)
+            proof_text = str(proof_cell.value or "").strip()
+            proof_link = proof_cell.hyperlink.target if proof_cell.hyperlink else None
+            proof_rel_root: Optional[str] = None
+            if proof_link and project_root is not None:
+                try:
+                    resolved = (master_path.parent / proof_link).resolve()
+                    proof_rel_root = Path(os.path.relpath(resolved, project_root.resolve())).as_posix()
+                except Exception:
+                    proof_rel_root = proof_link
+
+            tx_type = ""
+            related_ids: List[str] = []
+            cp_acc_id: Optional[str] = None
+            cp_amt: Optional[str] = None
+            cp_ccy: Optional[str] = None
+            if blk.get("meta_row") is not None:
+                mr = blk["meta_row"]
+                c_val = str(ws.cell(mr, 3).value or "")
+                if c_val.startswith("type:"):
+                    tx_type = c_val[5:].strip()
+                d_val = str(ws.cell(mr, 4).value or "")
+                if d_val.startswith("flow:"):
+                    flow_direction = d_val[5:].strip()
+                e_val = str(ws.cell(mr, 5).value or "")
+                if e_val.startswith("related:"):
+                    related_ids = [x.strip() for x in e_val[8:].split(",") if x.strip()]
+                j_val = str(ws.cell(mr, 10).value or "")
+                for seg in j_val.split(";"):
+                    s = seg.strip()
+                    if s.startswith("cp="):
+                        parts = s[3:].split("|")
+                        if len(parts) >= 1 and parts[0]:
+                            cp_acc_id = parts[0]
+                        if len(parts) >= 3 and parts[2]:
+                            cp_amt = str(quantize_money(parts[2]))
+                        if len(parts) >= 4 and parts[3]:
+                            cp_ccy = parts[3]
+
+            obligations: List[Dict[str, Any]] = []
+            for ob_id, ob_r in blk["obligation_rows"]:
+                c_raw = str(ws.cell(ob_r, 3).value or "").strip()
+                ob_type = "receivable_shared"
+                counterparty = c_raw
+                m_type = re.match(r"^(.*)\s+\[([a-z_]+)\]$", c_raw)
+                if m_type:
+                    counterparty = m_type.group(1).strip()
+                    ob_type = m_type.group(2).strip()
+                status = str(ws.cell(ob_r, 4).value or "").strip()
+                orig_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{ob_r}") or ZERO)
+                rem_v = quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}") or ZERO)
+                set_v = quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}") or ZERO)
+                settlements_list: List[Dict[str, str]] = []
+                sr = ob_r + 1
+                while sr <= end_r:
+                    sb = str(ws.cell(sr, 2).value or "").strip()
+                    if not sb.startswith("↳"):
+                        break
+                    m_stx = REP_TX_RE.search(sb)
+                    s_tx_id = m_stx.group(1) if m_stx else sb.lstrip("↳").strip()
+                    s_amt = quantize_money(evaluator.get_cell_value(sheet_name, f"I{sr}") or ZERO)
+                    settlements_list.append({"settlement_tx_id": s_tx_id, "amount": str(s_amt)})
+                    sr += 1
+                obligations.append(
+                    {
+                        "obligation_id": ob_id,
+                        "obligation_type": ob_type,
+                        "counterparty": counterparty,
+                        "status": status,
+                        "original_amount": str(orig_v),
+                        "settled_amount": str(set_v),
+                        "remaining_amount": str(rem_v),
+                        "settlements": settlements_list,
+                    }
+                )
+
+            records.append(
+                {
+                    "sheet_name": sheet_name,
+                    "income_cycle": cycle_heading,
+                    "tx_id": tx_id,
+                    "title": blk["title"],
+                    "account_display_name": acc_display,
+                    "currency": currency,
+                    "transaction_type": tx_type,
+                    "flow_direction": flow_direction,
+                    "local_date": local_dt.isoformat() if local_dt else "",
+                    "local_time": local_tm.strftime("%H:%M:%S") if local_tm else "",
+                    "country": country,
+                    "primary_category": primary_cat,
+                    "primary_subcategory": primary_sub,
+                    "summary_description": summary_desc,
+                    "verified_total": str(verified_total),
+                    "calculated_total": str(quantize_money(tot_final)) if tot_final is not None else None,
+                    "balance_before": str(bal_before),
+                    "balance_after": str(bal_after),
+                    "total_row_balance": str(quantize_money(tot_bal)) if tot_bal is not None else None,
+                    "items": items,
+                    "obligations": obligations,
+                    "related_transaction_ids": related_ids,
+                    "counterparty_account_id": cp_acc_id,
+                    "counterparty_amount": cp_amt,
+                    "counterparty_currency": cp_ccy,
+                    "proof_text": proof_text,
+                    "proof_hyperlink": proof_link,
+                    "html_proof_relative_path": proof_rel_root,
+                }
+            )
+    return records, formula_res
+
+
+def verify_workbook_block_formula_semantics(
+    workbook_path: Path,
+    *,
+    is_master: bool = False,
+) -> Dict[str, Any]:
+    """Read-only semantic accounting verification of Excel formulas and running-balance continuity."""
+    wb = openpyxl.load_workbook(workbook_path, data_only=False)
+    evaluator = WorkbookFormulaEvaluator(wb)
+    eval_res = evaluator.evaluate_all()
+
+    errors: List[str] = list(eval_res.errors)
+    by_tx_id: Dict[str, List[str]] = {}
+
+    def _add_tx_err(tid: str, msg: str) -> None:
+        errors.append(msg)
+        by_tx_id.setdefault(tid, []).append(msg)
+
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        blocks = find_transaction_blocks(ws)
+        if not blocks:
+            continue
+
+        opening_raw = evaluator.get_cell_value(sheet_name, "H4") if not is_master else None
+        prev_bal_after: Optional[Decimal] = (
+            quantize_money(opening_raw) if (not is_master and opening_raw is not None) else None
+        )
+
+        for blk in blocks:
+            tid = blk["tx_id"]
+            r_title = blk["start_row"]
+            r_before = blk["bal_before_row"]
+            r_after = blk["bal_after_row"]
+            r_hdr = blk["header_row"]
+            end_r = blk["end_row"]
+
+            v_amt = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r_title}") or ZERO)
+            b_bef_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
+            b_aft_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
+            if b_bef_raw is None or b_aft_raw is None:
+                _add_tx_err(tid, f"Tx {tid} ({sheet_name}): Missing Balance Before or Balance After value.")
+                continue
+            b_bef = quantize_money(b_bef_raw)
+            b_aft = quantize_money(b_aft_raw)
+
+            # Consecutive balance continuity on canonical account sheets
+            if not is_master and prev_bal_after is not None and b_bef != prev_bal_after:
+                _add_tx_err(
+                    tid,
+                    f"Tx {tid} ({sheet_name}): Balance continuity broken — expected balance_before "
+                    f"{prev_bal_after:.2f} (from prior tx/opening), found {b_bef:.2f}.",
+                )
+            prev_bal_after = b_aft
+
+            flow = _infer_flow_from_formula(ws.cell(r_after, 8).value)
+            if blk.get("meta_row") is not None:
+                d_meta = str(ws.cell(blk["meta_row"], 4).value or "")
+                if d_meta.startswith("flow:"):
+                    flow = d_meta[5:].strip()
+
+            expected_aft = (
+                quantize_money(b_bef - v_amt)
+                if flow == "outgoing"
+                else (quantize_money(b_bef + v_amt) if flow == "incoming" else b_bef)
+            )
+            if b_aft != expected_aft:
+                _add_tx_err(
+                    tid,
+                    f"Tx {tid} ({sheet_name}): Heading Balance After ({b_aft:.2f}) != "
+                    f"independently calculated Balance After ({expected_aft:.2f}) for flow='{flow}'.",
+                )
+
+            # Check rounding adjustment from META if present
+            rnd_adj = ZERO
+            if blk.get("meta_row") is not None:
+                i_meta = str(ws.cell(blk["meta_row"], 9).value or "")
+                for part in i_meta.split("|"):
+                    p = part.strip()
+                    if p.startswith("rnd="):
+                        rnd_adj = quantize_money(p[4:])
+
+            # Walk every item block and verify item math + item-level running balance
+            running = b_bef
+            item_final_sum = ZERO
+            item_pre_sum = ZERO
+            item_tax_sum = ZERO
+            total_row: Optional[int] = None
+            rr = r_hdr + 1
+            while rr <= end_r:
+                b_val = str(ws.cell(rr, 2).value or "").strip()
+                if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
+                    break
+                if b_val == tid:
+                    total_row = rr
+                    break
+                if ITEM_ID_RE.match(b_val):
+                    r1, r2, r3 = rr, rr + 1, rr + 2
+                    f_val = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r1}") or ZERO)
+                    pre_raw = evaluator.get_cell_value(sheet_name, f"G{r2}")
+                    tax_raw = evaluator.get_cell_value(sheet_name, f"G{r3}")
+                    run_raw = evaluator.get_cell_value(sheet_name, f"H{r1}")
+
+                    # Verify pre_tax + tax - discount + service == final_price
+                    note_txt = str(ws.cell(r2, 6).value or "")
+                    disc_v = ZERO
+                    svc_v = ZERO
+                    for seg in note_txt.split("|"):
+                        s = seg.strip()
+                        md = DISC_NOTE_RE.match(s)
+                        if md:
+                            disc_v = quantize_money(md.group(1))
+                        ms = SVC_NOTE_RE.match(s)
+                        if ms:
+                            svc_v = quantize_money(ms.group(1))
+
+                    if pre_raw is not None:
+                        pre_d = quantize_money(pre_raw)
+                        tax_d = quantize_money(tax_raw) if tax_raw is not None else ZERO
+                        item_pre_sum += pre_d
+                        if tax_raw is not None:
+                            item_tax_sum += tax_d
+                        exp_item_final = quantize_money(pre_d + tax_d - disc_v + svc_v)
+                        if f_val != exp_item_final:
+                            _add_tx_err(
+                                tid,
+                                f"Tx {tid} item {b_val} ({sheet_name}): Final price ({f_val:.2f}) != "
+                                f"pre_tax({pre_d:.2f}) + tax({tax_d:.2f}) - disc({disc_v:.2f}) + svc({svc_v:.2f}) = {exp_item_final:.2f}.",
+                            )
+
+                    item_final_sum += f_val
+                    if flow == "outgoing":
+                        running = quantize_money(running - f_val)
+                    elif flow == "incoming":
+                        running = quantize_money(running + f_val)
+
+                    if run_raw is None or quantize_money(run_raw) != running:
+                        _add_tx_err(
+                            tid,
+                            f"Tx {tid} item {b_val} ({sheet_name}): Running balance "
+                            f"({run_raw}) != expected running balance ({running:.2f}).",
+                        )
+                    rr += 3
+                    continue
+                rr += 1
+
+            if total_row is None:
+                _add_tx_err(tid, f"Tx {tid} ({sheet_name}): Missing bottom total row.")
+            else:
+                tot_final_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row}") or ZERO)
+                tot_pre_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 1}") or ZERO)
+                tot_tax_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 2}") or ZERO)
+                tot_bal_raw = evaluator.get_cell_value(sheet_name, f"H{total_row}")
+
+                exp_tot_final = quantize_money(item_final_sum + rnd_adj)
+                if tot_final_v != exp_tot_final:
+                    _add_tx_err(
+                        tid,
+                        f"Tx {tid} ({sheet_name}): Total row final ({tot_final_v:.2f}) != "
+                        f"sum of items + rounding ({exp_tot_final:.2f}).",
+                    )
+                if tot_final_v != v_amt:
+                    _add_tx_err(
+                        tid,
+                        f"Tx {tid} ({sheet_name}): Total row final ({tot_final_v:.2f}) != "
+                        f"heading verified total ({v_amt:.2f}).",
+                    )
+                if tot_pre_v != quantize_money(item_pre_sum):
+                    _add_tx_err(
+                        tid,
+                        f"Tx {tid} ({sheet_name}): Total row pre-tax subtotal ({tot_pre_v:.2f}) != "
+                        f"sum of item pre-tax prices ({quantize_money(item_pre_sum):.2f}).",
+                    )
+                if tot_tax_v != quantize_money(item_tax_sum):
+                    _add_tx_err(
+                        tid,
+                        f"Tx {tid} ({sheet_name}): Total row tax ({tot_tax_v:.2f}) != "
+                        f"sum of item taxes ({quantize_money(item_tax_sum):.2f}).",
+                    )
+                if tot_bal_raw is None or quantize_money(tot_bal_raw) != b_aft:
+                    _add_tx_err(
+                        tid,
+                        f"Tx {tid} ({sheet_name}): Total row balance ({tot_bal_raw}) != "
+                        f"heading Balance After ({b_aft:.2f}).",
+                    )
+                if rnd_adj == ZERO and running != b_aft:
+                    _add_tx_err(
+                        tid,
+                        f"Tx {tid} ({sheet_name}): Last item running balance ({running:.2f}) != "
+                        f"heading Balance After ({b_aft:.2f}).",
+                    )
+
+            # Verify obligation rows math & status consistency
+            for ob_id, ob_r in blk["obligation_rows"]:
+                orig_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{ob_r}") or ZERO)
+                rem_v = quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}") or ZERO)
+                set_v = quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}") or ZERO)
+                status = str(ws.cell(ob_r, 4).value or "").strip().upper()
+                if status in ("TREAT", "NO REPAYMENT REQUIRED"):
+                    if rem_v != ZERO:
+                        _add_tx_err(
+                            tid,
+                            f"Tx {tid} obligation {ob_id}: TREAT obligation has non-zero remaining ({rem_v:.2f}).",
+                        )
+                else:
+                    exp_rem = max(ZERO, quantize_money(orig_v - set_v))
+                    if rem_v != exp_rem:
+                        _add_tx_err(
+                            tid,
+                            f"Tx {tid} obligation {ob_id}: Remaining ({rem_v:.2f}) != max(0, {orig_v:.2f} - {set_v:.2f}) = {exp_rem:.2f}.",
+                        )
+                    if status == "RESOLVED" and rem_v != ZERO:
+                        _add_tx_err(
+                            tid,
+                            f"Tx {tid} obligation {ob_id}: Marked RESOLVED but remaining is {rem_v:.2f}.",
+                        )
+                    if status == "UNRESOLVED" and set_v > ZERO:
+                        _add_tx_err(
+                            tid,
+                            f"Tx {tid} obligation {ob_id}: Marked UNRESOLVED but settled amount is {set_v:.2f}.",
+                        )
+
+    return {"ok": len(errors) == 0, "errors": errors, "by_tx_id": by_tx_id}
+
+
+def compute_workbook_financial_digest(workbook_path: Path) -> str:
+    """Compute a deterministic SHA-256 digest of a workbook's pure financial & formula content,
+    excluding volatile timestamps and ZIP archive metadata (Audit Round 2 Section 8).
+    """
+    wb = openpyxl.load_workbook(workbook_path, data_only=False)
+    evaluator = WorkbookFormulaEvaluator(wb)
+    payload: List[Dict[str, Any]] = []
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        rows_data: List[List[Any]] = []
+        for r in range(1, ws.max_row + 1):
+            row_vals: List[Any] = []
+            non_empty = False
+            for c in range(1, min(ws.max_column, 12) + 1):
+                cell = ws.cell(r, c)
+                v = cell.value
+                link = cell.hyperlink.target if cell.hyperlink else None
+                if isinstance(v, (date, datetime, time)):
+                    v_norm: Any = v.isoformat()
+                elif isinstance(v, Decimal):
+                    v_norm = str(v)
+                elif isinstance(v, float):
+                    v_norm = f"{v:.6f}"
+                else:
+                    v_norm = v
+                eval_v = None
+                if isinstance(v, str) and v.startswith("="):
+                    try:
+                        ev = evaluator.get_cell_value(sheet_name, cell.coordinate)
+                        eval_v = str(ev) if ev is not None else None
+                    except Exception:
+                        eval_v = "ERR"
+                if v_norm is not None or link is not None:
+                    non_empty = True
+                row_vals.append([v_norm, eval_v, link, cell.number_format if v_norm is not None else None])
+            if non_empty:
+                rows_data.append([r, row_vals])
+        payload.append({"sheet": sheet_name, "rows": rows_data})
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()

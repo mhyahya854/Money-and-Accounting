@@ -1,31 +1,46 @@
 """Unified Deterministic Accounting Workflow Engine (`workflow_engine.py`).
 
-Audit Round 1 updates (Sections 2, 4, 5, 6, 7, 8, 13):
-- Excel-canonical duplicate evidence discovery (reads canonical Excel + HTML manifests even if JSON missing).
-- Rejects all unsafe defaults (missing country, missing income_cycle, uninitialized opening balances).
-- Timezone-safe travel timeline lookup (`lookup_travel_location_verified`).
-- Zero direct raw-file `unlink()` calls — all raw evidence deletion delegates strictly to
-  `evidence_cleanup.delete_approved_raw_evidence()` with persisted deletion approval.
-- Fine-grained crash checkpoints across EVERY mutating boundary (`STAGED`, `HTML_GENERATED`,
-  `PRIMARY_COMMITTED`, `COUNTERPARTY_COMMITTED`, `SETTLEMENTS_UPDATED`, `JSON_WRITTEN`,
-  `SYNCHRONIZED`, `EVIDENCE_APPROVED`, `DELETING_RAW`, `CLEANING_TEMP`, `COMPLETED`).
-- Runs final read-only verification BEFORE deleting temporary rollback copies & checkpoints!
-- All rollback & checkpoint paths stored as portable project-relative POSIX paths.
+Audit Round 2 upgrades (Sections 1, 3, 4, 5, 10, 11):
+- Enforces persisted owner approval (`commit_approval_id`) independently inside the central
+  production commit engine; unverified `commit_approved=True` Booleans are REJECTED.
+- Re-verifies BOTH complete normalized operation approval AND canonical state freshness
+  INSIDE `ExecutionLock` immediately before any file mutation; persists approval consumption
+  consistently inside the lock.
+- Validates global transaction numbering & reservation ownership/fingerprint/status against
+  ALL canonical Excel workbooks (all accounts, years, and worksheets) and Account Registry.
+- Enforces mandatory counterparty legs & full transfer-pair validation (`transfers.py`).
+- Builds a complete pre-mutation plan BEFORE modifying any file: snapshots primary workbook,
+  counterparty workbook, all active cycle-provisioned workbooks, all settlement-affected
+  earlier workbooks & JSONs, ALL affected current & prior-year Master workbooks, Account
+  Registry, and approval record; registers ALL planned newly created files (HTML proof, JSON
+  sidecars) in the checkpoint BEFORE creating/publishing them.
+- Provisions confirmed new income cycles consistently across all active accounts while
+  preserving balances & outstanding obligations.
+- Detects late-discovered / out-of-order transactions on an account and prevents silently
+  inserting them into the wrong balance sequence, exposing a clear pending-resolution state.
+- Reconciles standardized evidence filenames to the final approved transaction details while
+  preserving original incoming filenames.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
-import shutil
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import openpyxl
 
+from .approvals import (
+    approval_file_path,
+    mark_approval_consumed,
+    verify_commit_approval,
+)
 from .categories import CategoryCatalog
-from .constants import CANONICAL_START_DATE
+from .constants import CANONICAL_START_DATE, TRANSFER_TRANSACTION_TYPES
 from .evidence_cleanup import delete_approved_raw_evidence
 from .excel_engine import (
     append_transaction_to_sheet,
@@ -33,6 +48,7 @@ from .excel_engine import (
     create_blank_account_workbook,
     draw_visual_connections,
     ensure_cycle_worksheet,
+    find_transaction_blocks,
     get_latest_account_balance,
     parse_canonical_workbook,
     sanitize_sheet_title,
@@ -46,20 +62,29 @@ from .html_proof import (
     sha256_file,
     verify_html_proof,
 )
-from .json_records import write_transaction_json
-from .models import EvidenceItem, TransactionRecord, ValidationReport
-from .money import ZERO, quantize_money
-from .numbering import assign_item_ids, parse_canonical_tx_number
-from .paths import ProjectPaths
-from .recovery import (
-    ExecutionLock,
-    TemporaryRollbackSession,
-    verify_transaction_integrity,
+from .json_records import (
+    atomic_write_text,
+    serialize_transaction,
+    transaction_json_path,
+    write_transaction_json,
 )
+from .locking import ExecutionLock
+from .models import AccountRecord, EvidenceItem, TransactionRecord, ValidationReport
+from .money import ZERO, quantize_money
+from .numbering import (
+    assign_item_ids,
+    build_evidence_filename,
+    evidence_sort_key,
+    normalize_tx_id,
+    parse_canonical_tx_number,
+)
+from .paths import ProjectPaths
+from .recovery import TemporaryRollbackSession, verify_transaction_integrity
 from .registry import AccountRegistry
 from .settlements import apply_settlement_to_obligation, find_all_obligations
 from .sync_master import synchronize_master_workbook
-from .travel import lookup_travel_location_verified
+from .transfers import validate_transfer_pair
+from .travel import _resolve_verified_utc, lookup_travel_location_verified
 
 
 def collect_existing_evidence_hashes(
@@ -91,7 +116,6 @@ def collect_existing_evidence_hashes(
                                     )
                             except Exception:
                                 pass
-            # Also scan any finalized HTML proofs directly in Transaction Evidence/
             ev_dir = y_dir / "Transaction Evidence"
             if ev_dir.exists():
                 for hp in ev_dir.glob("*_Proof.html"):
@@ -134,6 +158,148 @@ def check_duplicate_evidence(
     return duplicates
 
 
+def _compute_evidence_fingerprint(
+    account_id: str, source_evidence_files: List[Tuple[EvidenceItem, Path]]
+) -> str:
+    hashes = sorted(sha256_file(p) for _, p in source_evidence_files if p.exists())
+    if not hashes:
+        return ""
+    raw = f"{account_id}:{'|'.join(hashes)}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def reconcile_evidence_filenames(
+    tx: TransactionRecord,
+    source_evidence_files: List[Tuple[EvidenceItem, Path]],
+) -> List[Tuple[EvidenceItem, Path]]:
+    """Reconcile every `EvidenceItem.standardized_filename` to the final approved transaction
+    details (`tx_id`, `local_date`, `local_time`, `sequence`, `evidence_type`) while strictly
+    preserving `original_filename` (Audit Round 2 Section 11).
+    """
+    if not source_evidence_files:
+        return []
+    ordered = sorted(
+        source_evidence_files,
+        key=lambda pair: evidence_sort_key(pair[0].evidence_type, pair[0].original_filename or pair[1].name),
+    )
+    reconciled: List[Tuple[EvidenceItem, Path]] = []
+    for seq_idx, (ev, src_p) in enumerate(ordered, start=1):
+        ev.sequence = seq_idx
+        if not ev.original_filename:
+            ev.original_filename = src_p.name
+        ev.standardized_filename = build_evidence_filename(
+            tx_id=tx.transaction_id,
+            local_date=tx.local_date,
+            local_time=tx.local_time,
+            sequence=seq_idx,
+            evidence_type=ev.evidence_type,
+            extension=src_p.suffix,
+        )
+        reconciled.append((ev, src_p))
+    tx.evidence = [ev for ev, _ in reconciled]
+    return reconciled
+
+
+def check_chronological_order_for_account(
+    paths: ProjectPaths,
+    account: AccountRecord,
+    tx: TransactionRecord,
+) -> Optional[Dict[str, Any]]:
+    """Detect whether `tx` is an out-of-order / late-discovered transaction whose timestamp
+    precedes already-committed transactions on the same account (Audit Round 2 Section 10).
+
+    Returns `None` if chronologically monotonic (safe to append), OR a structured
+    pending-resolution dictionary describing the conflicting later transactions!
+    """
+    acc_dir = paths.account_folder(account.relative_folder)
+    if not acc_dir.exists():
+        return None
+
+    tx_utc = _resolve_verified_utc(
+        local_date_val=tx.local_date,
+        local_time_val=tx.local_time,
+        local_timezone=tx.local_timezone,
+        utc_offset=tx.utc_offset,
+    )
+    tx_naive = datetime.combine(tx.local_date, tx.local_time)
+
+    later_txs: List[Dict[str, Any]] = []
+    for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
+        wb_path = y_dir / f"{y_dir.name}.xlsx"
+        if not wb_path.exists():
+            continue
+        try:
+            existing_txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
+        except Exception:
+            continue
+        for ex in existing_txs:
+            ex_utc = _resolve_verified_utc(
+                local_date_val=ex.local_date,
+                local_time_val=ex.local_time,
+                local_timezone=ex.local_timezone,
+                utc_offset=ex.utc_offset,
+            )
+            if tx_utc is not None and ex_utc is not None:
+                is_earlier = tx_utc < ex_utc
+            else:
+                is_earlier = tx_naive < datetime.combine(ex.local_date, ex.local_time)
+            if is_earlier:
+                later_txs.append(
+                    {
+                        "transaction_id": ex.transaction_id,
+                        "local_date": ex.local_date.isoformat(),
+                        "local_time": ex.local_time.strftime("%H:%M:%S"),
+                        "income_cycle": ex.income_cycle,
+                        "balance_before": str(quantize_money(ex.balance_before)),
+                        "balance_after": str(quantize_money(ex.balance_after)),
+                        "workbook": paths.to_relative_posix(wb_path),
+                    }
+                )
+
+    if not later_txs:
+        return None
+
+    return {
+        "status": "PENDING_HISTORICAL_RECONCILIATION",
+        "out_of_order_detected": True,
+        "account_id": account.account_id,
+        "account_display": account.display_name,
+        "transaction_id": tx.transaction_id,
+        "actual_local_date": tx.local_date.isoformat(),
+        "actual_local_time": tx.local_time.strftime("%H:%M:%S"),
+        "conflicting_later_transactions": later_txs,
+        "reason": (
+            f"Late-discovered / out-of-order transaction '{tx.transaction_id}' dated "
+            f"{tx.local_date.isoformat()} {tx.local_time.strftime('%H:%M:%S')} precedes "
+            f"{len(later_txs)} already-committed transaction(s) on {account.display_name} "
+            f"(latest: Tx {later_txs[-1]['transaction_id']} on {later_txs[-1]['local_date']} "
+            f"{later_txs[-1]['local_time']}). Refusing to silently append into the wrong historical "
+            "balance sequence; transaction retains its actual date and permanent ID pending owner "
+            "historical balance-reconciliation policy."
+        ),
+    }
+
+
+def stage_pending_out_of_order_resolution(
+    paths: ProjectPaths,
+    tx: TransactionRecord,
+    conflict_details: Dict[str, Any],
+) -> Path:
+    """Persist a clear pending-resolution artifact in Z-Temporary for a late-discovered transaction
+    without corrupting canonical Excel running balances.
+    """
+    paths.temporary_dir.mkdir(parents=True, exist_ok=True)
+    target = paths.temporary_dir / f"pending_out_of_order_{normalize_tx_id(tx.transaction_id)}.json"
+    record = {
+        "status": "PENDING_HISTORICAL_RECONCILIATION",
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "conflict": conflict_details,
+        "transaction": serialize_transaction(tx),
+    }
+    atomic_write_text(target, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
+    return target
+
+
 def build_accounting_preview(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -141,9 +307,17 @@ def build_accounting_preview(
     tx: TransactionRecord,
     source_evidence_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
     opening_balance_if_uninitialized: Optional[Decimal] = None,
+    *,
+    counterparty_tx: Optional[TransactionRecord] = None,
+    counterparty_opening_balance: Optional[Decimal] = None,
+    start_new_income_cycle: bool = False,
+    previous_income_cycle: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Validate everything strictly (zero unsafe defaults!) and build Stage 8 Accounting Preview."""
+    """Validate everything strictly (zero unsafe defaults, global ID availability, transfer pairs,
+    out-of-order protection) and build Stage 8 Accounting Preview.
+    """
     report = ValidationReport()
+    source_evidence_files = source_evidence_files or []
     acc = registry.get_account(tx.account_id)
     if acc is None:
         report.add_error(f"Account '{tx.account_id}' not found in Account Registry.")
@@ -160,7 +334,6 @@ def build_accounting_preview(
             f"{acc.display_name} is denominated in '{acc.currency}'."
         )
 
-    # Audit #5: Reject missing/unsafe defaults for country, income_cycle, date, time
     if not tx.country or not tx.country.strip():
         report.add_error("Physical transaction country is unknown/blank. Explicit verification required.")
     if not tx.income_cycle or not tx.income_cycle.strip() or "Uninitialized" in tx.income_cycle:
@@ -180,6 +353,49 @@ def build_accounting_preview(
                 )
         else:
             tx.is_canonical = True
+
+    if start_new_income_cycle:
+        if tx.transaction_type != "income_regular_allowance":
+            report.add_error(
+                f"Only Regular Allowance may start a new income cycle; transaction type is '{tx.transaction_type}'."
+            )
+        prev_c = previous_income_cycle or registry.get_state("Current Active Income Cycle") or ""
+        if prev_c and sanitize_sheet_title(prev_c) == sanitize_sheet_title(tx.income_cycle):
+            report.add_error(
+                f"New income cycle name '{tx.income_cycle}' must differ from previous active cycle '{prev_c}'."
+            )
+
+    # Global numbering & reservation integrity check (Section 1)
+    if tx.is_canonical:
+        ev_fp = _compute_evidence_fingerprint(tx.account_id, source_evidence_files)
+        ev_orig_names = [ev.original_filename for ev, _ in source_evidence_files]
+        try:
+            registry.validate_tx_id_for_commit(
+                tx.transaction_id,
+                account_id=tx.account_id,
+                transaction_type=tx.transaction_type,
+                counterparty_account_id=(
+                    counterparty_tx.account_id if counterparty_tx is not None else tx.counterparty_account_id
+                ),
+                source_fingerprint=ev_fp,
+                evidence_original_filenames=ev_orig_names,
+            )
+        except (ValueError, PermissionError) as exc:
+            report.add_error(str(exc))
+
+    # Mandatory transfer validation (Section 4)
+    cp_acc = registry.get_account(counterparty_tx.account_id) if counterparty_tx is not None else None
+    if tx.transaction_type in TRANSFER_TRANSACTION_TYPES or counterparty_tx is not None:
+        for tr_err in validate_transfer_pair(
+            tx,
+            counterparty_tx,
+            account_a=acc,
+            account_b=cp_acc,
+            require_active_accounts=True,
+            require_exchange_rate=True,
+            require_counterparty_links=True,
+        ):
+            report.add_error(tr_err)
 
     ok_cat, msg_cat = catalog.validate(tx.primary_category, tx.primary_subcategory)
     if not ok_cat:
@@ -208,17 +424,66 @@ def build_accounting_preview(
             f"Yearly workbook {wb_path.name} is uninitialized and no explicit opening balance was provided."
         )
 
+    # Out-of-order / late-discovered transaction chronological safeguard (Section 10)
+    pending_resolution = check_chronological_order_for_account(paths, acc, tx)
+    if pending_resolution is not None:
+        report.add_error(pending_resolution["reason"])
+
     math_report = verify_transaction_math(tx)
     for err in math_report.errors:
         report.add_error(err)
     for warn in math_report.warnings:
         report.add_warning(warn)
 
+    # Validate counterparty account continuity, categories, math & chronological order
+    cp_preview_summary: Optional[Dict[str, Any]] = None
+    if counterparty_tx is not None and cp_acc is not None:
+        cp_ok_cat, cp_msg_cat = catalog.validate(
+            counterparty_tx.primary_category, counterparty_tx.primary_subcategory
+        )
+        if not cp_ok_cat:
+            report.add_error(f"Counterparty primary classification error: {cp_msg_cat}")
+        for it in counterparty_tx.items:
+            ok_ci, msg_ci = catalog.validate(it.category, it.subcategory)
+            if not ok_ci:
+                report.add_error(f"Counterparty item '{it.description}' classification error: {msg_ci}")
+        cp_wb = paths.account_workbook(cp_acc.relative_folder, counterparty_tx.year)
+        if cp_wb.exists():
+            cp_latest, _, _ = get_latest_account_balance(cp_wb, counterparty_tx.income_cycle)
+            if cp_latest is not None and quantize_money(cp_latest) != quantize_money(counterparty_tx.balance_before):
+                report.add_error(
+                    f"Counterparty balance continuity error for {cp_acc.display_name}: canonical workbook "
+                    f"latest balance is {quantize_money(cp_latest):.2f} {cp_acc.currency}, "
+                    f"but balance_before is {quantize_money(counterparty_tx.balance_before):.2f} {cp_acc.currency}."
+                )
+            elif cp_latest is None and counterparty_opening_balance is None:
+                report.add_error(
+                    f"Counterparty account {cp_acc.display_name} ({cp_acc.account_id}) opening balance is uninitialized."
+                )
+        elif counterparty_opening_balance is None:
+            report.add_error(
+                f"Counterparty yearly workbook {cp_wb.name} is uninitialized and no explicit opening balance was provided."
+            )
+        cp_ooo = check_chronological_order_for_account(paths, cp_acc, counterparty_tx)
+        if cp_ooo is not None:
+            report.add_error(cp_ooo["reason"])
+            if pending_resolution is None:
+                pending_resolution = cp_ooo
+        cp_math = verify_transaction_math(counterparty_tx)
+        for err in cp_math.errors:
+            report.add_error(f"Counterparty leg math error: {err}")
+        cp_preview_summary = {
+            "account": f"{cp_acc.account_id} — {cp_acc.display_name} ({cp_acc.currency})",
+            "flow_direction": counterparty_tx.flow_direction,
+            "balance_before": f"{quantize_money(counterparty_tx.balance_before):.2f} {counterparty_tx.currency}",
+            "actual_account_movement": f"{quantize_money(counterparty_tx.verified_total):.2f} {counterparty_tx.currency}",
+            "balance_after": f"{quantize_money(counterparty_tx.balance_after):.2f} {counterparty_tx.currency}",
+        }
+
     if source_evidence_files:
         for dup in check_duplicate_evidence(paths, registry, source_evidence_files):
             report.add_error(dup)
 
-    # Timezone-safe Journal Travel advisory check (Audit #5: NEVER assumes local == UTC!)
     travel_hint = lookup_travel_location_verified(
         paths.journal_travel_timeline,
         local_date_val=tx.local_date,
@@ -289,8 +554,19 @@ def build_accounting_preview(
     return {
         "transaction_id": tx.transaction_id,
         "account": f"{acc.account_id} — {acc.display_name} ({acc.currency})",
+        "transaction_type": tx.transaction_type,
         "income_cycle": tx.income_cycle,
+        "start_new_income_cycle": start_new_income_cycle,
         "flow_direction": tx.flow_direction,
+        "local_date": tx.local_date.isoformat(),
+        "local_time": tx.local_time.strftime("%H:%M:%S"),
+        "country": tx.country,
+        "local_timezone": tx.local_timezone,
+        "utc_offset": tx.utc_offset,
+        "bank_timestamp": tx.bank_timestamp,
+        "bank_timezone": tx.bank_timezone,
+        "gps_coordinates": tx.gps_coordinates,
+        "location_name": tx.location_name,
         "balance_before": f"{quantize_money(tx.balance_before):.2f} {tx.currency}",
         "items": item_preview,
         "independent_verification": math_report.checks,
@@ -307,8 +583,10 @@ def build_accounting_preview(
         "actual_account_movement": f"{quantize_money(tx.verified_total):.2f} {tx.currency}",
         "total_tax": math_report.checks.get("calculated_tax"),
         "balance_after": f"{quantize_money(tx.balance_after):.2f} {tx.currency}",
+        "counterparty_leg": cp_preview_summary,
         "new_obligations": [o.to_dict() for o in tx.obligations],
         "existing_open_obligations": outstanding_summary,
+        "pending_resolution": pending_resolution,
         "travel_hint": (
             {
                 "country": travel_hint.country,
@@ -324,6 +602,66 @@ def build_accounting_preview(
         ),
         "validation": report.to_dict(),
     }
+
+
+def _provision_new_income_cycle_across_accounts(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    *,
+    year: int,
+    new_cycle: str,
+    previous_cycle: Optional[str],
+    skip_account_ids: set[str],
+) -> List[str]:
+    """Provision the confirmed new income-cycle worksheet consistently across all other active
+    accounts, carrying forward balances via native Excel cross-sheet formulas without fabricating
+    opening balances for uninitialized accounts (Audit Round 2 Section 10).
+    """
+    provisioned: List[str] = []
+    carry_sheet = sanitize_sheet_title(previous_cycle) if previous_cycle else None
+
+    for other_acc in registry.list_accounts(include_closed=False):
+        if other_acc.account_id in skip_account_ids:
+            continue
+        other_wb_path = paths.account_workbook(other_acc.relative_folder, year)
+        if not other_wb_path.exists():
+            continue
+        wb = openpyxl.load_workbook(other_wb_path, data_only=False)
+        new_sheet_name = sanitize_sheet_title(new_cycle)
+        if new_sheet_name in wb.sheetnames:
+            continue
+
+        # Determine source sheet to carry forward from ONLY if the account already has a balance
+        eff_carry = None
+        if carry_sheet and carry_sheet in wb.sheetnames:
+            bal_prev, _, _ = get_latest_account_balance(other_wb_path, previous_cycle)
+            if bal_prev is not None:
+                eff_carry = carry_sheet
+        else:
+            # Check latest sheet if initialized
+            bal_last, last_sh, _ = get_latest_account_balance(other_wb_path)
+            if bal_last is not None and last_sh and last_sh in wb.sheetnames:
+                eff_carry = last_sh
+
+        ensure_cycle_worksheet(
+            wb,
+            year=year,
+            cycle_title=new_cycle,
+            account_display=other_acc.display_name,
+            currency=other_acc.currency,
+            opening_balance=None,  # NEVER fabricate 0.00 for uninitialized accounts!
+            carry_from_sheet=eff_carry,
+            is_master=False,
+        )
+        atomic_save_workbook(wb, other_wb_path)
+        f_chk = validate_workbook_formulas(other_wb_path)
+        if not f_chk.ok:
+            raise RuntimeError(
+                f"Formula validation failed after provisioning cycle '{new_cycle}' on "
+                f"{other_acc.display_name}: {f_chk.errors}"
+            )
+        provisioned.append(other_acc.account_id)
+    return provisioned
 
 
 def commit_transaction(
@@ -345,124 +683,209 @@ def commit_transaction(
     operator_mode: str = "manual",
     sync_master: bool = True,
     simulate_interrupt_at_stage: Optional[str] = None,
+    on_mutation_step: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Commit an owner-approved transaction atomically with fine-grained crash recovery.
+    """Commit an owner-approved transaction atomically with complete approval enforcement,
+    mandatory transfer validation, complete pre-mutation snapshotting, and crash recovery.
 
-    - NEVER performs raw-file deletion directly without a persisted `deletion_approval_id`
-      routed through centralized `evidence_cleanup.delete_approved_raw_evidence()`.
-    - Runs final read-only verification BEFORE removing temporary rollback snapshots!
+    CRITICAL (Audit Round 2 Section 3):
+    - An unverified `commit_approved=True` Boolean NEVER substitutes for a persisted approval record!
+    - Requires a valid persisted `commit_approval_id`, verified BOTH before locking AND again
+      INSIDE `ExecutionLock` immediately prior to mutations (including canonical state freshness!).
     """
-    if not commit_approved:
+    if not commit_approval_id or not str(commit_approval_id).strip():
         raise PermissionError(
-            "Explicit owner approval is required before committing any financial transaction."
+            "Explicit persisted owner approval (`commit_approval_id`) is required before committing "
+            "any financial transaction. An unverified `commit_approved=True` Boolean is not accepted."
         )
 
-    source_evidence_files = source_evidence_files or []
+    source_evidence_files = list(source_evidence_files or [])
+    tx.transaction_id = normalize_tx_id(tx.transaction_id)
     assign_item_ids(tx.transaction_id, tx.items)
     if counterparty_tx is not None:
-        if counterparty_tx.transaction_id != tx.transaction_id:
-            raise ValueError(
-                f"Internal transfer / conversion legs must share the same Transaction ID "
-                f"({tx.transaction_id} vs {counterparty_tx.transaction_id})."
-            )
+        counterparty_tx.transaction_id = normalize_tx_id(counterparty_tx.transaction_id)
         assign_item_ids(counterparty_tx.transaction_id, counterparty_tx.items)
+
+    # Reconcile standardized filenames to final approved transaction details while keeping original_filename
+    source_evidence_files = reconcile_evidence_filenames(tx, source_evidence_files)
 
     if start_new_income_cycle and tx.transaction_type != "income_regular_allowance":
         raise ValueError(
             f"Only Regular Allowance may start a new income cycle; transaction type is '{tx.transaction_type}'."
         )
 
-    preview = build_accounting_preview(
+    # Fast-fail pre-lock approval digest check (full canonical state freshness & preview run inside ExecutionLock)
+    verify_commit_approval(
         paths,
-        registry,
-        catalog,
-        tx,
+        commit_approval_id,
+        registry=registry,
+        tx=tx,
         source_evidence_files=source_evidence_files,
+        counterparty_tx=counterparty_tx,
+        settlement_targets=settlement_targets,
         opening_balance_if_uninitialized=opening_balance_if_uninitialized,
+        counterparty_opening_balance=counterparty_opening_balance,
+        start_new_income_cycle=start_new_income_cycle,
+        previous_income_cycle=previous_income_cycle,
+        check_state_freshness=False,
     )
-    if not preview["validation"]["ok"]:
-        raise ValueError(f"Transaction validation failed: {preview['validation']['errors']}")
 
-    if counterparty_tx is not None:
-        cp_preview = build_accounting_preview(
+    def _emit_step(step_name: str) -> None:
+        if on_mutation_step is not None:
+            on_mutation_step(step_name)
+
+    with ExecutionLock(paths.temporary_dir, owner_script="Transaction.py", wait_timeout=5.0):
+        # CRITICAL (Audit Round 2 Section 1 & 3): Re-verify EVERYTHING inside ExecutionLock immediately
+        # before performing ANY mutation (approval binding, evidence hashes, canonical state freshness,
+        # global transaction ID availability, transfer pair, and chronological order)!
+        verify_commit_approval(
+            paths,
+            commit_approval_id,
+            registry=registry,
+            tx=tx,
+            source_evidence_files=source_evidence_files,
+            counterparty_tx=counterparty_tx,
+            settlement_targets=settlement_targets,
+            opening_balance_if_uninitialized=opening_balance_if_uninitialized,
+            counterparty_opening_balance=counterparty_opening_balance,
+            start_new_income_cycle=start_new_income_cycle,
+            previous_income_cycle=previous_income_cycle,
+            check_state_freshness=True,
+        )
+
+        locked_preview = build_accounting_preview(
             paths,
             registry,
             catalog,
-            counterparty_tx,
-            source_evidence_files=[],
-            opening_balance_if_uninitialized=counterparty_opening_balance,
+            tx,
+            source_evidence_files=source_evidence_files,
+            opening_balance_if_uninitialized=opening_balance_if_uninitialized,
+            counterparty_tx=counterparty_tx,
+            counterparty_opening_balance=counterparty_opening_balance,
+            start_new_income_cycle=start_new_income_cycle,
+            previous_income_cycle=previous_income_cycle,
         )
-        if not cp_preview["validation"]["ok"]:
+        if not locked_preview["validation"]["ok"]:
             raise ValueError(
-                f"Counterparty transfer leg validation failed: {cp_preview['validation']['errors']}"
+                f"Locked pre-commit validation failed: {locked_preview['validation']['errors']}"
             )
 
-    acc = registry.get_account(tx.account_id)
-    assert acc is not None
-    cp_acc = registry.get_account(counterparty_tx.account_id) if counterparty_tx else None
+        acc = registry.get_account(tx.account_id)
+        assert acc is not None
+        cp_acc = registry.get_account(counterparty_tx.account_id) if counterparty_tx else None
 
-    wb_path = paths.account_workbook(acc.relative_folder, tx.year)
-    ev_dir = paths.account_evidence_dir(acc.relative_folder, tx.year)
-    master_path = paths.master_workbook(tx.year)
+        wb_path = paths.account_workbook(acc.relative_folder, tx.year)
+        ev_dir = paths.account_evidence_dir(acc.relative_folder, tx.year)
+        cp_wb_path = (
+            paths.account_workbook(cp_acc.relative_folder, counterparty_tx.year)
+            if (cp_acc and counterparty_tx)
+            else None
+        )
+        cp_ev_dir = (
+            paths.account_evidence_dir(cp_acc.relative_folder, counterparty_tx.year)
+            if (cp_acc and counterparty_tx)
+            else None
+        )
 
-    cp_wb_path = (
-        paths.account_workbook(cp_acc.relative_folder, counterparty_tx.year)
-        if (cp_acc and counterparty_tx)
-        else None
-    )
-    cp_ev_dir = (
-        paths.account_evidence_dir(cp_acc.relative_folder, counterparty_tx.year)
-        if (cp_acc and counterparty_tx)
-        else None
-    )
+        # Build COMPLETE Pre-Mutation Plan covering EVERY affected path (Audit Round 2 Section 5)!
+        affected_master_years = {tx.year}
+        if counterparty_tx is not None:
+            affected_master_years.add(counterparty_tx.year)
 
-    with ExecutionLock(paths.temporary_dir, owner_script="Transaction.py"):
+        settlement_snapshot_paths: List[Path] = []
+        if settlement_targets:
+            all_obs = find_all_obligations(paths, registry, only_open=False)
+            for st in settlement_targets:
+                matched_ob = None
+                for ob_entry in all_obs:
+                    if (
+                        ob_entry["transaction_id"] == normalize_tx_id(str(st["original_tx_id"]))
+                        and ob_entry["obligation"].obligation_id == st["obligation_id"]
+                    ):
+                        matched_ob = ob_entry
+                        break
+                if matched_ob is None:
+                    raise KeyError(
+                        f"Obligation '{st['obligation_id']}' on Transaction '{st['original_tx_id']}' "
+                        "not found in canonical Excel workbooks."
+                    )
+                settlement_snapshot_paths.append(matched_ob["workbook_path"])
+                if matched_ob.get("json_path"):
+                    settlement_snapshot_paths.append(matched_ob["json_path"])
+                affected_master_years.add(int(matched_ob["year"]))
+
+        cycle_provision_workbooks: List[Path] = []
+        if start_new_income_cycle:
+            skip_ids = {tx.account_id}
+            if counterparty_tx is not None:
+                skip_ids.add(counterparty_tx.account_id)
+            for other_acc in registry.list_accounts(include_closed=False):
+                if other_acc.account_id not in skip_ids:
+                    o_wb = paths.account_workbook(other_acc.relative_folder, tx.year)
+                    if o_wb.exists():
+                        cycle_provision_workbooks.append(o_wb)
+
+        planned_html_path: Optional[Path] = (
+            html_proof_path(ev_dir, tx) if source_evidence_files else None
+        )
+        planned_primary_json = transaction_json_path(ev_dir, tx)
+        planned_cp_json = (
+            transaction_json_path(cp_ev_dir, counterparty_tx)
+            if (counterparty_tx is not None and cp_ev_dir is not None)
+            else None
+        )
+        appr_path = approval_file_path(paths, commit_approval_id)
+
         session = TemporaryRollbackSession(paths, tx.transaction_id, tx.account_id)
         session.start(
             extra_meta={
                 "account_id": tx.account_id,
+                "counterparty_account_id": counterparty_tx.account_id if counterparty_tx else None,
                 "year": tx.year,
+                "affected_master_years": sorted(affected_master_years),
                 "income_cycle": tx.income_cycle,
+                "commit_approval_id": commit_approval_id,
                 "raw_files_rel": [paths.to_relative_posix(p) for _, p in source_evidence_files],
             }
         )
 
         try:
-            # 1. Snapshot every existing file about to be modified
+            # 1. Snapshot EVERY existing file in the complete mutation plan BEFORE modifying ANYTHING!
             session.snapshot_existing_file(paths.account_registry)
             session.snapshot_existing_file(wb_path)
-            session.snapshot_existing_file(master_path)
             if cp_wb_path is not None:
                 session.snapshot_existing_file(cp_wb_path)
+            for c_wb in cycle_provision_workbooks:
+                session.snapshot_existing_file(c_wb)
+            for s_path in settlement_snapshot_paths:
+                session.snapshot_existing_file(s_path)
+            for m_year in sorted(affected_master_years):
+                session.snapshot_existing_file(paths.master_workbook(m_year))
+            session.snapshot_existing_file(appr_path)
 
-            if settlement_targets:
-                all_obs = find_all_obligations(paths, registry, only_open=False)
-                for st in settlement_targets:
-                    for ob_entry in all_obs:
-                        if (
-                            ob_entry["transaction_id"] == st["original_tx_id"]
-                            and ob_entry["obligation"].obligation_id == st["obligation_id"]
-                        ):
-                            session.snapshot_existing_file(ob_entry["workbook_path"])
-                            if ob_entry.get("json_path"):
-                                session.snapshot_existing_file(ob_entry["json_path"])
+            # Register EVERY planned newly created file in the checkpoint BEFORE creating/publishing!
+            if planned_html_path is not None:
+                if planned_html_path.exists():
+                    raise FileExistsError(
+                        f"Finalized HTML proof already exists (immutable): {planned_html_path}"
+                    )
+                session.register_planned_created_file(planned_html_path, is_html_proof=True)
+            session.register_planned_created_file(planned_primary_json)
+            if planned_cp_json is not None:
+                session.register_planned_created_file(planned_cp_json)
 
             session.update_stage("STAGED")
+            _emit_step("STAGED")
             if simulate_interrupt_at_stage == "STAGED":
                 raise InterruptedError("Simulated interruption at STAGED.")
 
-            # 2. Build & verify immutable self-contained HTML proof
+            # 2. Build & verify immutable self-contained HTML proof (already registered in checkpoint!)
             final_html_path: Optional[Path] = None
             proof_link_primary: Optional[str] = None
             proof_link_cp: Optional[str] = None
 
-            if source_evidence_files:
-                final_html_path = html_proof_path(ev_dir, tx)
-                if final_html_path.exists():
-                    raise FileExistsError(
-                        f"Finalized HTML proof already exists (immutable): {final_html_path}"
-                    )
-
+            if source_evidence_files and planned_html_path is not None:
+                final_html_path = planned_html_path
                 staged_html = session.session_dir / final_html_path.name
                 _, staged_sha, updated_ev = build_html_proof(
                     tx,
@@ -475,13 +898,16 @@ def commit_transaction(
                     staged_html,
                     expected_source_hashes=expected_hashes,
                     expected_html_sha256=staged_sha,
+                    expected_tx_id=tx.transaction_id,
+                    expected_account_ids=[tx.account_id],
                 )
                 if not verify_res["ok"]:
                     raise RuntimeError(f"HTML proof verification failed: {verify_res['errors']}")
 
+                _emit_step("BEFORE_HTML_PUBLISH")
                 ev_dir.mkdir(parents=True, exist_ok=True)
                 os.replace(str(staged_html), str(final_html_path))
-                session.register_created_file(final_html_path, is_html_proof=True)
+                _emit_step("AFTER_HTML_PUBLISH_BEFORE_STAGE")
 
                 tx.evidence = updated_ev
                 tx.html_proof_relative_path = paths.to_relative_posix(final_html_path)
@@ -497,6 +923,7 @@ def commit_transaction(
                     proof_link_cp = paths.relative_hyperlink(cp_wb_path, final_html_path)
 
                 session.update_stage("HTML_GENERATED")
+                _emit_step("HTML_GENERATED")
                 if simulate_interrupt_at_stage == "HTML_GENERATED":
                     raise InterruptedError("Simulated interruption at HTML_GENERATED.")
 
@@ -526,9 +953,10 @@ def commit_transaction(
                     else tx.balance_before,
                 )
             wb = openpyxl.load_workbook(wb_path, data_only=False)
+            eff_prev_cycle = previous_income_cycle or registry.get_state("Current Active Income Cycle") or None
             carry_sheet = (
-                sanitize_sheet_title(previous_income_cycle)
-                if (start_new_income_cycle and previous_income_cycle)
+                sanitize_sheet_title(eff_prev_cycle)
+                if (start_new_income_cycle and eff_prev_cycle)
                 else None
             )
             ws = ensure_cycle_worksheet(
@@ -547,15 +975,26 @@ def commit_transaction(
             if tx.related_transaction_ids:
                 draw_visual_connections(ws, [[tx.transaction_id, *tx.related_transaction_ids]])
             atomic_save_workbook(wb, wb_path)
+            _emit_step("AFTER_PRIMARY_WB")
 
             f_check = validate_workbook_formulas(wb_path)
             if not f_check.ok:
                 raise RuntimeError(f"Primary Excel formula validation failed: {f_check.errors}")
 
             if tx.is_canonical:
-                registry.ensure_tx_id_registered(tx.transaction_id, tx.account_id, status="COMMITTED")
+                ev_fp = _compute_evidence_fingerprint(tx.account_id, source_evidence_files)
+                registry.ensure_tx_id_registered(
+                    tx.transaction_id,
+                    tx.account_id,
+                    status="COMMITTED",
+                    source_fingerprint=ev_fp,
+                    local_date_str=tx.local_date.isoformat(),
+                    local_time_str=tx.local_time.strftime("%H:%M:%S"),
+                    original_filenames=[ev.original_filename for ev, _ in source_evidence_files],
+                )
             if start_new_income_cycle:
                 registry.set_state("Current Active Income Cycle", tx.income_cycle)
+            _emit_step("AFTER_REGISTRY_TX_REG")
 
             session.update_stage("PRIMARY_COMMITTED")
             if simulate_interrupt_at_stage in ("PRIMARY_COMMITTED", "COMMITTED"):
@@ -589,6 +1028,7 @@ def commit_transaction(
                 )
                 append_transaction_to_sheet(cp_ws, counterparty_tx, proof_hyperlink=proof_link_cp)
                 atomic_save_workbook(cp_wb, cp_wb_path)
+                _emit_step("AFTER_COUNTERPARTY_WB")
 
                 cp_f_check = validate_workbook_formulas(cp_wb_path)
                 if not cp_f_check.ok:
@@ -599,14 +1039,33 @@ def commit_transaction(
                 if simulate_interrupt_at_stage == "COUNTERPARTY_COMMITTED":
                     raise InterruptedError("Simulated interruption at COUNTERPARTY_COMMITTED.")
 
+            # 4b. Provision confirmed new income cycle consistently across ALL other active accounts (Section 10)
+            provisioned_cycle_accounts: List[str] = []
+            if start_new_income_cycle:
+                skip_ids = {tx.account_id}
+                if counterparty_tx is not None:
+                    skip_ids.add(counterparty_tx.account_id)
+                provisioned_cycle_accounts = _provision_new_income_cycle_across_accounts(
+                    paths,
+                    registry,
+                    year=tx.year,
+                    new_cycle=tx.income_cycle,
+                    previous_cycle=eff_prev_cycle,
+                    skip_account_ids=skip_ids,
+                )
+                _emit_step("AFTER_CYCLE_PROVISION")
+                session.update_stage("CYCLE_PROVISIONED")
+                if simulate_interrupt_at_stage == "CYCLE_PROVISIONED":
+                    raise InterruptedError("Simulated interruption at CYCLE_PROVISIONED.")
+
             # 5. Apply settlement/obligation updates on original canonical Excel workbooks
             settlement_results: List[Dict[str, Any]] = []
             if settlement_targets:
-                for st in settlement_targets:
+                for st_idx, st in enumerate(settlement_targets):
                     res = apply_settlement_to_obligation(
                         paths=paths,
                         registry=registry,
-                        original_tx_id=str(st["original_tx_id"]),
+                        original_tx_id=normalize_tx_id(str(st["original_tx_id"])),
                         obligation_id=str(st["obligation_id"]),
                         settlement_tx=tx,
                         settled_amount=quantize_money(st["amount"]),
@@ -615,42 +1074,51 @@ def commit_transaction(
                         note=str(st.get("note") or ""),
                     )
                     settlement_results.append(res)
+                    _emit_step(f"AFTER_SETTLEMENT_UPDATE_{st_idx}")
                 session.update_stage("SETTLEMENTS_UPDATED")
                 if simulate_interrupt_at_stage == "SETTLEMENTS_UPDATED":
                     raise InterruptedError("Simulated interruption at SETTLEMENTS_UPDATED.")
 
-            # 6. Write derived JSON sidecars atomically beside HTML proofs
+            # 6. Write derived JSON sidecars atomically beside HTML proofs (already planned in checkpoint!)
             json_path = write_transaction_json(ev_dir, tx)
-            session.register_created_file(json_path)
+            _emit_step("AFTER_PRIMARY_JSON")
             cp_json_path: Optional[Path] = None
             if counterparty_tx is not None and cp_ev_dir is not None:
                 cp_json_path = write_transaction_json(cp_ev_dir, counterparty_tx)
-                session.register_created_file(cp_json_path)
+                _emit_step("AFTER_CP_JSON")
 
             session.update_stage("JSON_WRITTEN")
             if simulate_interrupt_at_stage == "JSON_WRITTEN":
                 raise InterruptedError("Simulated interruption at JSON_WRITTEN.")
 
-            # 7. One-way Master Synchronization (Excel-canonical!)
+            # 7. One-way Master Synchronization for ALL affected years (current & earlier-year settlements!)
             master_sync_res: Optional[Dict[str, Any]] = None
+            synced_master_years: Dict[int, Dict[str, Any]] = {}
             if sync_master:
-                master_sync_res = synchronize_master_workbook(
-                    paths, registry, tx.year, regenerate_json_from_excel=False
-                )
-                if settlement_targets:
-                    affected_years = {tx.year}
-                    for s_res in settlement_results:
-                        orig_wb = paths.resolve_relative(s_res["original_workbook"])
-                        orig_y = orig_wb.parent.name
-                        if orig_y.isdigit() and int(orig_y) not in affected_years:
-                            synchronize_master_workbook(
-                                paths, registry, int(orig_y), regenerate_json_from_excel=False
-                            )
-                            affected_years.add(int(orig_y))
+                for m_year in sorted(affected_master_years):
+                    m_res = synchronize_master_workbook(
+                        paths,
+                        registry,
+                        m_year,
+                        regenerate_json_from_excel=False,
+                        active_session=session,
+                    )
+                    synced_master_years[m_year] = m_res
+                    if m_year == tx.year:
+                        master_sync_res = m_res
+                    _emit_step(f"AFTER_MASTER_SYNC_{m_year}")
 
             session.update_stage("SYNCHRONIZED")
             if simulate_interrupt_at_stage == "SYNCHRONIZED":
                 raise InterruptedError("Simulated interruption at SYNCHRONIZED.")
+
+            # 7b. Persist approval consumption INSIDE ExecutionLock consistently with commitment!
+            _emit_step("BEFORE_APPROVAL_CONSUME")
+            mark_approval_consumed(paths, commit_approval_id, committed_tx_id=tx.transaction_id)
+            session.update_stage("APPROVAL_CONSUMED")
+            _emit_step("AFTER_APPROVAL_CONSUME")
+            if simulate_interrupt_at_stage == "APPROVAL_CONSUMED":
+                raise InterruptedError("Simulated interruption at APPROVAL_CONSUMED.")
 
             # 8. Optional centralized raw evidence deletion ONLY if a persisted deletion approval exists
             deleted_raw_files: List[str] = []
@@ -678,7 +1146,7 @@ def commit_transaction(
                         paths.to_relative_posix(p) for _, p in source_evidence_files if p.exists()
                     ]
 
-            # 9. CRITICAL (Audit #8): Run FINAL READ-ONLY VERIFICATION *BEFORE* deleting temporary rollback!
+            # 9. Run FINAL READ-ONLY VERIFICATION *BEFORE* deleting temporary rollback!
             final_verify = verify_transaction_integrity(
                 paths, registry, tx.transaction_id, check_master=sync_master
             )
@@ -688,6 +1156,7 @@ def commit_transaction(
                     f"{final_verify['errors']}"
                 )
 
+            _emit_step("BEFORE_CLEANUP")
             session.update_stage("CLEANING_TEMP")
             if simulate_interrupt_at_stage == "CLEANING_TEMP":
                 raise InterruptedError("Simulated interruption at CLEANING_TEMP.")
@@ -699,21 +1168,23 @@ def commit_transaction(
                 "ok": True,
                 "transaction_id": tx.transaction_id,
                 "account_id": tx.account_id,
+                "commit_approval_id": commit_approval_id,
                 "workbook": paths.to_relative_posix(wb_path),
                 "json_record": paths.to_relative_posix(json_path),
                 "html_proof": paths.to_relative_posix(final_html_path) if final_html_path else None,
                 "html_proof_sha256": tx.html_proof_sha256,
                 "counterparty_workbook": paths.to_relative_posix(cp_wb_path) if cp_wb_path else None,
                 "counterparty_json": paths.to_relative_posix(cp_json_path) if cp_json_path else None,
+                "provisioned_cycle_accounts": provisioned_cycle_accounts,
                 "settlement_updates": settlement_results,
                 "master_sync": master_sync_res,
+                "synced_master_years": sorted(synced_master_years.keys()),
                 "deleted_raw_files": deleted_raw_files,
                 "retained_raw_files": retained_raw_files,
                 "final_verification": final_verify,
             }
 
         except InterruptedError:
-            # Preserve temporary rollback copies & checkpoint for crash-recovery testing!
             raise
         except Exception:
             session.rollback()

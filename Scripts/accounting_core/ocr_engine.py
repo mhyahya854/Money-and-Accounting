@@ -592,6 +592,49 @@ SUMMARY_KEYWORDS = (
 )
 
 
+def _extract_items_from_html_tables(text: str) -> List[Dict[str, Any]]:
+    """Parse HTML `<table>` rows produced by PaddleOCR-VL on tabular receipts/invoices."""
+    items: List[Dict[str, Any]] = []
+    if not text or "<tr" not in text.lower():
+        return items
+    for tr_m in re.finditer(r"<tr[^>]*>(.*?)</tr>", text, re.IGNORECASE | re.DOTALL):
+        row_html = tr_m.group(1)
+        cells = [
+            re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", c)).strip()
+            for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row_html, re.IGNORECASE | re.DOTALL)
+        ]
+        if len(cells) < 2:
+            continue
+        first_low = cells[0].lower()
+        if any(h in first_low for h in ("item", "description", "product", "particulars")) or any(
+            k in first_low for k in SUMMARY_KEYWORDS
+        ):
+            continue
+        desc = cells[0]
+        if not desc or re.fullmatch(r"[\d.,\s]+", desc):
+            continue
+        nums: List[Tuple[int, Decimal]] = []
+        qty = 1
+        for idx, c in enumerate(cells[1:], start=1):
+            clean = re.sub(r"^(?:RM|MYR|SAR|PKR|USD)\s*", "", c, flags=re.IGNORECASE).replace(",", "").strip()
+            if re.fullmatch(r"\d+", clean) and idx == 1 and len(cells) >= 3:
+                qty = max(1, int(clean))
+            elif re.fullmatch(r"\d+\.\d{2}", clean):
+                nums.append((idx, quantize_money(clean)))
+        if nums:
+            line_total = nums[-1][1]
+            unit_price = nums[-2][1] if len(nums) >= 2 else quantize_money(line_total / Decimal(qty))
+            items.append(
+                {
+                    "quantity": qty,
+                    "description": desc,
+                    "unit_price": str(unit_price),
+                    "line_price": str(line_total),
+                }
+            )
+    return items
+
+
 def _extract_items_from_markdown_tables(md_text: str) -> List[Dict[str, Any]]:
     """Parse PaddleOCR-VL Markdown item tables cleanly into item dicts."""
     items: List[Dict[str, Any]] = []
@@ -783,8 +826,8 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
     if svm:
         info.service_charge_amount = quantize_money(svm.group(1))
 
-    # 8. Extract structured items (prefer Markdown tables from PaddleOCR-VL, else text line parser)
-    md_items = _extract_items_from_markdown_tables(md)
+    # 8. Extract structured items (prefer Markdown/HTML tables from PaddleOCR-VL, else text line parser)
+    md_items = _extract_items_from_markdown_tables(md) or _extract_items_from_html_tables(md or text)
     if md_items:
         info.items = md_items
     elif info.evidence_type in ("Receipt", "Invoice", "AdditionalProof"):
@@ -813,6 +856,22 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
                     }
                 )
                 continue
+            m_cols = re.match(r"^(.+?)\s+(\d{1,3})\s+([0-9,]+\.\d{2})\s+([0-9,]+\.\d{2})$", ln)
+            if m_cols:
+                desc = m_cols.group(1).strip()
+                qty = max(1, int(m_cols.group(2)))
+                unit_p = quantize_money(m_cols.group(3))
+                line_total = quantize_money(m_cols.group(4))
+                if quantize_money(unit_p * Decimal(qty)) == line_total:
+                    info.items.append(
+                        {
+                            "quantity": qty,
+                            "description": desc,
+                            "unit_price": str(unit_p),
+                            "line_price": str(line_total),
+                        }
+                    )
+                    continue
             m_simple = ITEM_LINE_SIMPLE_RE.match(ln)
             if m_simple:
                 desc = m_simple.group(1).strip()
@@ -834,6 +893,11 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
         info.warnings.append(
             f"INCOMPLETE DOCUMENT OCR: processed {len(ocr_result.processed_pages)} of "
             f"{ocr_result.total_pages} pages (skipped: {ocr_result.skipped_pages})."
+        )
+    if ocr_result.fallback_used:
+        info.warnings.append(
+            f"OCR FALLBACK USED ({ocr_result.engine}): {ocr_result.error or 'PaddleOCR-VL fell back to PP-OCR.'} "
+            "Verify every extracted item and total carefully."
         )
 
     return info
@@ -873,6 +937,12 @@ def extract_group_proposal(
         "expanded_items": [],
         "warnings": [],
         "raw_ocr_outputs": [],
+        "fallback_used": False,
+        "incomplete_evidence": False,
+        "fully_recognized": True,
+        "recognition_status": "COMPLETE",
+        "fallback_files": [],
+        "incomplete_files": [],
     }
 
     receipt_parsed: Optional[ParsedEvidenceInfo] = None
@@ -884,19 +954,73 @@ def extract_group_proposal(
                 "filename": raw.source_path.name,
                 "engine": raw.engine,
                 "evidence_type": ev_type,
+                "success": raw.success,
                 "total_pages": raw.total_pages,
                 "processed_pages": raw.processed_pages,
                 "skipped_pages": raw.skipped_pages,
                 "is_complete": raw.is_complete,
                 "fallback_used": raw.fallback_used,
+                "error": raw.error,
                 "raw_text": raw.raw_text,
             }
         )
-        proposal["warnings"].extend(parsed.warnings)
+        for w in parsed.warnings:
+            if w not in proposal["warnings"]:
+                proposal["warnings"].append(w)
+        if not raw.success:
+            proposal["incomplete_evidence"] = True
+            proposal["fully_recognized"] = False
+            msg = f"OCR FAILED for '{raw.source_path.name}': {raw.error or 'unknown error'}"
+            if msg not in proposal["warnings"]:
+                proposal["warnings"].append(msg)
+        if raw.fallback_used:
+            proposal["fallback_used"] = True
+            proposal["fully_recognized"] = False
+            proposal["fallback_files"].append(
+                {
+                    "filename": raw.source_path.name,
+                    "engine_used": raw.engine,
+                    "reason": raw.error or "PaddleOCR-VL fell back to PP-OCR",
+                }
+            )
+            fb_msg = (
+                f"OCR FALLBACK USED for '{raw.source_path.name}': {raw.error or 'used PP-OCR fallback'}."
+            )
+            if fb_msg not in proposal["warnings"]:
+                proposal["warnings"].append(fb_msg)
+        if not raw.is_complete or raw.skipped_pages:
+            proposal["incomplete_evidence"] = True
+            proposal["fully_recognized"] = False
+            proposal["incomplete_files"].append(
+                {
+                    "filename": raw.source_path.name,
+                    "total_pages": raw.total_pages,
+                    "processed_pages": list(raw.processed_pages),
+                    "skipped_pages": list(raw.skipped_pages),
+                }
+            )
+            inc_msg = (
+                f"INCOMPLETE PAGE PROCESSING for '{raw.source_path.name}': processed "
+                f"{len(raw.processed_pages)}/{raw.total_pages} pages (skipped: {raw.skipped_pages})."
+            )
+            if inc_msg not in proposal["warnings"]:
+                proposal["warnings"].append(inc_msg)
         if ev_type in ("Receipt", "Invoice") and receipt_parsed is None:
             receipt_parsed = parsed
         elif ev_type in ("BankScreenshot", "SMS", "PaymentConfirmation") and bank_parsed is None:
             bank_parsed = parsed
+
+    if not evidence_entries:
+        proposal["fully_recognized"] = False
+        proposal["recognition_status"] = "NO_OCR_INPUT"
+    elif proposal["incomplete_evidence"] and proposal["fallback_used"]:
+        proposal["recognition_status"] = "INCOMPLETE_AND_FALLBACK"
+    elif proposal["incomplete_evidence"]:
+        proposal["recognition_status"] = "INCOMPLETE_PAGES"
+    elif proposal["fallback_used"]:
+        proposal["recognition_status"] = "FALLBACK_USED"
+    else:
+        proposal["recognition_status"] = "COMPLETE"
 
     if receipt_parsed is not None:
         proposal["merchant"] = receipt_parsed.merchant

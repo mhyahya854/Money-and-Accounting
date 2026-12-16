@@ -1,114 +1,157 @@
-"""One-way deterministic Master Workbook synchronization (`sync_master.py`).
+"""One-way deterministic, transactionally safe Master Workbook synchronization (`sync_master.py`).
 
-Audit Round 1 fix (Section 2 — Make Excel Genuinely Canonical):
-- Discovers ALL transactions directly by parsing canonical individual account `.xlsx`
-  workbooks (`parse_canonical_workbook`), NEVER by iterating over JSON sidecars.
-- Manual transactions created directly in canonical Excel WITHOUT JSON appear in Master
-  and can automatically generate their financial JSON record.
-- Manual edits to descriptions, categories, prices, or totals in canonical Excel take
-  authoritative priority; discrepancies are reported and reconciled into JSON + Master.
-- Missing or corrupted JSON sidecars never break Master sync or accounting; non-financial
-  metadata (OCR text, evidence hashes) is preserved when available and marked unavailable
-  when missing.
+Audit Round 2 upgrades (Sections 1, 4, 8):
+- Protected by atomic `ExecutionLock` and `TemporaryRollbackSession` (snapshots Account Registry,
+  Master workbook, and EVERY affected JSON sidecar before mutating anything; registers newly
+  generated JSON sidecars before writing; rolls back cleanly on any failure).
+- Performs full read-only discovery, formula validation, transfer-pair / duplicate-ID validation,
+  and staged Master formula verification BEFORE writing a single live JSON sidecar or Master file.
+- NEVER consolidates unrelated transactions merely because they share an ID and one is a transfer
+  (delegates strictly to `transfers.validate_and_consolidate_same_id_legs`).
+- Supports explicit owner-approved Master overwrite resolution (`master_overwrite_approval_id`)
+  when a manual Master edit is detected.
+- Sorts income-cycle worksheets chronologically (never by account discovery order!).
+- Orders transactions inside Master chronologically across countries & timezones using verified
+  absolute UTC instants when timezone/offset is known, displaying original local date/time/country,
+  and never inventing timestamps when timezone information is unresolved.
+- Produces deterministic financial content & reports pure financial digest (`financial_digest`)
+  excluding volatile timestamps and ZIP metadata.
 """
 
 from __future__ import annotations
 
 import os
-import shutil
+import re
+import uuid
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import openpyxl
 
+from .approvals import mark_approval_consumed, verify_master_overwrite_approval
 from .excel_engine import (
     atomic_save_workbook,
+    compute_workbook_financial_digest,
     create_blank_master_workbook,
     parse_canonical_workbook,
     rebuild_sheet_with_transactions,
+    verify_workbook_block_formula_semantics,
 )
 from .formula_eval import validate_workbook_formulas
 from .html_proof import sha256_file
-from .json_records import merge_and_sync_json_from_excel
-from .models import TransactionItem, TransactionRecord
-from .money import quantize_money
+from .json_records import (
+    find_json_for_tx_id,
+    merge_and_sync_json_from_excel,
+    transaction_json_path,
+    write_transaction_json,
+)
+from .locking import ExecutionLock
+from .models import TransactionRecord
+from .numbering import normalize_tx_id, parse_canonical_tx_number
 from .paths import ProjectPaths
+from .recovery import TemporaryRollbackSession
 from .registry import AccountRegistry
+from .transfers import validate_and_consolidate_same_id_legs
+from .travel import _resolve_verified_utc
 
 
 class ManualMasterEditError(RuntimeError):
     """Raised when the Master workbook was manually altered outside synchronization."""
 
 
-def _consolidate_transfer_pair(
-    tx_legs: List[TransactionRecord],
-) -> TransactionRecord:
-    outgoing = next((t for t in tx_legs if t.flow_direction == "outgoing"), tx_legs[0])
-    incoming = next((t for t in tx_legs if t.flow_direction == "incoming"), None)
-    if incoming is None or incoming is outgoing:
-        return outgoing
+_MONTH_NUM = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_CYCLE_DMONY_RE = re.compile(
+    r"\b(0?[1-9]|[12]\d|3[01])\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(20\d{2})\b",
+    re.IGNORECASE,
+)
+_CYCLE_ISO_RE = re.compile(r"\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b")
 
-    note_leg = (
-        f"Transfer: {outgoing.account_display_name} (-{quantize_money(outgoing.verified_total):.2f} {outgoing.currency}) "
-        f"→ {incoming.account_display_name} (+{quantize_money(incoming.verified_total):.2f} {incoming.currency})"
-    )
-    items: List[TransactionItem] = []
-    for idx, it in enumerate(outgoing.items):
-        cloned = TransactionItem.from_dict(it.to_dict())
-        if idx == 0:
-            extra = (
-                f"To {incoming.account_display_name}: +{quantize_money(incoming.verified_total):.2f} "
-                f"{incoming.currency} (Bal after: {quantize_money(incoming.balance_after):.2f} {incoming.currency})"
-            )
-            cloned.note = f"{cloned.note} | {extra}".strip(" |") if cloned.note else extra
-        items.append(cloned)
 
-    return TransactionRecord(
-        transaction_id=outgoing.transaction_id,
-        account_id=outgoing.account_id,
-        account_display_name=f"{outgoing.account_display_name} → {incoming.account_display_name}",
-        currency=outgoing.currency,
-        transaction_type=outgoing.transaction_type,
-        title=outgoing.title,
-        summary_description=note_leg,
-        primary_category=outgoing.primary_category,
-        primary_subcategory=outgoing.primary_subcategory,
-        local_date=outgoing.local_date,
-        local_time=outgoing.local_time,
-        country=outgoing.country,
-        income_cycle=outgoing.income_cycle,
-        items=items,
-        verified_total=outgoing.verified_total,
-        balance_before=outgoing.balance_before,
-        balance_after=outgoing.balance_after,
-        local_timezone=outgoing.local_timezone,
-        utc_offset=outgoing.utc_offset,
-        bank_timestamp=outgoing.bank_timestamp,
-        bank_timezone=outgoing.bank_timezone,
-        gps_coordinates=outgoing.gps_coordinates,
-        location_name=outgoing.location_name,
-        merchant=outgoing.merchant,
-        receipt_number=outgoing.receipt_number,
-        bank_reference=outgoing.bank_reference,
-        purchase_currency=incoming.currency if incoming.currency != outgoing.currency else None,
-        purchase_amount=incoming.verified_total if incoming.currency != outgoing.currency else None,
-        exchange_rate=outgoing.exchange_rate,
-        flow_direction="outgoing",
-        counterparty_account_id=incoming.account_id,
-        counterparty_account_display=incoming.account_display_name,
-        counterparty_currency=incoming.currency,
-        counterparty_amount=incoming.verified_total,
-        related_transaction_ids=sorted(
-            set(outgoing.related_transaction_ids) | set(incoming.related_transaction_ids)
-        ),
-        obligations=list(outgoing.obligations) + list(incoming.obligations),
-        evidence=outgoing.evidence or incoming.evidence,
-        html_proof_relative_path=outgoing.html_proof_relative_path or incoming.html_proof_relative_path,
-        html_proof_sha256=outgoing.html_proof_sha256 or incoming.html_proof_sha256,
-        canonical_evidence_account_id=outgoing.canonical_evidence_account_id or outgoing.account_id,
-        is_canonical=outgoing.is_canonical,
-    )
+def _parse_cycle_start_date(cycle_title: str) -> Optional[date]:
+    """Parse chronological start date from an income-cycle title if present."""
+    m1 = _CYCLE_DMONY_RE.search(cycle_title)
+    if m1:
+        try:
+            return date(int(m1.group(3)), _MONTH_NUM[m1.group(2)[:3].lower()], int(m1.group(1)))
+        except ValueError:
+            pass
+    m2 = _CYCLE_ISO_RE.search(cycle_title)
+    if m2:
+        try:
+            return date(int(m2.group(1)), int(m2.group(2)), int(m2.group(3)))
+        except ValueError:
+            pass
+    return None
+
+
+def _cycle_chronological_sort_key(
+    cycle_title: str, txs: List[TransactionRecord]
+) -> Tuple[date, date, str]:
+    """Deterministic chronological sort key for income-cycle worksheets."""
+    parsed_start = _parse_cycle_start_date(cycle_title)
+    earliest_tx_date = min((t.local_date for t in txs), default=date.max)
+    primary_date = parsed_start if parsed_start is not None else earliest_tx_date
+    return (primary_date, earliest_tx_date, cycle_title.lower())
+
+
+def _sort_transactions_chronologically(
+    txs: List[TransactionRecord],
+) -> Tuple[List[TransactionRecord], List[str]]:
+    """Order Master transactions chronologically across countries and timezones.
+
+    Uses verified absolute UTC timestamps whenever local_timezone or utc_offset is known,
+    while preserving original local date/time/country for Excel display. NEVER invents
+    a timezone or UTC timestamp when timezone info is unresolved (emits a clear warning).
+    """
+    warnings: List[str] = []
+    utc_map: Dict[int, Optional[datetime]] = {}
+    countries = {t.country.strip().lower() for t in txs if t.country}
+    unresolved_txs: List[TransactionRecord] = []
+
+    for idx, tx in enumerate(txs):
+        utc_dt = _resolve_verified_utc(
+            local_date_val=tx.local_date,
+            local_time_val=tx.local_time,
+            local_timezone=tx.local_timezone,
+            utc_offset=tx.utc_offset,
+        )
+        utc_map[idx] = utc_dt
+        if utc_dt is None:
+            unresolved_txs.append(tx)
+
+    if unresolved_txs and (len(countries) > 1 or any(v is not None for v in utc_map.values())):
+        ids = ", ".join(sorted({t.transaction_id for t in unresolved_txs}))
+        warnings.append(
+            f"Unresolved timezone/UTC offset on Tx [{ids}]: absolute cross-timezone ordering "
+            "cannot be guaranteed without verified timezone metadata (no timestamps were invented)."
+        )
+
+    def _sort_key(pair: Tuple[int, TransactionRecord]) -> Tuple[datetime, int, int, str, str]:
+        idx, tx = pair
+        utc_dt = utc_map[idx]
+        if utc_dt is not None:
+            cmp_dt = utc_dt.replace(tzinfo=None)
+            tz_rank = 0
+        else:
+            # Never invent/mutate a UTC timestamp on `tx`; fall back cleanly to local wall time
+            cmp_dt = datetime.combine(tx.local_date, tx.local_time)
+            tz_rank = 1
+        num_id = parse_canonical_tx_number(tx.transaction_id)
+        return (
+            cmp_dt,
+            tz_rank,
+            num_id if num_id is not None else 10**9,
+            tx.transaction_id,
+            tx.account_id,
+        )
+
+    ordered = [tx for _, tx in sorted(enumerate(txs), key=_sort_key)]
+    return ordered, warnings
 
 
 def discover_available_years(paths: ProjectPaths, registry: AccountRegistry) -> List[int]:
@@ -129,129 +172,258 @@ def synchronize_master_workbook(
     year: int,
     force_overwrite_manual_edit: bool = False,
     regenerate_json_from_excel: bool = True,
+    *,
+    master_overwrite_approval_id: Optional[str] = None,
+    active_session: Optional[TemporaryRollbackSession] = None,
+    on_sync_step: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Rebuild `Master Records/<year>/<year>.xlsx` strictly from canonical account Excel workbooks."""
-    master_path = paths.master_workbook(year)
-    stored_hashes = registry.get_master_sync_hashes()
-    expected_hash = stored_hashes.get(str(year))
+    """Rebuild `Master Records/<year>/<year>.xlsx` transactionally & strictly one-way from
+    canonical account Excel workbooks.
+    """
+    with ExecutionLock(paths.temporary_dir, owner_script="sync_master.py", wait_timeout=5.0):
+        master_path = paths.master_workbook(year)
+        stored_hashes = registry.get_master_sync_hashes()
+        expected_hash = stored_hashes.get(str(year))
 
-    if master_path.exists() and expected_hash:
-        actual_hash = sha256_file(master_path)
-        if actual_hash != expected_hash and not force_overwrite_manual_edit:
-            raise ManualMasterEditError(
-                f"Manual edit detected in Master workbook {master_path} "
-                f"(expected SHA-256 {expected_hash[:12]}..., found {actual_hash[:12]}...). "
-                "Master workbooks are read-only derived views. Apply corrections to the "
-                "canonical individual account workbook first, then re-run synchronization."
+        # 1. Detect unexpected manual Master edits BEFORE mutating any file (including JSONs!)
+        verified_master_approval: Optional[Dict[str, Any]] = None
+        if master_path.exists() and expected_hash:
+            actual_hash = sha256_file(master_path)
+            if actual_hash != expected_hash:
+                if master_overwrite_approval_id:
+                    verified_master_approval = verify_master_overwrite_approval(
+                        paths,
+                        master_overwrite_approval_id,
+                        year=year,
+                        current_master_sha256=actual_hash,
+                    )
+                elif not force_overwrite_manual_edit:
+                    raise ManualMasterEditError(
+                        f"Manual edit detected in Master workbook {master_path} "
+                        f"(expected SHA-256 {expected_hash[:12]}..., found {actual_hash[:12]}...). "
+                        "Master workbooks are read-only derived views. Apply corrections to the "
+                        "canonical individual account workbook first, then authorize overwrite via "
+                        "explicit owner approval (`owner-approve-master-overwrite`)."
+                    )
+
+        # 2. Global canonical duplicate-ID guard across all years/accounts BEFORE rebuilding
+        global_dup_conflicts = registry.find_canonical_duplicate_id_conflicts()
+        if global_dup_conflicts:
+            raise ValueError(
+                f"Cannot synchronize Master {year}: canonical Excel duplicate Transaction ID "
+                f"conflict(s) detected: {'; '.join(global_dup_conflicts)}"
             )
 
-    accounts = registry.list_accounts(include_closed=True)
-    discrepancies: List[str] = []
-    json_reconciliation_reports: List[Dict[str, Any]] = []
-    cycle_tx_map: Dict[str, List[TransactionRecord]] = {}
-    cycle_order: List[str] = []
+        accounts = registry.list_accounts(include_closed=True)
+        accounts_by_id = {a.account_id: a for a in accounts}
+        discrepancies: List[str] = []
+        chronology_warnings: List[str] = []
+        json_reconciliation_reports: List[Dict[str, Any]] = []
+        pending_json_writes: List[Tuple[Path, TransactionRecord, Path]] = []
+        cycle_tx_map: Dict[str, List[TransactionRecord]] = {}
 
-    for acc in accounts:
-        wb_path = paths.account_workbook(acc.relative_folder, year)
-        ev_dir = paths.account_evidence_dir(acc.relative_folder, year)
-        if not wb_path.exists():
-            continue
+        # Phase A: Read-only discovery, validation, and in-memory JSON reconciliation (ZERO mutations yet!)
+        for acc in accounts:
+            wb_path = paths.account_workbook(acc.relative_folder, year)
+            ev_dir = paths.account_evidence_dir(acc.relative_folder, year)
+            if not wb_path.exists():
+                continue
 
-        # 1. Discover transactions DIRECTLY from canonical Excel (ZERO dependence on JSON!)
-        excel_txs, formula_res = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
-        if not formula_res.ok:
-            raise RuntimeError(
-                f"Canonical workbook formula error in {wb_path}: {formula_res.errors}"
-            )
+            excel_txs, formula_res = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            if not formula_res.ok:
+                raise RuntimeError(
+                    f"Canonical workbook formula error in {wb_path}: {formula_res.errors}"
+                )
+            sem_res = verify_workbook_block_formula_semantics(wb_path, is_master=False)
+            if not sem_res["ok"]:
+                raise RuntimeError(
+                    f"Canonical workbook accounting error in {wb_path}: {sem_res['errors']}"
+                )
 
-        # 2. Reconcile / regenerate JSON sidecars FROM canonical Excel (Excel wins every financial conflict!)
-        for excel_tx in excel_txs:
-            reconciled_tx, j_rep = merge_and_sync_json_from_excel(
-                paths=paths,
-                evidence_dir=ev_dir,
-                excel_tx=excel_tx,
-                write_updated_json=regenerate_json_from_excel,
-            )
-            json_reconciliation_reports.append(j_rep)
-            for d in j_rep["discrepancies"]:
-                discrepancies.append(f"Tx {excel_tx.transaction_id} ({acc.display_name}): {d}")
+            for excel_tx in excel_txs:
+                # Reconcile IN MEMORY FIRST (`write_updated_json=False`) so no partial JSON updates occur on failure!
+                reconciled_tx, j_rep = merge_and_sync_json_from_excel(
+                    paths=paths,
+                    evidence_dir=ev_dir,
+                    excel_tx=excel_tx,
+                    write_updated_json=False,
+                )
+                json_reconciliation_reports.append(j_rep)
+                for d in j_rep["discrepancies"]:
+                    discrepancies.append(f"Tx {excel_tx.transaction_id} ({acc.display_name}): {d}")
 
-            if reconciled_tx.income_cycle not in cycle_tx_map:
-                cycle_tx_map[reconciled_tx.income_cycle] = []
-                cycle_order.append(reconciled_tx.income_cycle)
-            cycle_tx_map[reconciled_tx.income_cycle].append(reconciled_tx)
+                needs_write = regenerate_json_from_excel and (
+                    j_rep["json_status"] in ("missing", "corrupted", "reconciled_from_excel")
+                )
+                if needs_write:
+                    target_jp = transaction_json_path(ev_dir, reconciled_tx)
+                    pending_json_writes.append((ev_dir, reconciled_tx, target_jp))
 
-    # 3. Stage Master workbook atomically in Z-Temporary before publishing
-    paths.temporary_dir.mkdir(parents=True, exist_ok=True)
-    staged_master = paths.temporary_dir / f"staged_master_{year}.xlsx"
+                cycle_tx_map.setdefault(reconciled_tx.income_cycle, []).append(reconciled_tx)
 
-    if not cycle_order:
-        create_blank_master_workbook(staged_master, year=year)
-    else:
-        wb = openpyxl.Workbook()
-        default_sheet = wb.active
+        # Sort income-cycle worksheets CHRONOLOGICALLY (never by account discovery order!)
+        cycle_order = sorted(
+            cycle_tx_map.keys(),
+            key=lambda c: _cycle_chronological_sort_key(c, cycle_tx_map[c]),
+        )
 
-        for cycle_title in cycle_order:
-            raw_txs = cycle_tx_map[cycle_title]
+        # Stage Master workbook in Z-Temporary & validate ALL formulas BEFORE any live mutations!
+        paths.temporary_dir.mkdir(parents=True, exist_ok=True)
+        staged_master = paths.temporary_dir / f"staged_master_{year}_{uuid.uuid4().hex[:8]}.xlsx"
 
-            by_tx_id: Dict[str, List[TransactionRecord]] = {}
-            for tx in raw_txs:
-                by_tx_id.setdefault(tx.transaction_id, []).append(tx)
+        try:
+            if not cycle_order:
+                create_blank_master_workbook(staged_master, year=year)
+            else:
+                wb = openpyxl.Workbook()
+                default_sheet = wb.active
 
-            consolidated: List[TransactionRecord] = []
-            for tx_id, legs in by_tx_id.items():
-                if len(legs) > 1 and any(leg.table_theme == "transfer" for leg in legs):
-                    consolidated.append(_consolidate_transfer_pair(legs))
-                else:
-                    consolidated.extend(legs)
+                for cycle_title in cycle_order:
+                    raw_txs = cycle_tx_map[cycle_title]
 
-            consolidated.sort(key=lambda t: (t.local_date, t.local_time, t.transaction_id))
+                    by_tx_id: Dict[str, List[TransactionRecord]] = {}
+                    for tx in raw_txs:
+                        by_tx_id.setdefault(normalize_tx_id(tx.transaction_id), []).append(tx)
 
-            links: Dict[str, Optional[str]] = {}
-            bal_overrides: Dict[Tuple[str, str], Decimal] = {}
-            for tx in consolidated:
-                bal_overrides[(tx.transaction_id, tx.account_id)] = tx.balance_before
-                if tx.html_proof_relative_path:
-                    proof_abs = paths.resolve_relative(tx.html_proof_relative_path)
-                    links[tx.transaction_id] = paths.relative_hyperlink(master_path, proof_abs)
-                else:
-                    links[tx.transaction_id] = None
+                    consolidated: List[TransactionRecord] = []
+                    for norm_tid, legs in by_tx_id.items():
+                        consolidated.append(
+                            validate_and_consolidate_same_id_legs(
+                                norm_tid, legs, accounts_by_id=accounts_by_id
+                            )
+                        )
 
-            rebuild_sheet_with_transactions(
-                wb=wb,
-                year=year,
-                cycle_title=cycle_title,
-                account_display="All Accounts",
-                currency="",
-                transactions=consolidated,
-                proof_hyperlinks=links,
-                is_master=True,
-                master_balance_overrides=bal_overrides,
-            )
+                    consolidated, cycle_warns = _sort_transactions_chronologically(consolidated)
+                    chronology_warnings.extend(cycle_warns)
 
-        if default_sheet.title in wb.sheetnames and len(wb.sheetnames) > 1:
-            del wb[default_sheet.title]
-        atomic_save_workbook(wb, staged_master)
+                    links: Dict[str, Optional[str]] = {}
+                    bal_overrides: Dict[Tuple[str, str], Decimal] = {}
+                    for tx in consolidated:
+                        bal_overrides[(tx.transaction_id, tx.account_id)] = tx.balance_before
+                        if tx.html_proof_relative_path:
+                            proof_abs = paths.resolve_relative(tx.html_proof_relative_path)
+                            links[tx.transaction_id] = paths.relative_hyperlink(master_path, proof_abs)
+                        else:
+                            links[tx.transaction_id] = None
 
-    # 4. Validate every Excel formula in staged Master BEFORE publishing!
-    formula_res = validate_workbook_formulas(staged_master)
-    if not formula_res.ok:
-        staged_master.unlink(missing_ok=True)
-        raise RuntimeError(f"Master workbook formula validation failed: {formula_res.errors}")
+                    rebuild_sheet_with_transactions(
+                        wb=wb,
+                        year=year,
+                        cycle_title=cycle_title,
+                        account_display="All Accounts",
+                        currency="",
+                        transactions=consolidated,
+                        proof_hyperlinks=links,
+                        is_master=True,
+                        master_balance_overrides=bal_overrides,
+                    )
 
-    master_path.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(str(staged_master), str(master_path))
-    new_hash = sha256_file(master_path)
-    registry.set_master_sync_hash(year, new_hash)
+                if default_sheet.title in wb.sheetnames and len(wb.sheetnames) > 1:
+                    del wb[default_sheet.title]
+                atomic_save_workbook(wb, staged_master)
 
-    return {
-        "ok": True,
-        "year": year,
-        "master_workbook": paths.to_relative_posix(master_path),
-        "master_sha256": new_hash,
-        "cycles_synced": cycle_order,
-        "formula_count": formula_res.formula_count,
-        "libreoffice_checked": formula_res.libreoffice_checked,
-        "discrepancies": discrepancies,
-        "json_reconciliation": json_reconciliation_reports,
-    }
+            formula_res = validate_workbook_formulas(staged_master)
+            if not formula_res.ok:
+                raise RuntimeError(f"Master workbook formula validation failed: {formula_res.errors}")
+            master_sem = verify_workbook_block_formula_semantics(staged_master, is_master=True)
+            if not master_sem["ok"]:
+                raise RuntimeError(f"Master workbook accounting validation failed: {master_sem['errors']}")
+
+            if on_sync_step is not None:
+                on_sync_step("AFTER_STAGED_MASTER_VALIDATED")
+
+            # Phase B: Transactional Mutation with TemporaryRollbackSession!
+            owns_session = active_session is None
+            session = active_session
+            if session is None:
+                session = TemporaryRollbackSession(
+                    paths,
+                    tx_id=f"SYNC_{year}",
+                    account_id="MASTER",
+                    checkpoint_filename=f"checkpoint_sync_master_{year}.json",
+                    session_prefix=f"sync_master_{year}",
+                )
+                session.operation_type = "sync_master"
+                session.start(extra_meta={"year": year})
+
+            try:
+                # Snapshot EVERY file about to be modified BEFORE mutating anything!
+                session.snapshot_existing_file(paths.account_registry)
+                session.snapshot_existing_file(master_path)
+                for ev_dir, r_tx, target_jp in pending_json_writes:
+                    existing_jp = find_json_for_tx_id(ev_dir, r_tx.transaction_id)
+                    if existing_jp is not None and existing_jp.exists():
+                        session.snapshot_existing_file(existing_jp)
+                    if target_jp.exists():
+                        session.snapshot_existing_file(target_jp)
+                    else:
+                        session.register_planned_created_file(target_jp)
+
+                if owns_session:
+                    session.update_stage("STAGED")
+
+                # 1. Write reconciled JSON sidecars atomically
+                written_jsons: List[str] = []
+                for idx_j, (ev_dir, r_tx, target_jp) in enumerate(pending_json_writes):
+                    saved_p = write_transaction_json(ev_dir, r_tx)
+                    written_jsons.append(paths.to_relative_posix(saved_p))
+                    if on_sync_step is not None:
+                        on_sync_step(f"AFTER_JSON_WRITE_{idx_j}")
+                if pending_json_writes and owns_session:
+                    session.update_stage("JSON_WRITTEN")
+                if on_sync_step is not None:
+                    on_sync_step("BEFORE_MASTER_PUBLISH")
+
+                # 2. Publish validated staged Master atomically
+                master_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(str(staged_master), str(master_path))
+                new_hash = sha256_file(master_path)
+                if on_sync_step is not None:
+                    on_sync_step("AFTER_MASTER_PUBLISH")
+
+                # 3. Update Account Registry Master sync hash
+                if on_sync_step is not None:
+                    on_sync_step("BEFORE_REGISTRY_UPDATE")
+                registry.set_master_sync_hash(year, new_hash)
+                if verified_master_approval is not None and master_overwrite_approval_id:
+                    mark_approval_consumed(paths, master_overwrite_approval_id)
+                if on_sync_step is not None:
+                    on_sync_step("AFTER_REGISTRY_UPDATE")
+
+                fin_digest = compute_workbook_financial_digest(master_path)
+
+                if owns_session:
+                    session.update_stage("COMPLETED")
+                    session.cleanup()
+
+                # Update report entries to reflect actual JSON writes
+                written_set = set(written_jsons)
+                for rep in json_reconciliation_reports:
+                    if rep.get("json_status") in ("missing", "corrupted", "reconciled_from_excel") and regenerate_json_from_excel:
+                        rep["json_updated"] = True
+
+                return {
+                    "ok": True,
+                    "year": year,
+                    "master_workbook": paths.to_relative_posix(master_path),
+                    "master_sha256": new_hash,
+                    "financial_digest": fin_digest,
+                    "cycles_synced": cycle_order,
+                    "formula_count": formula_res.formula_count,
+                    "libreoffice_checked": formula_res.libreoffice_checked,
+                    "discrepancies": discrepancies,
+                    "chronology_warnings": chronology_warnings,
+                    "json_files_updated": written_jsons,
+                    "json_reconciliation": json_reconciliation_reports,
+                }
+            except InterruptedError:
+                staged_master.unlink(missing_ok=True)
+                raise
+            except Exception:
+                staged_master.unlink(missing_ok=True)
+                if owns_session:
+                    session.rollback()
+                raise
+        except Exception:
+            staged_master.unlink(missing_ok=True)
+            raise

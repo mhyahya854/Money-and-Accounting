@@ -414,6 +414,29 @@ def _compare_excel_vs_json_financials(
         diffs.append(f"local_date: Excel={excel_tx.local_date} vs JSON={json_tx.local_date}")
     if excel_tx.country != json_tx.country:
         diffs.append(f"country: Excel={excel_tx.country!r} vs JSON={json_tx.country!r}")
+    if excel_tx.flow_direction != json_tx.flow_direction:
+        diffs.append(f"flow_direction: Excel={excel_tx.flow_direction!r} vs JSON={json_tx.flow_direction!r}")
+    if sorted(set(excel_tx.related_transaction_ids)) != sorted(set(json_tx.related_transaction_ids)):
+        diffs.append(
+            f"related_transaction_ids: Excel={excel_tx.related_transaction_ids} vs JSON={json_tx.related_transaction_ids}"
+        )
+    if len(excel_tx.obligations) != len(json_tx.obligations):
+        diffs.append(f"obligations_count: Excel={len(excel_tx.obligations)} vs JSON={len(json_tx.obligations)}")
+    else:
+        for eo, jo in zip(excel_tx.obligations, json_tx.obligations):
+            eo.refresh_status()
+            jo.refresh_status()
+            if (
+                eo.obligation_id != jo.obligation_id
+                or eo.status != jo.status
+                or quantize_money(eo.original_amount) != quantize_money(jo.original_amount)
+                or quantize_money(eo.settled_amount) != quantize_money(jo.settled_amount)
+                or quantize_money(eo.remaining_amount) != quantize_money(jo.remaining_amount)
+            ):
+                diffs.append(
+                    f"obligation {eo.obligation_id}: Excel=({eo.status}, rem={eo.remaining_amount}) "
+                    f"vs JSON=({jo.status}, rem={jo.remaining_amount})"
+                )
     if excel_tx.primary_category != json_tx.primary_category or excel_tx.primary_subcategory != json_tx.primary_subcategory:
         diffs.append(
             f"primary_classification: Excel=({excel_tx.primary_category}/{excel_tx.primary_subcategory}) "
@@ -503,7 +526,11 @@ def merge_and_sync_json_from_excel(
         if existing_json_tx.ocr_verification:
             excel_tx.ocr_verification = existing_json_tx.ocr_verification
         if existing_json_tx.owner_approval:
-            excel_tx.owner_approval = existing_json_tx.owner_approval
+            # Merge while preserving any commit_approval_id read from canonical Excel META
+            merged_appr = dict(existing_json_tx.owner_approval)
+            if excel_tx.owner_approval.get("commit_approval_id") and not merged_appr.get("commit_approval_id"):
+                merged_appr["commit_approval_id"] = excel_tx.owner_approval["commit_approval_id"]
+            excel_tx.owner_approval = merged_appr
         excel_tx.metadata_provenance = {
             "source": "canonical_excel_with_json_sidecar",
             "reconciled_at": datetime.now().isoformat(timespec="seconds"),

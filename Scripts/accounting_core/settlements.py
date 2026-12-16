@@ -100,7 +100,7 @@ def _reload_cycle_transactions_from_excel(
             else:
                 links[merged.transaction_id] = None
 
-    cycle_txs.sort(key=lambda t: (t.local_date, t.local_time, t.transaction_id))
+    # Preserve exact canonical worksheet order rather than silently reordering transactions
     return cycle_txs, links
 
 
