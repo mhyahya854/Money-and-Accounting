@@ -2,15 +2,17 @@
 
 A durable, self-contained, local-first personal accounting system designed to run offline for decades across **Windows** and **CachyOS (Linux)** with zero dependence on cloud AI, subscriptions, or proprietary extensions.
 
-- **Excel (`.xlsx`)** is the canonical accounting system (individual account workbooks are authoritative; Master workbooks are derived one-way).
+- **Excel (`.xlsx`)** is the canonical accounting system (individual account workbooks are authoritative; Master workbooks and financial JSON sidecars are derived/reconciled directly from Excel).
 - **Python (`Scripts/Raw.py` and `Scripts/Transaction.py`)** executes deterministic accounting, validation, evidence packaging, synchronization, rollback, and recovery.
-- **PaddleOCR (`v3.8.0`)** runs locally (`PP-OCR` for fast triage/naming, `PaddleOCR-VL-1.8` for layout/receipt parsing).
-- **JSON** stores structured supporting records beside each transaction's evidence.
-- **HTML** preserves lossless, immutable, 100% offline transaction proofs with byte-exact file extraction.
+- **PaddleOCR (`v3.8.0`)** runs locally (`PP-OCR` for fast triage/naming, `PaddleOCR-VL-1.8` for layout/receipt parsing and automatic item extraction across complete multi-page PDFs).
+- **JSON** stores structured supporting records beside each transaction's evidence (reconciled from canonical Excel; preserves non-financial metadata such as OCR transcripts and evidence hashes when available).
+- **HTML** preserves lossless, immutable, 100% offline transaction proofs with byte-exact file extraction and complete multi-page PDF previews.
 - **AI is optional**: identical verified inputs produce identical accounting results whether operated manually, by a 360M-parameter local model, by a cloud AI, or by Python scripts alone.
 
-> **Current Status — Development Foundation Complete (Live Accounting Not Yet Started):**
+> **Current Status — Development Foundation & Audit Round 1 Complete (Live Accounting Not Yet Started):**
 > All workbooks are initialized as blank/uninitialized templates. Actual opening balances, opening account dates, initial income-cycle dates, cross-year cycle policy, and historical pre-21 December 2026 conventions remain intentionally deferred until authorized by the owner.
+>
+> **Verification Scope Note:** Formula recalculation and visual rendering have been verified on Windows using open-source **LibreOffice Calc (`26.8.3.1`)**. Microsoft Excel is not installed on the development workstation and has not been natively tested. CachyOS dependency scripts and specifications are prepared for reproducibility, but native CachyOS installation and execution have not yet been verified on a booted CachyOS machine.
 
 ---
 
@@ -84,7 +86,7 @@ All Python dependencies live inside isolated OS-specific local virtual environme
 
 ```powershell
 cd "Scripts\PaddleOCR Dependencies\Windows Dependencies"
-.\setup_windows.ps1 -PythonExe "C:\Users\mhyah\AppData\Local\Programs\Python\Python311\python.exe"
+.\setup_windows.ps1 -PythonExe "<path-to-python311>\python.exe"
 ```
 
 - Automatically uses a temporary `subst` drive during `pip install` so packages with deep paths install cleanly even when Windows `LongPathsEnabled` is `0`.
@@ -128,7 +130,7 @@ python Scripts\Raw.py --json
 python3 Scripts/Raw.py
 ```
 
-`Raw.py` runs lightweight local `PP-OCR`, reserves global canonical transaction numbers, and renames recognized files **directly in place inside `Z-Raw/`** (for example, `01_2026-12-26_163000_Transaction01_01-Receipt.jpg`). It never edits Excel workbooks, commits transactions, or deletes files, and is safely repeatable.
+`Raw.py` runs lightweight local `PP-OCR`, performs transaction-specific batch evidence grouping (using reserved IDs, receipt/bank references, verified amounts, currency, merchant, and timestamps — never merging unrelated or ambiguous receipts, and never assigning unconverted foreign bank timestamps as finalized local timestamps), reserves global canonical transaction numbers, and renames recognized files **directly in place inside `Z-Raw/`** (for example, `01_2026-12-26_163000_Transaction01_01-Receipt.jpg`). It never edits Excel workbooks, commits transactions, or deletes files, and is safely repeatable.
 
 ### 2. Full Transaction & Account Manager (`Transaction.py`)
 
@@ -149,14 +151,20 @@ MONEY AND ACCOUNTING
 [4] Verify Existing Records
 [5] Synchronize Master Records
 [6] Account Management
+[7] Review & Clean Up Retained Raw Evidence
+[8] Process Bank Statements
 [0] Exit
 ```
 
-- Walks through discovery, `PaddleOCR-VL-1.8` extraction, evidence classification, transaction & income-cycle classification, dynamic category/subcategory selection from `Money and Accounting - Categories and Subcategories.md`, item-by-item verification, single/batch corrections (e.g., `2,3`), full Accounting Preview, atomic staged commit, HTML proof preview in your browser, and separate explicit approval before any raw file is deleted.
+- **Per-Group Batch Processing (`[1]`)**: Groups `Z-Raw/` files per individual transaction (with an interactive Group Editor to merge, split, or exclude unrelated files before processing). Each group is reviewed, corrected, approved, and committed independently.
+- **Automatic OCR Extraction & Independent Verification**: Runs `PaddleOCR-VL-1.8` (processing complete multi-page PDFs with page-count reporting), pre-populates proposed merchant, date/time, currency, itemized products (expanding multi-unit quantities into individual item rows), receipt totals, and independent bank deductions. Never fabricates missing dates, times, countries, taxes, opening balances, exchange rates, or income cycles.
+- **Interactive Corrections & Approval**: Supports single/batch item corrections (e.g., `2,3`), transaction-level corrections, full Accounting Preview, explicit owner commit confirmation (`APPROVE <digest8>`), browser preview of the immutable HTML proof, and a separate 13-step verified confirmation (`DELETE <html_sha8>`) before deleting any raw file.
+- **Delayed Evidence Cleanup (`[7]`)**: If raw deletion is declined or postponed during commit, raw files remain untouched in `Z-Raw/` and can be reviewed and cleaned up later without recommitting the transaction.
+- **Bank Statements (`[8]`)**: Verifies institution, account, statement period, relevant year(s), SHA-256 duplicate status, and multi-year span handling (without duplicating PDFs or falling back to today's year) before immutably filing under `<YYYY>/Bank Statements/`.
 
-#### AI-Assisted / Deterministic Script Mode
+#### AI-Assisted / Deterministic Script Mode (6-Step Owner Approval Separation)
 
-A 360M-parameter local model, cloud AI, or Python script operates the **exact same accounting engine and approval gates** through structured JSON commands:
+A 360M-parameter local model, cloud AI, or Python script operates the **exact same accounting engine and approval gates** through structured JSON commands. AI operators **cannot** self-approve commits or raw deletions via boolean CLI flags (`--approve-commit` / `--approve-delete-raw` do not exist). Instead, preparation, owner approval, commit, and evidence cleanup are strictly separated:
 
 ```powershell
 # Inspect accounts, open obligations, and pending checkpoints
@@ -168,21 +176,39 @@ python Scripts\Transaction.py --command categories
 # Run Raw.py scan via JSON
 python Scripts\Transaction.py --command raw-scan
 
-# Stage 8 Accounting Preview & math validation (read-only, no commit)
-python Scripts\Transaction.py --command preview --payload draft.json
+# Step 1 (AI or Script): Validate & stage a commit proposal (read-only; returns proposal_id & payload_sha256)
+python Scripts\Transaction.py --command prepare --payload draft.json
 
-# Commit ONLY after explicit human approval (retains raw files unless --approve-delete-raw is also passed)
-python Scripts\Transaction.py --command commit --payload draft.json --approve-commit
+# Step 2 (Human or Script): Inspect staged proposal & exact verification summary
+python Scripts\Transaction.py --command review-proposal --proposal-id <PROPOSAL_ID>
 
-# Read-only verification of all records, formulas, JSON consistency, and immutable HTML proofs
+# Step 3 (Owner Only — Interactive): Review summary and type APPROVE <digest8> to persist signed approval record
+python Scripts\Transaction.py --command owner-approve-commit --proposal-id <PROPOSAL_ID>
+
+# Step 4 (AI or Script): Commit using the persisted approval (fails immediately if payload or evidence changed!)
+python Scripts\Transaction.py --command commit --proposal-id <PROPOSAL_ID> --approval-id <APPROVAL_ID>
+
+# Step 5 (Owner Only — Interactive): Inspect finalized HTML proof and authorize specific raw file deletion
+python Scripts\Transaction.py --command retained-evidence
+python Scripts\Transaction.py --command owner-approve-delete --tx-id 01 --account-id A006 --year 2026
+
+# Step 6 (AI or Script): Execute centralized 13-step verified raw-file deletion (rechecks SHA-256 right before unlink)
+python Scripts\Transaction.py --command cleanup-evidence --deletion-approval-id <DELETION_APPROVAL_ID>
+
+# Read-only verification of all canonical Excel records, formulas, JSON consistency, HTML proofs & bank statements
 python Scripts\Transaction.py --command verify
 
-# One-way Master workbook synchronization
+# Inspect a multi-transaction bank statement without moving it
+python Scripts\Transaction.py --command inspect-statement --file "Accounts/Maybank/Z-Raw/statement.pdf" --account-id A006
+
+# One-way Master workbook synchronization & Excel-canonical JSON reconciliation
 python Scripts\Transaction.py --command sync-master --year 2026
 
 # Interruption inspection & safe rollback recovery
 python Scripts\Transaction.py --command recover
 ```
+
+> **Local Approval Boundary (Transparent Limitation):** Persisted approval records (`Scripts/Z-Temporary/approval_*.json`) cryptographically bind each owner approval to the exact `payload_sha256`, every source evidence SHA-256, and (for deletion) the finalized HTML proof SHA-256 so any post-approval tampering invalidates the approval and routine AI CLI execution stops cleanly at an interactive human gate. Because the system runs locally without OS-level multi-user privilege separation or external hardware signing keys, a local process running under the owner's own OS account with arbitrary filesystem write access could theoretically craft local files directly — this guard enforces workflow separation and tamper detection, not OS-level adversarial sandboxing.
 
 ---
 
@@ -204,31 +230,35 @@ Account IDs (`A001`, `A002`, ...) are permanent and never reused. Closed account
 
 ---
 
-## Synchronizing Master Records
+## Synchronizing Master Records (Excel-Canonical)
 
-Master workbooks (`Master Records/<YYYY>/<YYYY>.xlsx`) are rebuilt strictly **one-way** from canonical individual account workbooks:
+Master workbooks (`Master Records/<YYYY>/<YYYY>.xlsx`) are rebuilt strictly **one-way** by parsing canonical individual account `.xlsx` workbooks directly (never discovering financial transactions from JSON):
 
 ```powershell
 python Scripts\Transaction.py --command sync-master --year 2026
 ```
 
-If a manual edit to the Master workbook is detected via SHA-256 fingerprint mismatch, synchronization halts with an alert so no manual note is silently overwritten.
+- Transactions authored or edited directly in canonical account Excel workbooks (even with missing or corrupted JSON sidecars) are discovered, reflected in the Master workbook, and reconciled back into financial JSON sidecars while preserving intact non-financial metadata (OCR transcripts, evidence hashes, approvals) and marking missing metadata explicitly.
+- If a manual edit to the Master workbook is detected via SHA-256 fingerprint mismatch, synchronization halts with an alert so no manual note is silently overwritten.
 
 ---
 
 ## Recovering from Interruptions
 
-Temporary rollback copies and JSON checkpoints are written strictly to `Scripts/Z-Temporary/` during execution and automatically removed upon verified completion (no permanent internal backups are created).
+Temporary rollback copies and atomic JSON checkpoints (using portable project-relative paths) are written strictly to `Scripts/Z-Temporary/` during execution and deleted **only after final read-only verification succeeds** (no permanent internal backups are created).
 
 If execution is interrupted (crash or power loss):
 
 ```powershell
-# Step 1: Inspect interrupted transaction (automatically verifies preceding Tx N-1 first!)
+# Step 1: Inspect interrupted transaction (verifies preceding Tx N-1 first; HALTS if N-1 is corrupted!)
 python Scripts\Transaction.py --command recover
 
 # Step 2: Safely roll back incomplete transaction without reusing its ID
 python Scripts\Transaction.py --command recover --rollback
 ```
+
+- If rollback fails partway, all remaining recovery files and checkpoints are retained (never discarded).
+- If an original raw file was already deleted before an interruption, rollback **never** removes the finalized HTML proof (preserving the sole verified copy of the evidence).
 
 ---
 

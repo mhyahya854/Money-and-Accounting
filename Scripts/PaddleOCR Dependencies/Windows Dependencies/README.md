@@ -14,8 +14,10 @@ Isolated Windows Python 3.11 virtual environment for running `Raw.py` (PP-OCR) a
 
 ```powershell
 cd "Scripts\PaddleOCR Dependencies\Windows Dependencies"
-.\setup_windows.ps1 -PythonExe "C:\Users\mhyah\AppData\Local\Programs\Python\Python311\python.exe"
+.\setup_windows.ps1 -PythonExe "<path-to-python311>\python.exe"
 ```
+
+*(Also installs open-source **LibreOffice Calc** if desired for native `.xlsx` formula recalculation cross-checking, e.g., `winget install TheDocumentFoundation.LibreOffice`.)*
 
 ## Offline Reconstruction
 

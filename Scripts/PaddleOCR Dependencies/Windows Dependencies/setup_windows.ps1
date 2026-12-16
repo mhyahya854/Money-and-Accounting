@@ -35,15 +35,15 @@ $subDrive = "${driveLetter}:"
 subst $subDrive $ScriptDir
 try {
     $VenvPy = "$subDrive\.venv\Scripts\python.exe"
-    & $VenvPy -m pip install --upgrade pip wheel setuptools
 
     if ($Offline) {
-        Write-Output "Running offline installation from $subDrive\wheels ..."
-        & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" paddlepaddle
+        Write-Output "Running 100% offline installation from $subDrive\wheels ..."
+        & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" paddlepaddle==3.4.0
         & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" -r "$subDrive\requirements-windows.txt"
     } else {
+        & $VenvPy -m pip install --upgrade pip wheel setuptools
         Write-Output "Installing PaddlePaddle CPU..."
-        & $VenvPy -m pip install paddlepaddle -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+        & $VenvPy -m pip install paddlepaddle==3.4.0 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
         Write-Output "Installing PaddleOCR 3.8.0 [doc-parser] and accounting libraries..."
         & $VenvPy -m pip install -r "$subDrive\requirements-windows.txt"
         Write-Output "Writing frozen lockfile..."

@@ -35,13 +35,13 @@ if [ ! -x "${VENV_DIR}/bin/python" ]; then
 fi
 
 VENV_PY="${VENV_DIR}/bin/python"
-"${VENV_PY}" -m pip install --upgrade pip wheel setuptools
 
 if [ "${OFFLINE_INSTALL:-0}" = "1" ]; then
-    echo "Running offline installation from ${WHEELS_DIR} ..."
+    echo "Running 100% offline installation from ${WHEELS_DIR} ..."
     "${VENV_PY}" -m pip install --no-index --find-links "${WHEELS_DIR}" paddlepaddle
     "${VENV_PY}" -m pip install --no-index --find-links "${WHEELS_DIR}" -r "${SCRIPT_DIR}/requirements-cachyos.txt"
 else
+    "${VENV_PY}" -m pip install --upgrade pip wheel setuptools
     echo "Installing PaddlePaddle CPU..."
     "${VENV_PY}" -m pip install paddlepaddle -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
     echo "Installing PaddleOCR 3.8.0 [doc-parser] and accounting libraries..."
@@ -51,5 +51,5 @@ else
 fi
 
 echo "Verifying imports..."
-"${VENV_PY}" -c "import paddle, paddleocr, paddlex, openpyxl, fitz; print('paddle:', paddle.__version__, 'paddleocr:', paddleocr.__version__, 'paddlex:', paddlex.__version__)"
+"${VENV_PY}" -c "import paddle, paddleocr, paddlex, openpyxl, pymupdf; print('paddle:', paddle.__version__, 'paddleocr:', paddleocr.__version__, 'paddlex:', paddlex.__version__)"
 echo "CachyOS setup complete."

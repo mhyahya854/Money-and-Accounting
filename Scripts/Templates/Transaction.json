@@ -14,8 +14,8 @@
   "timestamps": {
     "local_date": "2026-12-26",
     "local_time": "16:30:00",
-    "local_timezone": "Asia/Kuala_Lumpur",
-    "utc_offset": "+08:00",
+    "local_timezone": null,
+    "utc_offset": null,
     "bank_timestamp": null,
     "bank_timezone": null
   },
@@ -38,11 +38,12 @@
   "amounts": {
     "receipt_subtotal": null,
     "receipt_tax_total": null,
+    "receipt_final_total": null,
     "receipt_discount_total": "0.00",
     "receipt_service_charge": "0.00",
     "receipt_rounding_adjustment": "0.00",
     "verified_total": "0.00",
-    "bank_deduction": "0.00"
+    "bank_deduction": null
   },
   "balances": {
     "balance_before": "0.00",
@@ -64,9 +65,9 @@
       "category": "Basic Needs",
       "subcategory": "Groceries",
       "pre_tax_price": "0.00",
-      "tax_amount": "0.00",
+      "tax_amount": null,
       "tax_rate_percent": null,
-      "tax_mode": "exclusive",
+      "tax_mode": "unknown",
       "discount_amount": "0.00",
       "service_charge_amount": "0.00",
       "final_price": "0.00",
@@ -92,8 +93,15 @@
   "owner_approval": {
     "commit_approved": false,
     "commit_approved_at": null,
+    "commit_approval_id": null,
     "raw_deletion_approved": false,
     "raw_deletion_approved_at": null,
+    "raw_deletion_approval_id": null,
     "operator_mode": "manual"
+  },
+  "metadata_provenance": {
+    "source": "canonical_excel",
+    "evidence_metadata_available": false,
+    "ocr_metadata_available": false
   }
 }

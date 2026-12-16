@@ -26,8 +26,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import Raw as raw_module  # noqa: E402
 import Transaction as tx_module  # noqa: E402
+from accounting_core.approvals import (  # noqa: E402
+    record_owner_commit_approval,
+    record_owner_deletion_approval,
+)
 from accounting_core.categories import CategoryCatalog  # noqa: E402
 from accounting_core.constants import EVIDENCE_TYPES  # noqa: E402
+from accounting_core.evidence_cleanup import delete_approved_raw_evidence  # noqa: E402
 from accounting_core.excel_engine import (  # noqa: E402
     create_blank_account_workbook,
     create_blank_master_workbook,
@@ -41,6 +46,7 @@ from accounting_core.html_proof import (  # noqa: E402
     sha256_file,
     verify_html_proof,
 )
+from accounting_core.json_records import read_transaction_json  # noqa: E402
 from accounting_core.models import (  # noqa: E402
     EvidenceItem,
     ObligationRecord,
@@ -146,14 +152,13 @@ def _commit_payload(
     tx, ev_pairs, cp_tx, settlements, opts = tx_module.build_transaction_from_payload(
         paths, registry, payload
     )
-    return commit_transaction(
+    res = commit_transaction(
         paths=paths,
         registry=registry,
         catalog=catalog,
         tx=tx,
         source_evidence_files=ev_pairs,
         commit_approved=True,
-        raw_deletion_approved=approve_delete_raw,
         counterparty_tx=cp_tx,
         settlement_targets=settlements,
         opening_balance_if_uninitialized=opts["opening_balance"],
@@ -163,6 +168,31 @@ def _commit_payload(
         operator_mode="script",
         simulate_interrupt_at_stage=simulate_interrupt,
     )
+    if approve_delete_raw and ev_pairs and res.get("html_proof"):
+        html_rel = str(res["html_proof"])
+        html_p = paths.resolve_relative(html_rel)
+        html_sha = sha256_file(html_p)
+        raw_hashes = {paths.to_relative_posix(p): sha256_file(p) for _, p in ev_pairs}
+        del_app = record_owner_deletion_approval(
+            paths,
+            transaction_id=res["transaction_id"],
+            account_id=tx.account_id,
+            html_proof_relative_path=html_rel,
+            html_proof_sha256=html_sha,
+            raw_file_hashes=raw_hashes,
+            owner_confirmation_text=f"DELETE {html_sha[:8].upper()}",
+            interactive_confirmed=True,
+        )
+        del_res = delete_approved_raw_evidence(
+            paths,
+            registry,
+            transaction_id=res["transaction_id"],
+            account_id=tx.account_id,
+            approval_id=del_app["approval_id"],
+        )
+        assert del_res["ok"], f"Centralized 13-step deletion failed: {del_res}"
+        res["deleted_raw_files"] = del_res["deleted_raw_files"]
+    return res
 
 
 # =============================================================================
@@ -335,11 +365,11 @@ def test_cases_1_to_7_income_groceries_taxes_discounts_and_pdf_proof(sandbox):
     assert r3["ok"]
     assert len(r3["deleted_raw_files"]) == 4
     # Verify exact item numbering 03.01, 03.02.01, 03.02.02
-    tx3_json = json.loads(Path(r3["json_record"]).read_text(encoding="utf-8"))
+    tx3_json = json.loads(paths.resolve_relative(r3["json_record"]).read_text(encoding="utf-8"))
     assert [it["item_id"] for it in tx3_json["items"]] == ["03.01", "03.02.01", "03.02.02"]
 
     # Verify HTML proof evidence order (Receipt -> Invoice -> BankScreenshot -> SMS), offline PNG PDF preview, & byte-exact extraction!
-    html_p = Path(r3["html_proof"])
+    html_p = paths.resolve_relative(r3["html_proof"])
     extracted = extract_embedded_files(html_p)
     assert [e["evidence_type"] for e in extracted] == ["Receipt", "Invoice", "BankScreenshot", "SMS"]
     assert extracted[0]["actual_sha256"] == orig_hashes["rec"]
@@ -352,7 +382,7 @@ def test_cases_1_to_7_income_groceries_taxes_discounts_and_pdf_proof(sandbox):
     with pytest.raises(FileExistsError, match="IMMUTABILITY VIOLATION"):
         dummy_ev = EvidenceItem("Receipt", "Receipt", "x.jpg", "x.jpg")
         build_html_proof(
-            tx_module.read_transaction_json(Path(r3["json_record"])),
+            read_transaction_json(paths.resolve_relative(r3["json_record"])),
             [(dummy_ev, html_p)],
             html_p,
             allow_staging_overwrite=False,
@@ -421,7 +451,7 @@ def test_cases_1_to_7_income_groceries_taxes_discounts_and_pdf_proof(sandbox):
         },
     )
     assert r5["ok"]
-    j5 = json.loads(Path(r5["json_record"]).read_text(encoding="utf-8"))
+    j5 = json.loads(paths.resolve_relative(r5["json_record"]).read_text(encoding="utf-8"))
     assert j5["items"][0]["pre_tax_price"] == "100.00"
     assert j5["items"][0]["tax_amount"] == "15.00"
 
@@ -1087,7 +1117,7 @@ def test_cases_22_to_29_transfers_cash_fx_refunds_foreign_purchases(sandbox):
         },
     )
     assert t29["ok"]
-    j29 = json.loads(Path(t29["json_record"]).read_text(encoding="utf-8"))
+    j29 = json.loads(paths.resolve_relative(t29["json_record"]).read_text(encoding="utf-8"))
     allocated_prices = [Decimal(it["final_price"]) for it in j29["items"]]
     assert sum(allocated_prices, ZERO) == Decimal("133.00")
     assert allocated_prices == [Decimal("44.34"), Decimal("44.33"), Decimal("44.33")]
@@ -1312,18 +1342,49 @@ def test_raw_py_renaming_idempotency_historical_guard_and_portability(sandbox, t
         encoding="utf-8",
     )
 
-    # Without --approve-commit, CLI must reject commit
+    # Audit #7: AI CLI CANNOT bypass approval via --approve-commit!
+    proc_old_flag = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "Transaction.py"), "--root", str(paths.root), "--command", "commit", "--payload", str(payload_file), "--approve-commit"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_old_flag.returncode != 0
+
+    # Without --proposal-id / --approval-id, CLI must reject commit
     proc_deny = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "Transaction.py"), "--root", str(paths.root), "--command", "commit", "--payload", str(payload_file)],
+        [sys.executable, str(SCRIPTS_DIR / "Transaction.py"), "--root", str(paths.root), "--command", "commit"],
         capture_output=True,
         text=True,
     )
     assert proc_deny.returncode == 1
-    assert "approval" in proc_deny.stdout.lower()
+    assert "proposal-id" in proc_deny.stdout.lower() or "approval" in proc_deny.stdout.lower()
 
-    # With --approve-commit (without --approve-delete-raw), commits cleanly AND retains raw file!
+    # Proper 6-step approval workflow: prepare -> persisted owner approval -> commit (retains raw file!)
+    proc_prep = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "Transaction.py"), "--root", str(paths.root), "--command", "prepare", "--payload", str(payload_file)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_prep.returncode == 0, proc_prep.stdout + proc_prep.stderr
+    prep_data = json.loads(proc_prep.stdout)
+    pid = prep_data["proposal_id"]
+    digest8 = prep_data["payload_sha256"][:8].upper()
+    app_rec = record_owner_commit_approval(
+        paths, pid, owner_confirmation_text=f"APPROVE {digest8}", interactive_confirmed=True
+    )
     proc_ok = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "Transaction.py"), "--root", str(paths.root), "--command", "commit", "--payload", str(payload_file), "--approve-commit"],
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "Transaction.py"),
+            "--root",
+            str(paths.root),
+            "--command",
+            "commit",
+            "--proposal-id",
+            pid,
+            "--approval-id",
+            app_rec["approval_id"],
+        ],
         capture_output=True,
         text=True,
     )

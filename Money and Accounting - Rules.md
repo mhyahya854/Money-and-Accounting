@@ -100,11 +100,13 @@ Example:
   2. `BankScreenshot` (or `PaymentConfirmation`) second.
   3. `SMS` third.
   4. `AdditionalProof` afterward.
-- `Raw.py` runs lightweight `PP-OCR`, reserves global transaction numbers safely (persisted in registry/reservation state), renames recognized files **directly** to their final names **in place inside `Z-Raw/`**, and records original incoming filenames in processing metadata.
+- `Raw.py` runs lightweight `PP-OCR`, performs transaction-specific batch grouping (matching reserved transaction numbers, exact receipt/bank references, verified amounts, currency, merchant, and complementary timestamps — never merging unrelated or ambiguous receipts even if amounts and timestamps match), reserves global transaction numbers safely (persisted in registry/reservation state), renames recognized files **directly** to their final names **in place inside `Z-Raw/`**, and records original incoming filenames using portable relative metadata.
 - No intermediate `RAW_001` naming scheme is used.
-- If identity or timestamp cannot be reliably established, `Raw.py` leaves the file untouched as pending and requests verification rather than guessing.
-- `Raw.py` is idempotent: already-compliant files are never renamed again or double-reserved.
+- If identity, local timestamp, or timezone conversion cannot be reliably established (including foreign bank timestamps that conflict with local travel location without a verified conversion), `Raw.py` leaves the file untouched as pending and requests verification rather than guessing.
+- `Raw.py` is idempotent: already-compliant files and already-committed retained evidence are never renamed again or double-reserved.
 - `Raw.py` never edits canonical Excel workbooks, never commits transactions, never moves files out of `Z-Raw/`, and never deletes files.
+- **Interactive Batch Review (`Transaction.py`)**: Each evidence group in `Z-Raw/` is reviewed, corrected, approved, and committed independently (with interactive merge/split/exclude editing before finalization). Unrelated files remain untouched.
+- **Bank Statements**: Multi-transaction bank statements are processed through a dedicated verified workflow checking institution, account, statement period, relevant year(s), SHA-256 duplicate status, multi-year span handling (filed once without duplication and cross-referenced rather than defaulting to the current year), and explicit owner approval. Once finalized under `<YYYY>/Bank Statements/`, bank statements are protected by the same immutability rule as finalized HTML proofs and never overwritten.
 
 ---
 
@@ -113,7 +115,8 @@ Example:
 - **Country** = the country where the owner was **physically located** when the transaction occurred (not the bank's registration country).
 - Preserve all available fields in JSON: original bank timestamp, bank timezone, local transaction timestamp, local timezone, UTC offset, actual country, verified GPS coordinates, and verified location name.
 - **Excel display**: Actual local date (`DD/MM/YYYY`), actual local 12-hour time with `AM`/`PM` (`h:mm AM/PM`), and prominent Country text.
-- Journal travel data (`../Travel/Location-Timeline.json`, read-only if present) may assist country/timezone verification, but verified transaction-specific evidence always overrides travel-history inference.
+- **Zero Unsafe Defaults**: Unknown dates (never `today`), unknown times (never `12:00:00`), unknown taxes (never `0.00` — explicitly distinguished among *verified amount*, *confirmed 0.00 / exempt*, *not applicable*, and *unknown*), uninitialized opening balances (never `0.00`), unknown physical countries, unknown exchange rates, and unknown income cycles are **never** silently fabricated.
+- Journal travel data (`../Travel/Location-Timeline.json`, read-only if present) may assist country/timezone verification, but verified transaction-specific evidence always overrides travel-history inference. Local timestamps are **never** treated as UTC unless explicitly verified as UTC; UTC conversion requires a verified timezone or UTC offset, and multi-country travel transition dates without a verified offset are flagged as ambiguous for owner confirmation.
 - Online purchases must never assume the merchant's physical location.
 - Authorization time, settlement time, and screenshot creation time must never be conflated. Unknown fields remain blank/`null` until verified.
 
@@ -194,14 +197,14 @@ Every item and the bottom transaction total occupies **three actual Excel rows**
   - Pre-tax Subtotal: `=SUM(...)` over individual item pre-tax cells.
   - Total Tax: `=SUM(...)` over individual item tax cells.
   - Total Running Balance: references the final item's running balance cell.
-- **Independent checks before commit**:
+- **Independent checks before commit** (8 separately tracked values — receipt subtotal, receipt tax total, receipt final total, bank deduction, calculated subtotal, calculated tax, calculated final total, and actual account-currency deduction — never circularly copied from one source):
   1. Calculated item subtotal matches verified receipt subtotal.
   2. Calculated tax matches verified receipt tax.
-  3. Calculated final total matches transaction heading verified amount.
+  3. Calculated final total matches verified receipt final total and transaction heading verified amount (for same-currency purchases).
   4. Final item running balance matches heading `Balance After Transaction`.
-  5. Receipt total matches bank deduction where in the same currency (or verified FX allocation matches exact account debit to the smallest currency unit with deterministic remainder assignment).
+  5. Receipt final total matches independently extracted bank deduction where in the same currency (for foreign-currency purchases, merchant-currency items reconcile against the merchant receipt total while account-currency balances reconcile against the actual bank deduction without requiring cross-currency equality).
   6. Previous transaction's `Balance After` equals current transaction's `Balance Before` for the same account.
-- **Recalculation Verification**: Because OpenPyXL writes formulas without evaluating them, the system validates every formula using a built-in deterministic `Decimal` Excel formula evaluator AND invokes headless LibreOffice Calc (`soffice --headless`) whenever installed to cross-verify calculated cached values.
+- **Recalculation Verification**: Because OpenPyXL writes formulas without evaluating them, the system validates every formula using a built-in deterministic `Decimal` Excel formula evaluator AND invokes headless LibreOffice Calc (`soffice --headless` with an isolated user profile) whenever installed to cross-verify calculated cached values. Microsoft Excel compatibility relies on standard OpenXML formulas and formatting without VBA/proprietary extensions (natively verified via LibreOffice Calc `26.8.3.1` on Windows; Microsoft Excel has not been natively executed on the development workstation).
 
 ---
 
@@ -241,9 +244,11 @@ Every item and the bottom transaction total occupies **three actual Excel rows**
 
 ---
 
-## 11. One-Way Master Synchronization
+## 11. One-Way Master Synchronization & Excel Canonicality
 
-- Master workbook (`Master Records/<YYYY>/<YYYY>.xlsx`) is rebuilt deterministically from all canonical individual account workbooks registered in `Account Registry.xlsx` (both active and closed accounts).
+- Individual account `.xlsx` workbooks are the **sole canonical source** of financial transactions, balances, and settlement states. Master synchronization, settlement discovery, and integrity verification parse canonical `.xlsx` workbooks directly (including hand-authored transactions with no JSON sidecar).
+- Master workbook (`Master Records/<YYYY>/<YYYY>.xlsx`) is rebuilt deterministically from all canonical individual account workbooks registered in `Account Registry.xlsx` (both active and closed accounts) using atomic file replacement.
+- Financial JSON sidecars are generated, reconciled, or regenerated directly from canonical Excel whenever missing, corrupted, or out of sync after manual canonical Excel edits. Non-financial metadata stored only in JSON (such as original OCR output, evidence SHA-256 hashes, and owner approval records) is preserved when intact, recovered from linked HTML proofs where possible, and explicitly marked as unavailable when missing.
 - Transactions appear chronologically with their own account name, currency, running account balance (never cross-currency summed), settlement rows, visual connectors, and working relative proof hyperlinks.
 - Internal transfers sharing a Transaction ID across two owned accounts are consolidated cleanly without duplicating the financial event.
 - If a manual edit to the Master workbook is detected (via stored SHA-256 fingerprint of the last generated Master workbook), synchronization halts and alerts the owner rather than silently overwriting manual changes.
@@ -273,21 +278,23 @@ Stored side-by-side inside the account's `<YYYY>/Transaction Evidence/` folder (
 - Contains all original evidence files **embedded losslessly as Base64 data with SHA-256 checksums** so the file works 100% offline.
 - Evidence section order: (1) Receipt/Invoice, (2) Bank Screenshot / Payment Confirmation, (3) SMS Proof, (4) Additional Proof.
 - **Images**: Embedded losslessly in original format/resolution.
-- **PDFs**: Original PDF embedded losslessly for byte-exact extraction, accompanied by an offline embedded PDF viewer **and** offline rendered page PNG previews (generated via PyMuPDF) so viewing works in every browser offline even when native `<embed>`/`<iframe>` PDF rendering is restricted.
+- **PDFs (Complete Multi-Page Support)**: Original PDF embedded losslessly for byte-exact extraction, accompanied by an offline embedded PDF viewer **and** offline rendered page PNG previews (generated via PyMuPDF) for **all pages** (never silently truncated at 10 or 20 pages; OCR and HTML metadata always report `total_pages`, `processed_pages`, `skipped_pages`, and completeness).
 - **Byte-Exact Extraction**: Built-in offline JavaScript extraction button for every file reconstructs the exact original bytes (`SHA-256` verified against original file before commit).
 - **Excel Hyperlink**: `Transaction Proof` cell displays **only** the available evidence type labels (e.g., `Receipt, Bank Screenshot, SMS`) linked directly to the relative HTML file — never generic phrases like "Open HTML".
 - **Immutability**: Once finalized and placed in `Transaction Evidence/`, an HTML proof file is **never modified, renamed, overwritten, relocated, or deleted** by scripts. Read-only integrity verification checks existence, placement, hash, and extraction only.
-- **Raw File Deletion**: Original files in `Z-Raw/` are deleted **only** after lossless embedding, SHA-256 extraction verification, preview opening, and **explicit owner approval**.
+- **Genuine Owner Approval Separation**: Preparation, review, commit approval, commit execution, deletion approval, and deletion execution are separated into explicit stages. Approvals are persisted records bound via SHA-256 to the exact reviewed payload and evidence hashes (any post-approval change invalidates approval). AI CLI automation cannot supply self-approval boolean flags.
+- **Centralized 13-Step Raw File Deletion**: All raw-file deletions route exclusively through one centralized validator (`evidence_cleanup.py`) which verifies: (1) exact current path, (2) containment inside an approved `Z-Raw/` folder (blocking `..` traversal, symlinks, and NTFS junctions/reparse points), (3) current SHA-256 hash, (4) finalized HTML existence, (5) lossless byte extraction from HTML, (6) extracted-bytes vs original SHA-256 match, (7) canonical Excel record, (8) Master workbook record, (9) transaction JSON consistency, (10) working Excel hyperlink, (11) explicit persisted owner approval for that exact file and HTML hash, (12) persistent approval recording, and (13) an immediate pre-`unlink()` SHA-256 recheck so a modified file is never deleted. If deletion is declined or postponed, raw files stay in `Z-Raw/` and can be cleaned up later via the dedicated delayed cleanup menu without recommitting.
 
 ---
 
 ## 13. Recovery, Temporary Rollback & Error Handling
 
 - **No permanent internal backups** (Digital Brain uses external backups).
-- Only temporary rollback copies and JSON processing checkpoints are stored in `Scripts/Z-Temporary/` during active execution, and deleted automatically only after full completion and final read-only verification.
-- Checkpoint states explicitly distinguish: `DISCOVERED` -> `STAGED` -> `COMMITTED` -> `SYNCHRONIZED` -> `EVIDENCE_APPROVED` -> `COMPLETED`.
-- **Interruption Recovery Protocol**: If Transaction *N* was interrupted, the recovery engine **first verifies Transaction *N-1*** (canonical Excel record, balance continuity, JSON consistency, HTML SHA-256 integrity, placement, and Master sync). If *N-1* is invalid, it walks backward until a verified healthy anchor is established before recovering or rolling back *N*.
-- **Locking & Concurrency**: A lock file inside `Scripts/Z-Temporary/` prevents concurrent script mutations. Open/locked Excel workbooks, permission errors, missing dependencies, corrupted files, duplicate SHA-256 evidence, and formula/balance mismatches halt the affected operation cleanly without data loss.
+- Only temporary rollback copies and atomically written JSON processing checkpoints (using portable project-relative paths) are stored in `Scripts/Z-Temporary/` during active execution, and deleted **only after final read-only verification succeeds**.
+- Fine-grained checkpoint states track every destructive or mutating boundary: `RENAMING`, `RESERVING`, `STAGED`, `HTML_STAGED`, `CANONICAL_UPDATED`, `COUNTERPARTY_UPDATED`, `SETTLEMENTS_UPDATED`, `JSON_UPDATED`, `MASTER_SYNCHRONIZED`, `VERIFIED_PRE_CLEANUP`, `DELETION_APPROVED`, `DELETING_RAW`, `CLEANING_TEMP`, `COMPLETED`.
+- **Safe Rollback Preservation**: If rollback encounters any error (e.g., locked workbook or permission error), all remaining rollback copies and checkpoints are strictly preserved rather than destroyed. If an original raw file has already been deleted prior to an interruption, rollback **never** removes the finalized HTML proof copy.
+- **Interruption Recovery Protocol**: If Transaction *N* was interrupted, the recovery engine **first verifies Transaction *N-1*** (canonical Excel record, balance continuity, JSON consistency, HTML SHA-256 integrity, placement, and Master sync). If *N-1* fails verification, recovery **halts** and inspects the entire affected sequence, reporting every corrupted transaction rather than silently proceeding past unresolved corruption. Permanent transaction numbers are never reused.
+- **Locking & Concurrency**: A lock file inside `Scripts/Z-Temporary/` prevents concurrent script mutations. All critical workbooks, JSON records, checkpoints, and HTML proofs use atomic staging + `os.replace()`. Open/locked Excel workbooks, permission errors, missing dependencies, corrupted files, duplicate SHA-256 evidence, and formula/balance mismatches halt the affected operation cleanly without data loss.
 
 ---
 
