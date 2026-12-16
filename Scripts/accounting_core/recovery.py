@@ -1,12 +1,19 @@
-"""Crash-safe temporary rollback, concurrency locking, JSON checkpoints, and recovery.
+"""Crash-safe temporary rollback, concurrency locking, atomic checkpoints, and recovery.
 
-Implements Sections 28 & 29:
-- Zero permanent internal backups (Digital Brain has external backup strategy).
-- Only temporary rollback copies and JSON checkpoints inside `Scripts/Z-Temporary/` during execution.
-- Temporary rollback copies survive unexpected shutdowns / power loss and are automatically deleted
-  only after successful completion and final read-only verification.
-- Interruption Recovery: When recovering interrupted Transaction N, ALWAYS verifies Transaction N-1
-  first (and walks backward if N-1 is invalid) before inspecting/recovering Transaction N.
+Audit Round 1 fixes (Sections 2, 8, 13):
+- All checkpoint & rollback paths stored as portable PROJECT-RELATIVE POSIX paths (zero
+  unnecessary absolute paths!).
+- Atomic checkpoint writes (`os.replace`) so checkpoints themselves survive power loss.
+- Fine-grained stages covering EVERY mutating boundary:
+  RENAMING, RESERVED, DISCOVERED, STAGED, HTML_GENERATED, PRIMARY_COMMITTED,
+  COUNTERPARTY_COMMITTED, SETTLEMENTS_UPDATED, JSON_WRITTEN, SYNCHRONIZED,
+  EVIDENCE_APPROVED, DELETING_RAW, CLEANING_TEMP, COMPLETED.
+- NEVER deletes temporary rollback copies or checkpoints when rollback encounters ANY error!
+- NEVER rolls back / deletes a finalized HTML proof if any original raw file was ALREADY deleted!
+- Discovers committed transactions directly from CANONICAL EXCEL workbooks (not JSON!).
+- Strict N-1 corruption handling: if preceding transaction N-1 fails verification, investigates
+  the full corrupted sequence and HALTS recovery (`ok=False, halt_required=True`) instead of
+  proceeding past known corruption!
 """
 
 from __future__ import annotations
@@ -19,21 +26,33 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .excel_engine import read_canonical_workbook_summary, sanitize_sheet_title
+from .excel_engine import (
+    parse_canonical_workbook,
+    read_canonical_workbook_summary,
+    sanitize_sheet_title,
+)
 from .formula_eval import validate_workbook_formulas
 from .html_proof import sha256_file, verify_html_proof
-from .json_records import list_account_transaction_jsons, read_transaction_json
+from .json_records import atomic_write_text, find_json_for_tx_id, read_transaction_json
 from .money import quantize_money
 from .numbering import parse_canonical_tx_number
 from .paths import ProjectPaths
 from .registry import AccountRegistry
 
 CHECKPOINT_STAGES = [
+    "RENAMING",
+    "RESERVED",
     "DISCOVERED",
     "STAGED",
-    "COMMITTED",
+    "HTML_GENERATED",
+    "PRIMARY_COMMITTED",
+    "COUNTERPARTY_COMMITTED",
+    "SETTLEMENTS_UPDATED",
+    "JSON_WRITTEN",
     "SYNCHRONIZED",
     "EVIDENCE_APPROVED",
+    "DELETING_RAW",
+    "CLEANING_TEMP",
     "COMPLETED",
 ]
 
@@ -77,7 +96,6 @@ class ExecutionLock:
             except ConcurrencyLockError:
                 raise
             except Exception:
-                # Stale/corrupted lock file from power loss; clean up safely
                 pass
 
         payload = {
@@ -85,7 +103,7 @@ class ExecutionLock:
             "script": self.owner_script,
             "acquired_at": datetime.now().isoformat(timespec="seconds"),
         }
-        self.lock_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        atomic_write_text(self.lock_path, json.dumps(payload, indent=2) + "\n")
         self._acquired = True
 
     def release(self) -> None:
@@ -105,7 +123,7 @@ class ExecutionLock:
 
 
 class TemporaryRollbackSession:
-    """Manages temporary pre-mutation rollback copies & JSON checkpoints in `Scripts/Z-Temporary/`."""
+    """Crash-surviving temporary rollback copies & atomic JSON checkpoints in `Scripts/Z-Temporary/`."""
 
     def __init__(self, paths: ProjectPaths, tx_id: str, account_id: str):
         self.paths = paths
@@ -115,7 +133,9 @@ class TemporaryRollbackSession:
         self.session_dir = paths.temporary_dir / f"rollback_{self.session_id}"
         self.checkpoint_path = paths.temporary_dir / f"checkpoint_{tx_id}.json"
         self.manifest_files: List[Dict[str, Any]] = []
-        self.created_paths: List[str] = []
+        self.created_paths: List[str] = []  # portable relative POSIX paths
+        self.deleted_raw_files: List[str] = []  # portable relative POSIX paths
+        self.html_proof_rel_path: Optional[str] = None
         self.stage: str = "DISCOVERED"
 
     def start(self, extra_meta: Optional[Dict[str, Any]] = None) -> None:
@@ -124,20 +144,19 @@ class TemporaryRollbackSession:
         self.update_stage("DISCOVERED", extra_meta=extra_meta)
 
     def snapshot_existing_file(self, target_path: Path) -> None:
-        """Create a temporary rollback copy of a file before modifying it."""
-        abs_target = target_path.resolve()
-        # Avoid duplicate snapshots of same target in one session
+        rel_target = self.paths.to_relative_posix(target_path)
         for entry in self.manifest_files:
-            if entry["target"] == str(abs_target):
+            if entry["target_rel"] == rel_target:
                 return
+        abs_target = target_path.resolve()
         if abs_target.exists():
             backup_name = f"{len(self.manifest_files):02d}_{abs_target.name}"
             backup_path = self.session_dir / backup_name
             shutil.copy2(abs_target, backup_path)
             self.manifest_files.append(
                 {
-                    "target": str(abs_target),
-                    "backup": str(backup_path),
+                    "target_rel": rel_target,
+                    "backup_rel": self.paths.to_relative_posix(backup_path),
                     "existed": True,
                     "original_sha256": sha256_file(abs_target),
                 }
@@ -145,18 +164,25 @@ class TemporaryRollbackSession:
         else:
             self.manifest_files.append(
                 {
-                    "target": str(abs_target),
-                    "backup": None,
+                    "target_rel": rel_target,
+                    "backup_rel": None,
                     "existed": False,
                     "original_sha256": None,
                 }
             )
         self._write_checkpoint()
 
-    def register_created_file(self, path: Path) -> None:
-        s = str(path.resolve())
-        if s not in self.created_paths:
-            self.created_paths.append(s)
+    def register_created_file(self, path: Path, is_html_proof: bool = False) -> None:
+        rel = self.paths.to_relative_posix(path)
+        if rel not in self.created_paths:
+            self.created_paths.append(rel)
+        if is_html_proof:
+            self.html_proof_rel_path = rel
+        self._write_checkpoint()
+
+    def record_deleted_raw_file(self, rel_path: str) -> None:
+        if rel_path not in self.deleted_raw_files:
+            self.deleted_raw_files.append(rel_path)
             self._write_checkpoint()
 
     def update_stage(self, stage: str, extra_meta: Optional[Dict[str, Any]] = None) -> None:
@@ -179,49 +205,29 @@ class TemporaryRollbackSession:
             "account_id": self.account_id,
             "stage": self.stage,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
-            "session_dir": str(self.session_dir),
+            "session_dir_rel": self.paths.to_relative_posix(self.session_dir),
             "snapshots": self.manifest_files,
             "created_paths": self.created_paths,
+            "html_proof_rel_path": self.html_proof_rel_path,
+            "deleted_raw_files": self.deleted_raw_files,
         }
         if extra_meta:
             data["meta"] = {**(existing.get("meta") or {}), **extra_meta}
-        self.checkpoint_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        atomic_write_text(self.checkpoint_path, json.dumps(data, indent=2) + "\n")
 
     def rollback(self) -> Dict[str, Any]:
-        """Restore all snapshotted files and remove newly created staging artifacts."""
-        restored: List[str] = []
-        removed: List[str] = []
-        errors: List[str] = []
+        """Restore snapshotted files cleanly.
 
-        # Restore pre-existing modified files
-        for entry in reversed(self.manifest_files):
-            target = Path(entry["target"])
-            try:
-                if entry["existed"] and entry["backup"] and Path(entry["backup"]).exists():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(entry["backup"], target)
-                    restored.append(str(target))
-                elif not entry["existed"] and target.exists():
-                    target.unlink()
-                    removed.append(str(target))
-            except Exception as exc:
-                errors.append(f"Rollback error for {target}: {exc}")
-
-        # Remove newly created files that were not finalized prior to rollback
-        for cp in reversed(self.created_paths):
-            p = Path(cp)
-            try:
-                if p.exists():
-                    p.unlink()
-                    removed.append(cp)
-            except Exception as exc:
-                errors.append(f"Rollback remove error for {cp}: {exc}")
-
-        self.cleanup()
-        return {"ok": len(errors) == 0, "restored": restored, "removed": removed, "errors": errors}
+        CRITICAL SAFETY INVARIANTS (Audit #8):
+        1. If ANY original raw file was already deleted, NEVER delete its finalized HTML proof!
+        2. If ANY rollback error occurs, RETAIN all remaining rollback copies and checkpoints
+           intact so recovery information is NEVER destroyed!
+        """
+        result = rollback_from_checkpoint(self.paths, self.checkpoint_path)
+        return result
 
     def cleanup(self) -> None:
-        """Delete temporary rollback copies and checkpoint after verified completion or rollback."""
+        """Delete temporary rollback copies & checkpoint ONLY after verified completion."""
         if self.session_dir.exists():
             shutil.rmtree(self.session_dir, ignore_errors=True)
         try:
@@ -230,20 +236,125 @@ class TemporaryRollbackSession:
             pass
 
 
+def _resolve_checkpoint_path(paths: ProjectPaths, entry_rel_or_abs: str) -> Path:
+    p = Path(entry_rel_or_abs)
+    return p if p.is_absolute() else paths.resolve_relative(entry_rel_or_abs)
+
+
+def rollback_from_checkpoint(paths: ProjectPaths, checkpoint_path: Path) -> Dict[str, Any]:
+    """Restore pre-transaction state cleanly from a persisted crash checkpoint.
+
+    - NEVER destroys the only verified HTML proof if raw source files were already deleted!
+    - NEVER cleans up rollback snapshots or checkpoint if ANY restore/remove error occurred!
+    """
+    data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    restored: List[str] = []
+    removed: List[str] = []
+    preserved_html: List[str] = []
+    errors: List[str] = []
+
+    deleted_raws = list(data.get("deleted_raw_files") or [])
+    raw_meta_files = list((data.get("meta") or {}).get("raw_files_rel") or [])
+    html_rel = data.get("html_proof_rel_path")
+
+    # Determine whether ANY original raw file is already gone (either recorded deleted or missing on disk)
+    raw_already_gone = bool(deleted_raws)
+    if not raw_already_gone and raw_meta_files:
+        for r_rel in raw_meta_files:
+            if not _resolve_checkpoint_path(paths, r_rel).exists():
+                raw_already_gone = True
+                break
+
+    for entry in reversed(data.get("snapshots") or []):
+        t_key = entry.get("target_rel") or entry.get("target")
+        b_key = entry.get("backup_rel") or entry.get("backup")
+        target = _resolve_checkpoint_path(paths, t_key)
+        try:
+            if entry.get("existed"):
+                if not b_key:
+                    raise FileNotFoundError(f"Snapshot backup path missing for {t_key}")
+                backup = _resolve_checkpoint_path(paths, b_key)
+                if not backup.exists():
+                    raise FileNotFoundError(f"Snapshot backup file missing: {b_key}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(backup, target)
+                restored.append(paths.to_relative_posix(target))
+            elif target.exists():
+                target.unlink()
+                removed.append(paths.to_relative_posix(target))
+        except Exception as exc:
+            errors.append(f"Failed restoring {t_key}: {exc}")
+
+    if not errors:
+        for cp_rel in reversed(data.get("created_paths") or []):
+            p = _resolve_checkpoint_path(paths, cp_rel)
+            # CRITICAL: Never delete finalized HTML proof if raw source evidence is already deleted!
+            if html_rel and cp_rel == html_rel and raw_already_gone:
+                preserved_html.append(cp_rel)
+                continue
+            try:
+                if p.exists():
+                    p.unlink()
+                    removed.append(cp_rel)
+            except Exception as exc:
+                errors.append(f"Failed removing created file {cp_rel}: {exc}")
+
+    if errors:
+        # CRITICAL (Audit #8): NEVER destroy recovery files or checkpoint when rollback failed!
+        data["rollback_failed"] = True
+        data["rollback_errors"] = errors
+        data["rollback_attempted_at"] = datetime.now().isoformat(timespec="seconds")
+        atomic_write_text(checkpoint_path, json.dumps(data, indent=2) + "\n")
+        return {
+            "ok": False,
+            "restored": restored,
+            "removed": removed,
+            "preserved_html": preserved_html,
+            "errors": errors,
+            "recovery_files_retained": True,
+        }
+
+    # Only delete temporary rollback copies & checkpoint if rollback succeeded 100% cleanly!
+    session_dir_key = data.get("session_dir_rel") or data.get("session_dir")
+    if session_dir_key:
+        sdir = _resolve_checkpoint_path(paths, session_dir_key)
+        if sdir.exists():
+            shutil.rmtree(sdir, ignore_errors=True)
+    try:
+        checkpoint_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    return {
+        "ok": True,
+        "restored": restored,
+        "removed": removed,
+        "preserved_html": preserved_html,
+        "errors": [],
+        "recovery_files_retained": False,
+    }
+
+
 def _find_all_committed_transactions(
     paths: ProjectPaths, registry: AccountRegistry
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Return map of tx_id -> list of committed account/json/workbook records."""
+    """Discover ALL committed transactions DIRECTLY from canonical account Excel workbooks (Audit #2)."""
     found: Dict[str, List[Dict[str, Any]]] = {}
     for acc in registry.list_accounts(include_closed=True):
         acc_dir = paths.account_folder(acc.relative_folder)
         if not acc_dir.exists():
             continue
         for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
-            ev_dir = y_dir / "Transaction Evidence"
             wb_path = y_dir / f"{y_dir.name}.xlsx"
-            for jp in list_account_transaction_jsons(ev_dir):
-                tx = read_transaction_json(jp)
+            if not wb_path.exists():
+                continue
+            ev_dir = y_dir / "Transaction Evidence"
+            try:
+                txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            except Exception:
+                continue
+            for tx in txs:
+                jp = find_json_for_tx_id(ev_dir, tx.transaction_id)
                 found.setdefault(tx.transaction_id, []).append(
                     {
                         "tx": tx,
@@ -262,17 +373,7 @@ def verify_transaction_integrity(
     tx_id: str,
     check_master: bool = True,
 ) -> Dict[str, Any]:
-    """Read-only end-to-end verification of a completed transaction (Section 28).
-
-    Checks:
-    1. Canonical Excel record exists & formulas evaluate cleanly with zero errors.
-    2. Account balance continuity & exact match between Excel and JSON sidecar.
-    3. HTML proof exists in expected account/year/Transaction Evidence folder,
-       matches stored SHA-256 (immutability), passes offline self-containment &
-       byte-exact extraction checksums.
-    4. Excel hyperlink resolves cleanly to the finalized HTML proof.
-    5. Master workbook contains the transaction cleanly (when `check_master=True`).
-    """
+    """Read-only end-to-end verification anchored to canonical Excel."""
     errors: List[str] = []
     warnings: List[str] = []
     all_txs = _find_all_committed_transactions(paths, registry)
@@ -282,7 +383,7 @@ def verify_transaction_integrity(
         return {
             "ok": False,
             "tx_id": tx_id,
-            "errors": [f"Transaction '{tx_id}' not found in any canonical account folder."],
+            "errors": [f"Transaction '{tx_id}' not found in any canonical Excel workbook."],
             "warnings": [],
         }
 
@@ -292,9 +393,9 @@ def verify_transaction_integrity(
         acc = entry["account"]
         year = entry["year"]
         wb_path: Path = entry["workbook_path"]
+        jp: Optional[Path] = entry["json_path"]
         checked_accounts.append(acc.account_id)
 
-        # 1. Canonical workbook & formulas
         if not wb_path.exists():
             errors.append(f"Canonical workbook missing for {acc.display_name}: {wb_path}")
             continue
@@ -319,38 +420,52 @@ def verify_transaction_integrity(
             )
             continue
 
-        # 2. Excel vs JSON balance & total consistency
-        if excel_rec["verified_total"] != f"{quantize_money(tx.verified_total):.2f}":
-            errors.append(
-                f"Tx {tx_id} ({acc.display_name}) verified_total mismatch: "
-                f"Excel={excel_rec['verified_total']} vs JSON={quantize_money(tx.verified_total):.2f}"
-            )
         if excel_rec["calculated_total"] != excel_rec["verified_total"]:
             errors.append(
                 f"Tx {tx_id} ({acc.display_name}) Excel calculated_total ({excel_rec['calculated_total']}) "
                 f"!= heading verified_total ({excel_rec['verified_total']})."
             )
-        if excel_rec["balance_after"] != f"{quantize_money(tx.balance_after):.2f}":
-            errors.append(
-                f"Tx {tx_id} ({acc.display_name}) balance_after mismatch: "
-                f"Excel={excel_rec['balance_after']} vs JSON={quantize_money(tx.balance_after):.2f}"
+
+        # Cross-check optional JSON sidecar against canonical Excel
+        json_tx = None
+        if jp is not None and jp.exists():
+            try:
+                json_tx = read_transaction_json(jp)
+                if excel_rec["verified_total"] != f"{quantize_money(json_tx.verified_total):.2f}":
+                    errors.append(
+                        f"Tx {tx_id} ({acc.display_name}) verified_total mismatch: "
+                        f"Excel={excel_rec['verified_total']} vs JSON={quantize_money(json_tx.verified_total):.2f}"
+                    )
+                if excel_rec["balance_after"] != f"{quantize_money(json_tx.balance_after):.2f}":
+                    errors.append(
+                        f"Tx {tx_id} ({acc.display_name}) balance_after mismatch: "
+                        f"Excel={excel_rec['balance_after']} vs JSON={quantize_money(json_tx.balance_after):.2f}"
+                    )
+            except Exception as exc:
+                errors.append(f"Tx {tx_id} ({acc.display_name}) corrupted JSON sidecar '{jp.name}': {exc}")
+        else:
+            warnings.append(
+                f"Tx {tx_id} ({acc.display_name}) has no JSON sidecar (canonical Excel intact; run sync-master to regenerate JSON)."
             )
 
-        # 3. HTML Proof placement, immutability, offline extraction, & Excel hyperlink
-        if tx.html_proof_relative_path:
-            proof_path = paths.resolve_relative(tx.html_proof_relative_path)
-            expected_hashes = {
-                ev.standardized_filename: ev.sha256 for ev in tx.evidence if ev.sha256
-            }
+        # Verify finalized HTML proof & hyperlink if linked in Excel or JSON
+        html_rel = tx.html_proof_relative_path or (json_tx.html_proof_relative_path if json_tx else None)
+        expected_html_sha = json_tx.html_proof_sha256 if json_tx else None
+        expected_hashes = (
+            {ev.standardized_filename: ev.sha256 for ev in json_tx.evidence if ev.sha256}
+            if json_tx
+            else None
+        )
+        if html_rel:
+            proof_path = paths.resolve_relative(html_rel)
             proof_res = verify_html_proof(
                 proof_path,
                 expected_source_hashes=expected_hashes or None,
-                expected_html_sha256=tx.html_proof_sha256,
+                expected_html_sha256=expected_html_sha,
             )
             if not proof_res["ok"]:
                 errors.extend([f"HTML proof ({proof_path.name}): {e}" for e in proof_res["errors"]])
 
-            # Verify hyperlink in Excel resolves cleanly
             if excel_rec["proof_hyperlink"]:
                 linked_target = (wb_path.parent / excel_rec["proof_hyperlink"]).resolve()
                 if not linked_target.exists():
@@ -361,7 +476,6 @@ def verify_transaction_integrity(
             else:
                 errors.append(f"Tx {tx_id} has HTML proof but Excel proof cell has no hyperlink.")
 
-        # 4. Master workbook verification
         if check_master:
             master_path = paths.master_workbook(year)
             if not master_path.exists():
@@ -386,7 +500,6 @@ def verify_transaction_integrity(
 
 
 def list_pending_checkpoints(paths: ProjectPaths) -> List[Dict[str, Any]]:
-    """Return all incomplete transaction checkpoints currently in `Scripts/Z-Temporary/`."""
     if not paths.temporary_dir.exists():
         return []
     pending: List[Dict[str, Any]] = []
@@ -394,12 +507,12 @@ def list_pending_checkpoints(paths: ProjectPaths) -> List[Dict[str, Any]]:
         try:
             data = json.loads(cp.read_text(encoding="utf-8"))
             if data.get("stage") != "COMPLETED":
-                data["_checkpoint_file"] = str(cp)
+                data["_checkpoint_file_rel"] = paths.to_relative_posix(cp)
                 pending.append(data)
         except Exception as exc:
             pending.append(
                 {
-                    "_checkpoint_file": str(cp),
+                    "_checkpoint_file_rel": paths.to_relative_posix(cp),
                     "stage": "CORRUPTED",
                     "error": f"Unreadable checkpoint JSON: {exc}",
                 }
@@ -407,63 +520,25 @@ def list_pending_checkpoints(paths: ProjectPaths) -> List[Dict[str, Any]]:
     return pending
 
 
-def rollback_from_checkpoint(checkpoint_path: Path) -> Dict[str, Any]:
-    """Restore pre-transaction state cleanly from a persisted crash checkpoint."""
-    data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-    restored: List[str] = []
-    removed: List[str] = []
-    errors: List[str] = []
-
-    for entry in reversed(data.get("snapshots") or []):
-        target = Path(entry["target"])
-        try:
-            if entry.get("existed") and entry.get("backup") and Path(entry["backup"]).exists():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(entry["backup"], target)
-                restored.append(str(target))
-            elif not entry.get("existed") and target.exists():
-                target.unlink()
-                removed.append(str(target))
-        except Exception as exc:
-            errors.append(f"Failed restoring {target}: {exc}")
-
-    for cp_file in reversed(data.get("created_paths") or []):
-        p = Path(cp_file)
-        try:
-            if p.exists():
-                p.unlink()
-                removed.append(cp_file)
-        except Exception as exc:
-            errors.append(f"Failed removing created file {cp_file}: {exc}")
-
-    session_dir = data.get("session_dir")
-    if session_dir and Path(session_dir).exists():
-        shutil.rmtree(session_dir, ignore_errors=True)
-    try:
-        checkpoint_path.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-    return {"ok": len(errors) == 0, "restored": restored, "removed": removed, "errors": errors}
-
-
 def inspect_and_recover_interruption(
     paths: ProjectPaths,
     registry: AccountRegistry,
     auto_rollback_incomplete: bool = False,
 ) -> Dict[str, Any]:
-    """Execute exact Section 28 Interruption Recovery protocol:
+    """Execute strict Section 28 & Audit #8 Interruption Recovery Protocol:
 
-    1. Locate interrupted Transaction N in `Scripts/Z-Temporary/`.
-    2. Do NOT immediately trust N. First verify Transaction N-1 (and walk backward to N-2, ...
-       if N-1 fails) until a valid recovery anchor is proven.
-    3. Inspect N's exact checkpoint stage (`DISCOVERED`, `STAGED`, `COMMITTED`, `SYNCHRONIZED`,
-       `EVIDENCE_APPROVED`) and determine safe recovery or rollback without duplicating records
-       or reusing transaction numbers.
+    1. Verify immediately preceding transaction N-1 FIRST.
+    2. If N-1 fails verification, investigate earlier transactions to identify the full
+       corrupted sequence AND HALT (`halt_required=True`, `ok=False`) — NEVER proceed
+       with recovering N while known corruption in N-1 remains unresolved!
+    3. Inspect exact stage across all mutating boundaries (`RENAMING` .. `CLEANING_TEMP`).
+    4. If interrupted during `DELETING_RAW` (or after any raw file was deleted), NEVER
+       roll back/destroy the verified HTML proof; instead complete cleanup/verification safely!
+    5. Never duplicate committed transactions and never reuse permanent transaction IDs!
     """
     pending = list_pending_checkpoints(paths)
     if not pending:
-        return {"ok": True, "interrupted_found": False, "reports": []}
+        return {"ok": True, "interrupted_found": False, "halt_required": False, "reports": []}
 
     all_committed = _find_all_committed_transactions(paths, registry)
     committed_nums = sorted(
@@ -474,16 +549,19 @@ def inspect_and_recover_interruption(
 
     reports: List[Dict[str, Any]] = []
     overall_ok = True
+    halt_required = False
 
     for cp in pending:
         tx_id = str(cp.get("transaction_id") or "")
         stage = str(cp.get("stage") or "UNKNOWN")
-        cp_file = Path(cp["_checkpoint_file"])
+        cp_file = paths.resolve_relative(cp["_checkpoint_file_rel"])
         interrupted_num = parse_canonical_tx_number(tx_id)
 
-        # Step 1: Verify preceding completed transaction N-1 first (walk backward if invalid!)
+        # Step 1: Verify preceding completed transaction N-1 first; if invalid, map entire corrupted sequence!
         prior_checks: List[Dict[str, Any]] = []
+        corrupted_prior: List[str] = []
         verified_anchor: Optional[str] = None
+
         if interrupted_num is not None:
             earlier = [tid for num, tid in committed_nums if num is not None and num < interrupted_num]
             for prev_tid in reversed(earlier):
@@ -492,53 +570,92 @@ def inspect_and_recover_interruption(
                 if res["ok"]:
                     verified_anchor = prev_tid
                     break
-                else:
-                    overall_ok = False
+                corrupted_prior.append(prev_tid)
 
-        # Step 2: Inspect interrupted transaction N
         tx_check = verify_transaction_integrity(paths, registry, tx_id, check_master=True) if tx_id else {"ok": False}
+        deleted_raws = list(cp.get("deleted_raw_files") or [])
 
         recommended_action = ""
         action_result: Optional[Dict[str, Any]] = None
 
-        if verified_anchor is None and prior_checks:
-            recommended_action = (
-                "HALT: Preceding completed transactions failed integrity verification. "
-                "Investigate earlier records before recovering this transaction."
-            )
+        if corrupted_prior:
+            # AUDIT #8: NEVER proceed past known corruption in N-1 just because N-2 was healthy!
             overall_ok = False
-        elif stage in ("DISCOVERED", "STAGED", "COMMITTED"):
+            halt_required = True
+            recommended_action = (
+                f"HALT: Preceding transaction(s) {corrupted_prior} failed integrity verification "
+                f"(earliest healthy anchor below corruption: {verified_anchor or 'NONE'}). "
+                f"Resolve corruption in {corrupted_prior} before recovering interrupted Tx '{tx_id}'."
+            )
+        elif stage in ("DELETING_RAW", "CLEANING_TEMP") or deleted_raws:
+            # CRITICAL: Raw evidence already partially/fully deleted -> NEVER roll back HTML proof!
+            recommended_action = (
+                f"Interrupted at post-deletion stage '{stage}' (deleted raw files: {deleted_raws}). "
+                "Preserving finalized HTML proof unconditionally; verify committed transaction and clean temp files only."
+            )
+            if auto_rollback_incomplete and tx_check["ok"]:
+                session_dir_key = cp.get("session_dir_rel") or cp.get("session_dir")
+                if session_dir_key:
+                    shutil.rmtree(_resolve_checkpoint_path(paths, session_dir_key), ignore_errors=True)
+                cp_file.unlink(missing_ok=True)
+                action_result = {
+                    "ok": True,
+                    "action": "completed_cleanup_preserving_finalized_evidence",
+                    "tx_verified": True,
+                }
+            elif not tx_check["ok"]:
+                overall_ok = False
+                halt_required = True
+        elif stage in (
+            "RENAMING",
+            "RESERVED",
+            "DISCOVERED",
+            "STAGED",
+            "HTML_GENERATED",
+            "PRIMARY_COMMITTED",
+            "COUNTERPARTY_COMMITTED",
+            "SETTLEMENTS_UPDATED",
+            "JSON_WRITTEN",
+        ):
             recommended_action = (
                 f"Interrupted at stage '{stage}'. Safe to roll back partial state using temporary "
-                f"snapshots (retiring/preserving ID '{tx_id}' without reuse) and re-stage cleanly."
+                f"snapshots (retiring ID '{tx_id}' without reuse) and re-stage cleanly."
             )
             if auto_rollback_incomplete:
-                action_result = rollback_from_checkpoint(cp_file)
-                if tx_id:
+                action_result = rollback_from_checkpoint(paths, cp_file)
+                if not action_result["ok"]:
+                    overall_ok = False
+                    halt_required = True
+                elif tx_id:
                     registry.mark_reservation_status(tx_id, "ROLLED_BACK_ID_RETIRED")
         elif stage in ("SYNCHRONIZED", "EVIDENCE_APPROVED"):
             if tx_check["ok"]:
                 recommended_action = (
-                    f"Transaction '{tx_id}' is already fully committed, synchronized, and verified. "
-                    "Only final evidence approval / raw-file cleanup remains (do NOT re-commit)."
+                    f"Transaction '{tx_id}' is already committed, synchronized, and verified. "
+                    "Do NOT re-commit (prevents duplicates). Finalize pending evidence approval or temp cleanup."
                 )
             else:
                 recommended_action = (
-                    f"Transaction '{tx_id}' reached '{stage}' but failed integrity checks: "
-                    f"{tx_check.get('errors')}. Safe rollback or manual inspection required."
+                    f"Transaction '{tx_id}' reached '{stage}' but failed verification: "
+                    f"{tx_check.get('errors')}. Safe rollback required."
                 )
                 if auto_rollback_incomplete:
-                    action_result = rollback_from_checkpoint(cp_file)
+                    action_result = rollback_from_checkpoint(paths, cp_file)
+                    if not action_result["ok"]:
+                        overall_ok = False
+                        halt_required = True
         else:
-            recommended_action = f"Corrupted or unrecognized checkpoint stage '{stage}'; inspect manually."
+            recommended_action = f"Corrupted or unrecognized checkpoint stage '{stage}'; manual inspection required."
             overall_ok = False
+            halt_required = True
 
         reports.append(
             {
                 "interrupted_tx_id": tx_id,
                 "stage": stage,
-                "checkpoint_file": str(cp_file),
+                "checkpoint_file_rel": cp["_checkpoint_file_rel"],
                 "verified_prior_anchor": verified_anchor,
+                "corrupted_prior_transactions": corrupted_prior,
                 "prior_verification_checks": prior_checks,
                 "interrupted_tx_integrity": tx_check,
                 "recommended_action": recommended_action,
@@ -549,5 +666,6 @@ def inspect_and_recover_interruption(
     return {
         "ok": overall_ok,
         "interrupted_found": True,
+        "halt_required": halt_required,
         "reports": reports,
     }

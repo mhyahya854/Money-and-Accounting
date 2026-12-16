@@ -1,17 +1,21 @@
 """Unified Deterministic Accounting Workflow Engine (`workflow_engine.py`).
 
-Single accounting engine shared identically by:
-- Interactive human CLI (`Transaction.py`)
-- Structured AI/automation CLI (`Transaction.py --command ...`)
-- Direct Python scripts and automated test suites.
-
-Enforces all approval gates, category validation, Excel-canonical updates,
-immutable HTML proofs, JSON sidecars, settlement updates, one-way Master sync,
-temporary rollback, crash recovery, and raw-file deletion safeguards.
+Audit Round 1 updates (Sections 2, 4, 5, 6, 7, 8, 13):
+- Excel-canonical duplicate evidence discovery (reads canonical Excel + HTML manifests even if JSON missing).
+- Rejects all unsafe defaults (missing country, missing income_cycle, uninitialized opening balances).
+- Timezone-safe travel timeline lookup (`lookup_travel_location_verified`).
+- Zero direct raw-file `unlink()` calls — all raw evidence deletion delegates strictly to
+  `evidence_cleanup.delete_approved_raw_evidence()` with persisted deletion approval.
+- Fine-grained crash checkpoints across EVERY mutating boundary (`STAGED`, `HTML_GENERATED`,
+  `PRIMARY_COMMITTED`, `COUNTERPARTY_COMMITTED`, `SETTLEMENTS_UPDATED`, `JSON_WRITTEN`,
+  `SYNCHRONIZED`, `EVIDENCE_APPROVED`, `DELETING_RAW`, `CLEANING_TEMP`, `COMPLETED`).
+- Runs final read-only verification BEFORE deleting temporary rollback copies & checkpoints!
+- All rollback & checkpoint paths stored as portable project-relative POSIX paths.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 from datetime import datetime
 from decimal import Decimal
@@ -22,28 +26,27 @@ import openpyxl
 
 from .categories import CategoryCatalog
 from .constants import CANONICAL_START_DATE
+from .evidence_cleanup import delete_approved_raw_evidence
 from .excel_engine import (
     append_transaction_to_sheet,
+    atomic_save_workbook,
     create_blank_account_workbook,
     draw_visual_connections,
     ensure_cycle_worksheet,
-    find_transaction_blocks,
     get_latest_account_balance,
+    parse_canonical_workbook,
     sanitize_sheet_title,
     verify_transaction_math,
 )
 from .formula_eval import validate_workbook_formulas
 from .html_proof import (
     build_html_proof,
+    extract_embedded_files,
     html_proof_path,
     sha256_file,
     verify_html_proof,
 )
-from .json_records import (
-    list_account_transaction_jsons,
-    read_transaction_json,
-    write_transaction_json,
-)
+from .json_records import write_transaction_json
 from .models import EvidenceItem, TransactionRecord, ValidationReport
 from .money import ZERO, quantize_money
 from .numbering import assign_item_ids, parse_canonical_tx_number
@@ -56,30 +59,50 @@ from .recovery import (
 from .registry import AccountRegistry
 from .settlements import apply_settlement_to_obligation, find_all_obligations
 from .sync_master import synchronize_master_workbook
-from .travel import lookup_travel_location
+from .travel import lookup_travel_location_verified
 
 
 def collect_existing_evidence_hashes(
     paths: ProjectPaths, registry: AccountRegistry
 ) -> Dict[str, str]:
-    """Return map of `sha256 -> 'Tx <id> (<account>)'` across all committed transactions."""
+    """Discover all committed evidence SHA-256 hashes anchored directly to canonical Excel
+    workbooks + finalized HTML proof manifests (never depends solely on JSON!).
+    """
     known: Dict[str, str] = {}
     for acc in registry.list_accounts(include_closed=True):
         acc_dir = paths.account_folder(acc.relative_folder)
         if not acc_dir.exists():
             continue
-        for y_dir in acc_dir.iterdir():
-            if not (y_dir.is_dir() and y_dir.name.isdigit()):
-                continue
-            ev_dir = y_dir / "Transaction Evidence"
-            for jp in list_account_transaction_jsons(ev_dir):
+        for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
+            wb_path = y_dir / f"{y_dir.name}.xlsx"
+            if wb_path.exists():
                 try:
-                    tx = read_transaction_json(jp)
-                    for ev in tx.evidence:
-                        if ev.sha256:
-                            known[ev.sha256] = f"Tx {tx.transaction_id} ({acc.display_name})"
+                    txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
                 except Exception:
-                    continue
+                    txs = []
+                for tx in txs:
+                    if tx.html_proof_relative_path:
+                        hp = paths.resolve_relative(tx.html_proof_relative_path)
+                        if hp.exists():
+                            try:
+                                for item in extract_embedded_files(hp):
+                                    known[item["actual_sha256"]] = (
+                                        f"Tx {tx.transaction_id} ({acc.display_name})"
+                                    )
+                            except Exception:
+                                pass
+            # Also scan any finalized HTML proofs directly in Transaction Evidence/
+            ev_dir = y_dir / "Transaction Evidence"
+            if ev_dir.exists():
+                for hp in ev_dir.glob("*_Proof.html"):
+                    try:
+                        for item in extract_embedded_files(hp):
+                            known.setdefault(
+                                item["actual_sha256"],
+                                f"{hp.name} ({acc.display_name})",
+                            )
+                    except Exception:
+                        continue
     return known
 
 
@@ -88,24 +111,25 @@ def check_duplicate_evidence(
     registry: AccountRegistry,
     source_evidence_files: List[Tuple[EvidenceItem, Path]],
 ) -> List[str]:
-    """Detect exact duplicate evidence files (within batch or against committed history)."""
     duplicates: List[str] = []
     known = collect_existing_evidence_hashes(paths, registry)
     seen_in_batch: Dict[str, str] = {}
 
-    for ev_item, src_path in source_evidence_files:
+    for _, src_path in source_evidence_files:
         if not src_path.exists():
             continue
         h = sha256_file(src_path)
         if h in seen_in_batch:
             duplicates.append(
-                f"Duplicate file inside current transaction: '{src_path.name}' identical to '{seen_in_batch[h]}' (SHA-256 {h[:12]}...)"
+                f"Duplicate file inside current transaction: '{src_path.name}' identical to "
+                f"'{seen_in_batch[h]}' (SHA-256 {h[:12]}...)"
             )
         else:
             seen_in_batch[h] = src_path.name
         if h in known:
             duplicates.append(
-                f"Duplicate evidence already committed: '{src_path.name}' matches {known[h]} (SHA-256 {h[:12]}...)"
+                f"Duplicate evidence already committed: '{src_path.name}' matches {known[h]} "
+                f"(SHA-256 {h[:12]}...)"
             )
     return duplicates
 
@@ -118,7 +142,7 @@ def build_accounting_preview(
     source_evidence_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
     opening_balance_if_uninitialized: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
-    """Validate everything and build the complete Section 14 Stage 8 Accounting Preview."""
+    """Validate everything strictly (zero unsafe defaults!) and build Stage 8 Accounting Preview."""
     report = ValidationReport()
     acc = registry.get_account(tx.account_id)
     if acc is None:
@@ -136,19 +160,27 @@ def build_accounting_preview(
             f"{acc.display_name} is denominated in '{acc.currency}'."
         )
 
-    # Historical vs Canonical check (Section 7 & 9)
-    if tx.local_date < CANONICAL_START_DATE:
-        tx.is_canonical = False
-        if parse_canonical_tx_number(tx.transaction_id) is not None:
-            report.add_error(
-                f"Historical transaction dated {tx.local_date} (< {CANONICAL_START_DATE}) "
-                f"must NOT consume canonical transaction number '{tx.transaction_id}'. "
-                "Use a non-canonical historical identifier once the historical convention is approved."
-            )
-    else:
-        tx.is_canonical = True
+    # Audit #5: Reject missing/unsafe defaults for country, income_cycle, date, time
+    if not tx.country or not tx.country.strip():
+        report.add_error("Physical transaction country is unknown/blank. Explicit verification required.")
+    if not tx.income_cycle or not tx.income_cycle.strip() or "Uninitialized" in tx.income_cycle:
+        report.add_error("Income cycle is unknown/uninitialized. Confirm an explicit income cycle.")
+    if tx.local_date is None:
+        report.add_error("Local transaction date is unknown. Explicit verification required.")
+    if tx.local_time is None:
+        report.add_error("Local transaction time is unknown. Explicit verification required.")
 
-    # Validate categories & subcategories dynamically against Markdown file (Section 16)
+    if tx.local_date is not None:
+        if tx.local_date < CANONICAL_START_DATE:
+            tx.is_canonical = False
+            if parse_canonical_tx_number(tx.transaction_id) is not None:
+                report.add_error(
+                    f"Historical transaction dated {tx.local_date} (< {CANONICAL_START_DATE}) "
+                    f"must NOT consume canonical transaction number '{tx.transaction_id}'."
+                )
+        else:
+            tx.is_canonical = True
+
     ok_cat, msg_cat = catalog.validate(tx.primary_category, tx.primary_subcategory)
     if not ok_cat:
         report.add_error(f"Primary classification error: {msg_cat}")
@@ -157,7 +189,6 @@ def build_accounting_preview(
         if not ok_i:
             report.add_error(f"Item '{item.description}' classification error: {msg_i}")
 
-    # Check canonical workbook balance continuity
     wb_path = paths.account_workbook(acc.relative_folder, tx.year)
     if wb_path.exists():
         latest_bal, _, _ = get_latest_account_balance(wb_path, tx.income_cycle)
@@ -167,40 +198,53 @@ def build_accounting_preview(
                 f"{quantize_money(latest_bal):.2f} {acc.currency}, but transaction balance_before is "
                 f"{quantize_money(tx.balance_before):.2f} {acc.currency}."
             )
+        elif latest_bal is None and opening_balance_if_uninitialized is None:
+            report.add_error(
+                f"Account {acc.display_name} ({acc.account_id}) opening balance is uninitialized. "
+                "Never default to 0.00 — provide an explicit verified opening balance."
+            )
     elif opening_balance_if_uninitialized is None:
-        report.add_warning(
-            f"Yearly workbook {wb_path.name} does not yet exist; it will be initialized on commit."
+        report.add_error(
+            f"Yearly workbook {wb_path.name} is uninitialized and no explicit opening balance was provided."
         )
 
-    # Independent 6-point math validation
     math_report = verify_transaction_math(tx)
     for err in math_report.errors:
         report.add_error(err)
     for warn in math_report.warnings:
         report.add_warning(warn)
 
-    # Duplicate evidence check
     if source_evidence_files:
         for dup in check_duplicate_evidence(paths, registry, source_evidence_files):
             report.add_error(dup)
 
-    # Advisory Journal Travel timeline check (Section 15)
-    iso_query = f"{tx.local_date.isoformat()}T{tx.local_time.strftime('%H:%M:%S')}{tx.utc_offset or '+00:00'}"
-    travel_hint = lookup_travel_location(paths.journal_travel_timeline, iso_query)
-    if (
-        travel_hint
-        and travel_hint.country
-        and tx.country
-        and not travel_hint.is_transit
-        and travel_hint.country.lower() != tx.country.lower()
-    ):
-        report.add_warning(
-            f"Location check: Transaction country is '{tx.country}', whereas Journal Travel timeline "
-            f"suggests '{travel_hint.country}' ({travel_hint.period_id}). "
-            "Verified transaction-specific evidence takes priority."
-        )
+    # Timezone-safe Journal Travel advisory check (Audit #5: NEVER assumes local == UTC!)
+    travel_hint = lookup_travel_location_verified(
+        paths.journal_travel_timeline,
+        local_date_val=tx.local_date,
+        local_time_val=tx.local_time,
+        local_timezone=tx.local_timezone,
+        utc_offset=tx.utc_offset,
+    )
+    if travel_hint:
+        if travel_hint.ambiguous:
+            report.add_warning(
+                f"Travel boundary date: multiple countries ({', '.join(travel_hint.candidate_countries)}) "
+                f"overlap {tx.local_date} and no verified timezone/UTC offset was supplied. "
+                f"Verify physical country '{tx.country}' manually."
+            )
+        elif (
+            travel_hint.country
+            and tx.country
+            and not travel_hint.is_transit
+            and travel_hint.country.lower() != tx.country.lower()
+        ):
+            report.add_warning(
+                f"Location check: Transaction country is '{tx.country}', whereas Journal Travel timeline "
+                f"suggests '{travel_hint.country}' ({travel_hint.period_id}, mode={travel_hint.resolution_mode}). "
+                "Verified transaction-specific evidence takes priority."
+            )
 
-    # Collect existing open shared payments / loans / deposits for preview visibility
     open_obs = find_all_obligations(paths, registry, only_open=True)
     outstanding_summary = [
         {
@@ -216,6 +260,15 @@ def build_accounting_preview(
 
     item_preview = []
     for it in tx.items:
+        tax_disp = (
+            "Unknown"
+            if it.tax_amount is None
+            else (
+                f"0.00 {tx.currency} ({it.tax_mode})"
+                if quantize_money(it.tax_amount) == ZERO
+                else f"{quantize_money(it.tax_amount):.2f} {tx.currency}"
+            )
+        )
         item_preview.append(
             {
                 "item_id": it.item_id,
@@ -224,10 +277,8 @@ def build_accounting_preview(
                 "subcategory": it.subcategory,
                 "pre_tax_price": f"{quantize_money(it.pre_tax_price):.2f} {tx.currency}"
                 if it.pre_tax_price is not None
-                else "N/A",
-                "tax_amount": f"{quantize_money(it.tax_amount):.2f} {tx.currency}"
-                if it.tax_amount is not None
                 else "Unknown",
+                "tax_amount": tax_disp,
                 "final_price": f"{quantize_money(it.final_price):.2f} {tx.currency}",
                 "running_balance": f"{quantize_money(it.running_balance):.2f} {tx.currency}"
                 if it.running_balance is not None
@@ -242,13 +293,19 @@ def build_accounting_preview(
         "flow_direction": tx.flow_direction,
         "balance_before": f"{quantize_money(tx.balance_before):.2f} {tx.currency}",
         "items": item_preview,
-        "total_receipt_amount": f"{quantize_money(tx.verified_total):.2f} {tx.currency}",
+        "independent_verification": math_report.checks,
+        "total_receipt_amount": (
+            f"{quantize_money(tx.receipt_final_total):.2f} {tx.purchase_currency or tx.currency}"
+            if tx.receipt_final_total is not None
+            else "Not provided"
+        ),
         "total_bank_deduction": (
             f"{quantize_money(tx.bank_deduction):.2f} {tx.currency}"
             if tx.bank_deduction is not None
-            else "0.00 (Non-Monetary)"
+            else ("0.00 (Non-Monetary)" if tx.flow_direction == "non_monetary" else "Not provided")
         ),
-        "total_tax": math_report.checks.get("calculated_tax_sum"),
+        "actual_account_movement": f"{quantize_money(tx.verified_total):.2f} {tx.currency}",
+        "total_tax": math_report.checks.get("calculated_tax"),
         "balance_after": f"{quantize_money(tx.balance_after):.2f} {tx.currency}",
         "new_obligations": [o.to_dict() for o in tx.obligations],
         "existing_open_obligations": outstanding_summary,
@@ -258,6 +315,9 @@ def build_accounting_preview(
                 "city": travel_hint.city,
                 "timezone": travel_hint.timezone,
                 "period_id": travel_hint.period_id,
+                "ambiguous": travel_hint.ambiguous,
+                "resolution_mode": travel_hint.resolution_mode,
+                "candidate_countries": travel_hint.candidate_countries,
             }
             if travel_hint
             else None
@@ -274,7 +334,8 @@ def commit_transaction(
     source_evidence_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
     *,
     commit_approved: bool = False,
-    raw_deletion_approved: bool = False,
+    commit_approval_id: Optional[str] = None,
+    deletion_approval_id: Optional[str] = None,
     counterparty_tx: Optional[TransactionRecord] = None,
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
     opening_balance_if_uninitialized: Optional[Decimal] = None,
@@ -285,14 +346,16 @@ def commit_transaction(
     sync_master: bool = True,
     simulate_interrupt_at_stage: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Commit an approved transaction atomically with rollback protection & full verification.
+    """Commit an owner-approved transaction atomically with fine-grained crash recovery.
 
-    `settlement_targets` entries look like:
-      {"original_tx_id": "05", "obligation_id": "OB-05-01", "amount": Decimal("53.00"),
-       "is_forfeiture": False, "is_write_off": False, "note": "..."}
+    - NEVER performs raw-file deletion directly without a persisted `deletion_approval_id`
+      routed through centralized `evidence_cleanup.delete_approved_raw_evidence()`.
+    - Runs final read-only verification BEFORE removing temporary rollback snapshots!
     """
     if not commit_approved:
-        raise PermissionError("Explicit owner approval (`commit_approved=True`) is required before committing.")
+        raise PermissionError(
+            "Explicit owner approval is required before committing any financial transaction."
+        )
 
     source_evidence_files = source_evidence_files or []
     assign_item_ids(tx.transaction_id, tx.items)
@@ -304,13 +367,11 @@ def commit_transaction(
             )
         assign_item_ids(counterparty_tx.transaction_id, counterparty_tx.items)
 
-    # Validate Income Cycle rule (Section 22): only Regular Allowance may open a new cycle
     if start_new_income_cycle and tx.transaction_type != "income_regular_allowance":
         raise ValueError(
             f"Only Regular Allowance may start a new income cycle; transaction type is '{tx.transaction_type}'."
         )
 
-    # Run full pre-commit accounting preview & validation
     preview = build_accounting_preview(
         paths,
         registry,
@@ -362,19 +423,18 @@ def commit_transaction(
                 "account_id": tx.account_id,
                 "year": tx.year,
                 "income_cycle": tx.income_cycle,
-                "raw_files": [str(p) for _, p in source_evidence_files],
+                "raw_files_rel": [paths.to_relative_posix(p) for _, p in source_evidence_files],
             }
         )
 
         try:
-            # 1. Prepare temporary rollback snapshots of every file about to be touched
+            # 1. Snapshot every existing file about to be modified
             session.snapshot_existing_file(paths.account_registry)
             session.snapshot_existing_file(wb_path)
             session.snapshot_existing_file(master_path)
             if cp_wb_path is not None:
                 session.snapshot_existing_file(cp_wb_path)
 
-            # Snapshot any original workbooks/JSONs whose obligations will be settled
             if settlement_targets:
                 all_obs = find_all_obligations(paths, registry, only_open=False)
                 for st in settlement_targets:
@@ -384,13 +444,14 @@ def commit_transaction(
                             and ob_entry["obligation"].obligation_id == st["obligation_id"]
                         ):
                             session.snapshot_existing_file(ob_entry["workbook_path"])
-                            session.snapshot_existing_file(ob_entry["json_path"])
+                            if ob_entry.get("json_path"):
+                                session.snapshot_existing_file(ob_entry["json_path"])
 
             session.update_stage("STAGED")
             if simulate_interrupt_at_stage == "STAGED":
-                raise InterruptedError("Simulated crash at STAGED stage for recovery verification.")
+                raise InterruptedError("Simulated interruption at STAGED.")
 
-            # 2. Generate & verify immutable self-contained HTML proof (if evidence exists)
+            # 2. Build & verify immutable self-contained HTML proof
             final_html_path: Optional[Path] = None
             proof_link_primary: Optional[str] = None
             proof_link_cp: Optional[str] = None
@@ -409,7 +470,6 @@ def commit_transaction(
                     staged_html,
                     allow_staging_overwrite=True,
                 )
-                # Verify byte-exact extraction & SHA-256 against original files BEFORE publishing!
                 expected_hashes = {ev.standardized_filename: ev.sha256 for ev in updated_ev}
                 verify_res = verify_html_proof(
                     staged_html,
@@ -420,8 +480,8 @@ def commit_transaction(
                     raise RuntimeError(f"HTML proof verification failed: {verify_res['errors']}")
 
                 ev_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(staged_html), str(final_html_path))
-                session.register_created_file(final_html_path)
+                os.replace(str(staged_html), str(final_html_path))
+                session.register_created_file(final_html_path, is_html_proof=True)
 
                 tx.evidence = updated_ev
                 tx.html_proof_relative_path = paths.to_relative_posix(final_html_path)
@@ -436,19 +496,24 @@ def commit_transaction(
                     counterparty_tx.canonical_evidence_account_id = tx.account_id
                     proof_link_cp = paths.relative_hyperlink(cp_wb_path, final_html_path)
 
-            # Record approval metadata
+                session.update_stage("HTML_GENERATED")
+                if simulate_interrupt_at_stage == "HTML_GENERATED":
+                    raise InterruptedError("Simulated interruption at HTML_GENERATED.")
+
             now_iso = datetime.now().isoformat(timespec="seconds")
             tx.owner_approval = {
                 "commit_approved": True,
                 "commit_approved_at": now_iso,
+                "commit_approval_id": commit_approval_id,
                 "raw_deletion_approved": False,
                 "raw_deletion_approved_at": None,
+                "raw_deletion_approval_id": None,
                 "operator_mode": operator_mode,
             }
             if counterparty_tx is not None:
                 counterparty_tx.owner_approval = dict(tx.owner_approval)
 
-            # 3. Update canonical primary account Excel workbook
+            # 3. Update canonical primary account Excel workbook atomically
             if not wb_path.exists():
                 create_blank_account_workbook(
                     wb_path,
@@ -481,20 +546,23 @@ def commit_transaction(
             append_transaction_to_sheet(ws, tx, proof_hyperlink=proof_link_primary)
             if tx.related_transaction_ids:
                 draw_visual_connections(ws, [[tx.transaction_id, *tx.related_transaction_ids]])
-            wb.save(wb_path)
+            atomic_save_workbook(wb, wb_path)
 
-            # 4. Validate Excel formulas on canonical primary workbook
             f_check = validate_workbook_formulas(wb_path)
             if not f_check.ok:
                 raise RuntimeError(f"Primary Excel formula validation failed: {f_check.errors}")
 
-            # 5. Write primary JSON sidecar
-            json_path = write_transaction_json(ev_dir, tx)
-            session.register_created_file(json_path)
+            if tx.is_canonical:
+                registry.ensure_tx_id_registered(tx.transaction_id, tx.account_id, status="COMMITTED")
+            if start_new_income_cycle:
+                registry.set_state("Current Active Income Cycle", tx.income_cycle)
 
-            # 6. If internal transfer / FX conversion, update counterparty canonical workbook & JSON too
-            cp_json_path: Optional[Path] = None
-            if counterparty_tx is not None and cp_acc is not None and cp_wb_path is not None and cp_ev_dir is not None:
+            session.update_stage("PRIMARY_COMMITTED")
+            if simulate_interrupt_at_stage in ("PRIMARY_COMMITTED", "COMMITTED"):
+                raise InterruptedError(f"Simulated interruption at {simulate_interrupt_at_stage}.")
+
+            # 4. Update counterparty canonical workbook if transfer/FX
+            if counterparty_tx is not None and cp_acc is not None and cp_wb_path is not None:
                 if not cp_wb_path.exists():
                     create_blank_account_workbook(
                         cp_wb_path,
@@ -520,23 +588,18 @@ def commit_transaction(
                     is_master=False,
                 )
                 append_transaction_to_sheet(cp_ws, counterparty_tx, proof_hyperlink=proof_link_cp)
-                cp_wb.save(cp_wb_path)
+                atomic_save_workbook(cp_wb, cp_wb_path)
 
                 cp_f_check = validate_workbook_formulas(cp_wb_path)
                 if not cp_f_check.ok:
                     raise RuntimeError(
                         f"Counterparty Excel formula validation failed: {cp_f_check.errors}"
                     )
-                cp_json_path = write_transaction_json(cp_ev_dir, counterparty_tx)
-                session.register_created_file(cp_json_path)
+                session.update_stage("COUNTERPARTY_COMMITTED")
+                if simulate_interrupt_at_stage == "COUNTERPARTY_COMMITTED":
+                    raise InterruptedError("Simulated interruption at COUNTERPARTY_COMMITTED.")
 
-            # 7. Update Account Registry numbering & active cycle if starting new cycle
-            if tx.is_canonical:
-                registry.ensure_tx_id_registered(tx.transaction_id, tx.account_id, status="COMMITTED")
-            if start_new_income_cycle:
-                registry.set_state("Current Active Income Cycle", tx.income_cycle)
-
-            # 8. Apply any settlement/obligation updates on prior transactions
+            # 5. Apply settlement/obligation updates on original canonical Excel workbooks
             settlement_results: List[Dict[str, Any]] = []
             if settlement_targets:
                 for st in settlement_targets:
@@ -552,73 +615,96 @@ def commit_transaction(
                         note=str(st.get("note") or ""),
                     )
                     settlement_results.append(res)
+                session.update_stage("SETTLEMENTS_UPDATED")
+                if simulate_interrupt_at_stage == "SETTLEMENTS_UPDATED":
+                    raise InterruptedError("Simulated interruption at SETTLEMENTS_UPDATED.")
 
-            session.update_stage("COMMITTED")
-            if simulate_interrupt_at_stage == "COMMITTED":
-                raise InterruptedError("Simulated crash at COMMITTED stage for recovery verification.")
+            # 6. Write derived JSON sidecars atomically beside HTML proofs
+            json_path = write_transaction_json(ev_dir, tx)
+            session.register_created_file(json_path)
+            cp_json_path: Optional[Path] = None
+            if counterparty_tx is not None and cp_ev_dir is not None:
+                cp_json_path = write_transaction_json(cp_ev_dir, counterparty_tx)
+                session.register_created_file(cp_json_path)
 
-            # 9. One-way Master Synchronization
+            session.update_stage("JSON_WRITTEN")
+            if simulate_interrupt_at_stage == "JSON_WRITTEN":
+                raise InterruptedError("Simulated interruption at JSON_WRITTEN.")
+
+            # 7. One-way Master Synchronization (Excel-canonical!)
             master_sync_res: Optional[Dict[str, Any]] = None
             if sync_master:
-                master_sync_res = synchronize_master_workbook(paths, registry, tx.year)
-                # Also sync any prior years affected by cross-year settlements
+                master_sync_res = synchronize_master_workbook(
+                    paths, registry, tx.year, regenerate_json_from_excel=False
+                )
                 if settlement_targets:
                     affected_years = {tx.year}
                     for s_res in settlement_results:
-                        orig_y = Path(s_res["original_workbook"]).parent.name
+                        orig_wb = paths.resolve_relative(s_res["original_workbook"])
+                        orig_y = orig_wb.parent.name
                         if orig_y.isdigit() and int(orig_y) not in affected_years:
-                            synchronize_master_workbook(paths, registry, int(orig_y))
+                            synchronize_master_workbook(
+                                paths, registry, int(orig_y), regenerate_json_from_excel=False
+                            )
                             affected_years.add(int(orig_y))
 
             session.update_stage("SYNCHRONIZED")
             if simulate_interrupt_at_stage == "SYNCHRONIZED":
-                raise InterruptedError("Simulated crash at SYNCHRONIZED stage for recovery verification.")
+                raise InterruptedError("Simulated interruption at SYNCHRONIZED.")
 
-            # 10. Pre-deletion read-only verification of everything committed
-            integrity = verify_transaction_integrity(
-                paths, registry, tx.transaction_id, check_master=sync_master
-            )
-            if not integrity["ok"]:
-                raise RuntimeError(f"Post-commit integrity verification failed: {integrity['errors']}")
-
-            # 11. Stage 10/11: Raw evidence deletion ONLY with explicit owner approval
+            # 8. Optional centralized raw evidence deletion ONLY if a persisted deletion approval exists
             deleted_raw_files: List[str] = []
             retained_raw_files: List[str] = []
 
             if source_evidence_files:
-                if raw_deletion_approved:
+                if deletion_approval_id:
                     session.update_stage("EVIDENCE_APPROVED")
-                    tx.owner_approval["raw_deletion_approved"] = True
-                    tx.owner_approval["raw_deletion_approved_at"] = datetime.now().isoformat(timespec="seconds")
-                    write_transaction_json(ev_dir, tx)
-                    if counterparty_tx is not None and cp_ev_dir is not None:
-                        counterparty_tx.owner_approval = dict(tx.owner_approval)
-                        write_transaction_json(cp_ev_dir, counterparty_tx)
-
-                    for _, raw_path in source_evidence_files:
-                        if raw_path.exists():
-                            raw_path.unlink()
-                            deleted_raw_files.append(str(raw_path))
+                    if simulate_interrupt_at_stage == "EVIDENCE_APPROVED":
+                        raise InterruptedError("Simulated interruption at EVIDENCE_APPROVED.")
+                    del_res = delete_approved_raw_evidence(
+                        paths,
+                        registry,
+                        transaction_id=tx.transaction_id,
+                        account_id=tx.account_id,
+                        approval_id=deletion_approval_id,
+                        active_session=session,
+                        check_master=sync_master,
+                    )
+                    deleted_raw_files = list(del_res["deleted_raw_files"])
+                    if simulate_interrupt_at_stage == "DELETING_RAW":
+                        raise InterruptedError("Simulated interruption at DELETING_RAW.")
                 else:
-                    retained_raw_files = [str(p) for _, p in source_evidence_files if p.exists()]
+                    retained_raw_files = [
+                        paths.to_relative_posix(p) for _, p in source_evidence_files if p.exists()
+                    ]
 
-            # 12. Final completion & automatic cleanup of temporary rollback snapshots
-            session.update_stage("COMPLETED")
-            session.cleanup()
-
+            # 9. CRITICAL (Audit #8): Run FINAL READ-ONLY VERIFICATION *BEFORE* deleting temporary rollback!
             final_verify = verify_transaction_integrity(
                 paths, registry, tx.transaction_id, check_master=sync_master
             )
+            if not final_verify["ok"]:
+                raise RuntimeError(
+                    f"Final read-only verification failed (temporary rollback retained): "
+                    f"{final_verify['errors']}"
+                )
+
+            session.update_stage("CLEANING_TEMP")
+            if simulate_interrupt_at_stage == "CLEANING_TEMP":
+                raise InterruptedError("Simulated interruption at CLEANING_TEMP.")
+
+            session.update_stage("COMPLETED")
+            session.cleanup()
 
             return {
-                "ok": final_verify["ok"],
+                "ok": True,
                 "transaction_id": tx.transaction_id,
                 "account_id": tx.account_id,
-                "workbook": str(wb_path),
-                "json_record": str(json_path),
-                "html_proof": str(final_html_path) if final_html_path else None,
-                "counterparty_workbook": str(cp_wb_path) if cp_wb_path else None,
-                "counterparty_json": str(cp_json_path) if cp_json_path else None,
+                "workbook": paths.to_relative_posix(wb_path),
+                "json_record": paths.to_relative_posix(json_path),
+                "html_proof": paths.to_relative_posix(final_html_path) if final_html_path else None,
+                "html_proof_sha256": tx.html_proof_sha256,
+                "counterparty_workbook": paths.to_relative_posix(cp_wb_path) if cp_wb_path else None,
+                "counterparty_json": paths.to_relative_posix(cp_json_path) if cp_json_path else None,
                 "settlement_updates": settlement_results,
                 "master_sync": master_sync_res,
                 "deleted_raw_files": deleted_raw_files,
@@ -627,7 +713,7 @@ def commit_transaction(
             }
 
         except InterruptedError:
-            # Deliberately preserve temporary rollback & checkpoint so interruption recovery can be verified!
+            # Preserve temporary rollback copies & checkpoint for crash-recovery testing!
             raise
         except Exception:
             session.rollback()
