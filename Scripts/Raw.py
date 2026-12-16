@@ -17,44 +17,24 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
-import platform
-import subprocess
 import sys
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-
-def _maybe_reexec_in_local_venv() -> None:
-    if os.environ.get("MONEY_ACCOUNTING_NO_REEXEC") == "1":
-        return
-    scripts_dir = Path(__file__).resolve().parent
-    deps_dir = scripts_dir / "PaddleOCR Dependencies"
-    if platform.system() == "Windows":
-        venv_py = deps_dir / "Windows Dependencies" / ".venv" / "Scripts" / "python.exe"
-    else:
-        venv_py = deps_dir / "CachyOS Dependencies" / ".venv" / "bin" / "python"
-
-    if venv_py.exists():
-        try:
-            if Path(sys.executable).resolve() != venv_py.resolve():
-                env = dict(os.environ)
-                env["MONEY_ACCOUNTING_NO_REEXEC"] = "1"
-                rc = subprocess.call(
-                    [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]], env=env
-                )
-                sys.exit(rc)
-        except Exception:
-            pass
-
-
-if __name__ == "__main__":
-    _maybe_reexec_in_local_venv()
-
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from accounting_core.paths import (  # noqa: E402
+    ProjectPaths,
+    atomic_write_json,
+    detect_os_family,
+    reexec_in_local_venv,
+)
+
+if __name__ == "__main__":
+    reexec_in_local_venv(__file__)
 
 from accounting_core.constants import (  # noqa: E402
     CANONICAL_START_DATE,
@@ -66,7 +46,7 @@ from accounting_core.grouping import (  # noqa: E402
     build_grouping_plan,
 )
 from accounting_core.html_proof import sha256_file  # noqa: E402
-from accounting_core.json_records import atomic_write_text  # noqa: E402
+from accounting_core.money import quantize_money  # noqa: E402
 from accounting_core.numbering import (  # noqa: E402
     build_evidence_filename,
     is_retired_reservation_status,
@@ -79,7 +59,6 @@ from accounting_core.ocr_engine import (  # noqa: E402
     ParsedEvidenceInfo,
     parse_evidence_text,
 )
-from accounting_core.paths import ProjectPaths, detect_os_family  # noqa: E402
 from accounting_core.recovery import (  # noqa: E402
     ExecutionLock,
     assert_no_unresolved_recovery_state,
@@ -118,8 +97,7 @@ def _load_raw_metadata(raw_dir: Path) -> Dict[str, Any]:
 
 def _save_raw_metadata(raw_dir: Path, metadata: Dict[str, Any]) -> None:
     metadata["updated_at"] = datetime.now().isoformat(timespec="seconds")
-    meta_path = raw_dir / METADATA_FILENAME
-    atomic_write_text(meta_path, json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_json(raw_dir / METADATA_FILENAME, metadata)
 
 
 def _check_foreign_bank_timestamp_conflict(
@@ -163,6 +141,387 @@ def _check_foreign_bank_timestamp_conflict(
     return None
 
 
+def _classify_raw_entry(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    ocr: LocalOCREngine,
+    acc: Any,
+    fpath: Path,
+    committed_hashes: Dict[str, str],
+    metadata: Dict[str, Any],
+    summary: Dict[str, Any],
+    *,
+    canonical_txs: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[RawEvidenceCandidate]:
+    """Triage one file inside an account's `Z-Raw/` into a grouping candidate or pending item."""
+    ext = fpath.suffix.lower()
+    if ext not in SUPPORTED_RAW_EXTENSIONS:
+        summary["pending_verification"].append(
+            {
+                "account_id": acc.account_id,
+                "account": acc.display_name,
+                "filename": fpath.name,
+                "reason": f"Unsupported file format '{ext}'. Left untouched in Z-Raw.",
+            }
+        )
+        return None
+
+    f_sha = sha256_file(fpath)
+
+    if f_sha in committed_hashes:
+        summary["already_committed_retained"].append(
+            {
+                "account_id": acc.account_id,
+                "account": acc.display_name,
+                "filename": fpath.name,
+                "sha256": f_sha,
+                "committed_ref": committed_hashes[f_sha],
+            }
+        )
+        return RawEvidenceCandidate(
+            file_path=fpath,
+            sha256=f_sha,
+            already_committed_ref=committed_hashes[f_sha],
+            status="already_committed",
+        )
+
+    if is_standardized_evidence_filename(fpath.name):
+        pf = parse_evidence_filename(fpath.name)
+        cached_entry = metadata.get("files", {}).get(fpath.name) or {}
+        preserved_orig_name = cached_entry.get("original_filename") or fpath.name
+        res_rec = registry.get_reservation(pf["tx_id"]) if pf else None
+
+        if res_rec is not None and is_retired_reservation_status(res_rec["status"]):
+            ocr_res = ocr.run_ppocr(fpath)
+            if not ocr_res.success:
+                summary["pending_verification"].append(
+                    {
+                        "account_id": acc.account_id,
+                        "account": acc.display_name,
+                        "filename": fpath.name,
+                        "reason": (
+                            f"Filename carries retired Transaction ID '{pf['tx_id']}' "
+                            f"({res_rec['status']}) and OCR failed during reprocessing: {ocr_res.error}"
+                        ),
+                    }
+                )
+                return None
+            parsed = parse_evidence_text(ocr_res)
+            if parsed.local_date is None and pf:
+                parsed.local_date = date.fromisoformat(pf["date"])
+            if parsed.local_time is None and pf:
+                t_s = pf["time"]
+                parsed.local_time = time(int(t_s[0:2]), int(t_s[2:4]), int(t_s[4:6]))
+            if not parsed.evidence_type and pf:
+                parsed.evidence_type = pf["ev_type"]
+            return RawEvidenceCandidate(
+                file_path=fpath,
+                sha256=f_sha,
+                ocr_result=ocr_res,
+                parsed=parsed,
+                evidence_type=parsed.evidence_type or (pf["ev_type"] if pf else "AdditionalProof"),
+                reserved_tx_id=None,
+                standardized_info=None,
+                original_filename=preserved_orig_name,
+                status="ready",
+                ignore_standardized_filename=True,
+            )
+
+        ok_res, res_reason = (
+            registry.validate_attached_reservation(pf["tx_id"], acc.account_id, canonical_txs=canonical_txs)
+            if pf
+            else (False, "Malformed standardized filename")
+        )
+        if not ok_res:
+            summary["pending_verification"].append(
+                {
+                    "account_id": acc.account_id,
+                    "account": acc.display_name,
+                    "filename": fpath.name,
+                    "reason": f"Invalid standardized reservation in Z-Raw: {res_reason}",
+                }
+            )
+            return None
+
+        cached_parsed_dict = cached_entry.get("parsed") or {}
+        parsed_stub = ParsedEvidenceInfo(
+            evidence_type=pf["ev_type"] if pf else cached_parsed_dict.get("evidence_type"),
+            merchant=cached_parsed_dict.get("merchant"),
+            receipt_number=cached_parsed_dict.get("receipt_number"),
+            bank_reference=cached_parsed_dict.get("bank_reference"),
+            currency=cached_parsed_dict.get("currency"),
+        )
+        if cached_parsed_dict.get("total_amount"):
+            parsed_stub.total_amount = quantize_money(cached_parsed_dict["total_amount"])
+        summary["already_named"].append(
+            {
+                "account_id": acc.account_id,
+                "account": acc.display_name,
+                "filename": fpath.name,
+                "parsed_filename": pf,
+            }
+        )
+        return RawEvidenceCandidate(
+            file_path=fpath,
+            sha256=f_sha,
+            parsed=parsed_stub,
+            standardized_info=pf,
+            original_filename=preserved_orig_name,
+            status="reserved",
+        )
+
+    ocr_res = ocr.run_ppocr(fpath)
+    if not ocr_res.success:
+        summary["errors"].append({"account_id": acc.account_id, "filename": fpath.name, "error": ocr_res.error})
+        summary["pending_verification"].append(
+            {
+                "account_id": acc.account_id,
+                "account": acc.display_name,
+                "filename": fpath.name,
+                "reason": f"OCR failure: {ocr_res.error}",
+            }
+        )
+        return None
+
+    parsed = parse_evidence_text(ocr_res)
+
+    if parsed.evidence_type == "BankStatement":
+        summary["bank_statements_detected"].append(
+            {
+                "account_id": acc.account_id,
+                "account": acc.display_name,
+                "filename": fpath.name,
+                "sha256": f_sha,
+                "total_pages": ocr_res.total_pages,
+                "processed_pages": len(ocr_res.processed_pages),
+                "is_complete": ocr_res.is_complete,
+                "note": "Detected multi-transaction Bank Statement. Route via Transaction.py Bank Statements workflow.",
+            }
+        )
+        metadata["files"][fpath.name] = {
+            "original_filename": fpath.name,
+            "sha256": f_sha,
+            "status": "bank_statement_pending_routing",
+            "ocr_engine": ocr_res.engine,
+            "total_pages": ocr_res.total_pages,
+            "processed_pages": ocr_res.processed_pages,
+            "is_complete": ocr_res.is_complete,
+            "raw_ocr_text": ocr_res.raw_text,
+            "parsed": parsed.to_dict(),
+        }
+        return RawEvidenceCandidate(
+            file_path=fpath,
+            sha256=f_sha,
+            ocr_result=ocr_res,
+            parsed=parsed,
+            evidence_type="BankStatement",
+            status="bank_statement",
+        )
+
+    pending_reasons: List[str] = []
+    if not ocr_res.is_complete:
+        pending_reasons.append(
+            f"incomplete PDF OCR ({len(ocr_res.processed_pages)}/{ocr_res.total_pages} pages)"
+        )
+    if not parsed.evidence_type or parsed.evidence_type == "Unrelated":
+        pending_reasons.append("evidence type could not be reliably classified")
+    if parsed.local_date is None:
+        pending_reasons.append("transaction date missing from OCR")
+    if parsed.local_time is None:
+        pending_reasons.append("transaction time missing from OCR")
+    if parsed.local_date is not None and parsed.local_date < CANONICAL_START_DATE:
+        pending_reasons.append(
+            f"historical date {parsed.local_date.isoformat()} precedes canonical start "
+            f"{CANONICAL_START_DATE.isoformat()} (must not consume canonical ID)"
+        )
+    tz_conflict = _check_foreign_bank_timestamp_conflict(paths, acc.institution, parsed)
+    if tz_conflict:
+        parsed.timestamp_requires_local_verification = True
+        pending_reasons.append(tz_conflict)
+
+    if pending_reasons:
+        reason_str = "Left pending for verification: " + "; ".join(pending_reasons)
+        summary["pending_verification"].append(
+            {
+                "account_id": acc.account_id,
+                "account": acc.display_name,
+                "filename": fpath.name,
+                "reason": reason_str,
+                "parsed": parsed.to_dict(),
+            }
+        )
+        metadata["files"][fpath.name] = {
+            "original_filename": fpath.name,
+            "sha256": f_sha,
+            "status": "pending_verification",
+            "reason": reason_str,
+            "ocr_engine": ocr_res.engine,
+            "raw_ocr_text": ocr_res.raw_text,
+            "parsed": parsed.to_dict(),
+        }
+        return None
+
+    return RawEvidenceCandidate(
+        file_path=fpath,
+        sha256=f_sha,
+        ocr_result=ocr_res,
+        parsed=parsed,
+        evidence_type=parsed.evidence_type,
+        status="ready",
+    )
+
+
+def _rename_group_files(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    acc: Any,
+    raw_dir: Path,
+    grp: Any,
+    metadata: Dict[str, Any],
+    summary: Dict[str, Any],
+    rename_cp_path: Path,
+    *,
+    dry_run: bool,
+    simulate_interrupt_during_rename: bool,
+    canonical_txs: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Reserve/validate a group's Transaction ID and rename unrenamed files atomically in Z-Raw."""
+    unrenamed = [c for c in grp.candidates if not c.standardized_info]
+    if not unrenamed:
+        return
+
+    if grp.reserved_tx_id:
+        ok_res, res_reason = registry.validate_attached_reservation(
+            grp.reserved_tx_id, acc.account_id, canonical_txs=canonical_txs
+        )
+        if not ok_res:
+            summary["pending_verification"].append(
+                {
+                    "account_id": acc.account_id,
+                    "account": acc.display_name,
+                    "filename": ", ".join(c.file_path.name for c in unrenamed),
+                    "reason": f"Cannot attach evidence to Tx '{grp.reserved_tx_id}': {res_reason}",
+                }
+            )
+            return
+        tx_id = grp.reserved_tx_id
+        existing_std = [c for c in grp.candidates if c.standardized_info]
+        rep_std = existing_std[0].standardized_info
+        tx_date = date.fromisoformat(rep_std["date"])
+        t_raw = rep_std["time"]
+        tx_time = time(int(t_raw[0:2]), int(t_raw[2:4]), int(t_raw[4:6]))
+        next_seq = max(int(c.standardized_info["seq"]) for c in existing_std) + 1
+    else:
+        rep = grp.candidates[0]
+        tx_date = rep.effective_date
+        tx_time = rep.effective_time
+        group_fp_src = "|".join(sorted(c.sha256 for c in grp.candidates))
+        group_fp = hashlib.sha256(f"{acc.account_id}:{group_fp_src}".encode("utf-8")).hexdigest()[:32]
+        orig_names = [c.original_filename or c.file_path.name for c in grp.candidates]
+        if dry_run:
+            tx_id = "PREVIEW"
+        else:
+            try:
+                tx_id = registry.reserve_transaction_number(
+                    account_id=acc.account_id,
+                    source_fingerprint=group_fp,
+                    local_date_str=tx_date.isoformat(),
+                    local_time_str=tx_time.strftime("%H:%M:%S"),
+                    original_filenames=orig_names,
+                    canonical_txs=canonical_txs,
+                )
+            except (ValueError, PermissionError) as exc:
+                names = ", ".join(c.file_path.name for c in unrenamed)
+                summary["errors"].append({"account_id": acc.account_id, "filename": names, "error": str(exc)})
+                summary["pending_verification"].append(
+                    {"account_id": acc.account_id, "account": acc.display_name, "filename": names, "reason": str(exc)}
+                )
+                return
+        next_seq = 1
+
+    if not dry_run:
+        atomic_write_json(
+            rename_cp_path,
+            {
+                "operation_type": "raw_rename",
+                "stage": "RENAMING",
+                "account_id": acc.account_id,
+                "transaction_id": tx_id,
+                "raw_dir_rel": paths.to_relative_posix(raw_dir),
+                "pending_files": [c.file_path.name for c in unrenamed],
+                "snapshots": [],
+                "created_paths": [],
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            },
+        )
+
+    for cand in unrenamed:
+        src_path = cand.file_path
+        ev_type = cand.evidence_type or "AdditionalProof"
+        new_name = build_evidence_filename(
+            tx_id=tx_id,
+            local_date=tx_date,
+            local_time=tx_time,
+            sequence=next_seq,
+            evidence_type=ev_type,
+            extension=src_path.suffix,
+        )
+        next_seq += 1
+        dest_path = raw_dir / new_name
+
+        if not dry_run:
+            if simulate_interrupt_during_rename:
+                raise InterruptedError("Simulated interruption during RENAMING stage.")
+            if dest_path.exists() and dest_path.resolve() != src_path.resolve():
+                summary["errors"].append(
+                    {
+                        "account_id": acc.account_id,
+                        "filename": src_path.name,
+                        "error": f"Target filename collision in Z-Raw: {new_name}",
+                    }
+                )
+                continue
+            src_path.rename(dest_path)
+
+        orig_incoming_name = cand.original_filename or src_path.name
+        if not dry_run and src_path.name != new_name and src_path.name in metadata["files"]:
+            metadata["files"].pop(src_path.name, None)
+        metadata["files"][new_name] = {
+            "original_filename": orig_incoming_name,
+            "standardized_filename": new_name,
+            "transaction_id": tx_id,
+            "sequence": next_seq - 1,
+            "evidence_type": ev_type,
+            "display_label": EVIDENCE_TYPES[ev_type]["display"],
+            "sha256": cand.sha256,
+            "status": "renamed_in_z_raw",
+            "ocr_engine": cand.ocr_result.engine if cand.ocr_result else None,
+            "total_pages": cand.ocr_result.total_pages if cand.ocr_result else 1,
+            "processed_pages": cand.ocr_result.processed_pages if cand.ocr_result else [1],
+            "is_complete": cand.ocr_result.is_complete if cand.ocr_result else True,
+            "raw_ocr_text": cand.ocr_result.raw_text if cand.ocr_result else None,
+            "parsed": cand.parsed.to_dict() if cand.parsed else {},
+        }
+        entry_rec = {
+            "account_id": acc.account_id,
+            "account": acc.display_name,
+            "transaction_id": tx_id,
+            "sequence": next_seq - 1,
+            "evidence_type": ev_type,
+            "original_filename": orig_incoming_name,
+            "new_filename": new_name,
+            "sha256": cand.sha256,
+            "grouping_basis": grp.grouping_basis,
+            "needs_confirmation": grp.needs_confirmation,
+        }
+        summary["renamed"].append(entry_rec)
+        if grp.reserved_tx_id:
+            summary["late_arrival_attached"].append(entry_rec)
+
+    if not dry_run:
+        rename_cp_path.unlink(missing_ok=True)
+
+
 def process_raw_folders(
     root_dir: Optional[str | Path] = None,
     account_filter: Optional[str] = None,
@@ -179,12 +538,15 @@ def process_raw_folders(
     if account_filter:
         filt = account_filter.strip().lower()
         accounts = [
-            a
-            for a in accounts
-            if a.account_id.lower() == filt or a.display_name.lower() == filt
+            a for a in accounts if a.account_id.lower() == filt or a.display_name.lower() == filt
         ]
 
-    committed_hashes = collect_existing_evidence_hashes(paths, registry)
+    from accounting_core.recovery import scan_canonical_workbooks
+
+    canonical_scan = scan_canonical_workbooks(paths, registry)
+    committed_hashes = collect_existing_evidence_hashes(
+        paths, registry, _pre_scanned_workbooks=canonical_scan
+    )
 
     summary: Dict[str, Any] = {
         "ok": True,
@@ -220,255 +582,22 @@ def process_raw_folders(
             entries = sorted(
                 p for p in raw_dir.iterdir() if p.is_file() and not p.name.startswith(".")
             )
-
             candidates: List[RawEvidenceCandidate] = []
-
             for fpath in entries:
-                ext = fpath.suffix.lower()
-                if ext not in SUPPORTED_RAW_EXTENSIONS:
-                    summary["pending_verification"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "reason": f"Unsupported file format '{ext}'. Left untouched in Z-Raw.",
-                        }
-                    )
-                    continue
-
-                f_sha = sha256_file(fpath)
-
-                # Already committed evidence retained in Z-Raw (NEVER re-group or re-rename!)
-                if f_sha in committed_hashes:
-                    candidates.append(
-                        RawEvidenceCandidate(
-                            file_path=fpath,
-                            sha256=f_sha,
-                            already_committed_ref=committed_hashes[f_sha],
-                            status="already_committed",
-                        )
-                    )
-                    summary["already_committed_retained"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "sha256": f_sha,
-                            "committed_ref": committed_hashes[f_sha],
-                        }
-                    )
-                    continue
-
-                # Already standardized filename -> verify reservation is active & owned by this account!
-                if is_standardized_evidence_filename(fpath.name):
-                    pf = parse_evidence_filename(fpath.name)
-                    cached_entry = metadata.get("files", {}).get(fpath.name) or {}
-                    preserved_orig_name = cached_entry.get("original_filename") or fpath.name
-                    res_rec = registry.get_reservation(pf["tx_id"]) if pf else None
-
-                    if res_rec is not None and is_retired_reservation_status(res_rec["status"]):
-                        # Retired ID must NEVER be reactivated! Re-run OCR / re-assign fresh ID cleanly,
-                        # preserving the original incoming filename.
-                        ocr_res = ocr.run_ppocr(fpath)
-                        if not ocr_res.success:
-                            summary["pending_verification"].append(
-                                {
-                                    "account_id": acc.account_id,
-                                    "account": acc.display_name,
-                                    "filename": fpath.name,
-                                    "reason": (
-                                        f"Filename carries retired Transaction ID '{pf['tx_id']}' "
-                                        f"({res_rec['status']}) and OCR failed during reprocessing: {ocr_res.error}"
-                                    ),
-                                }
-                            )
-                            continue
-                        parsed = parse_evidence_text(ocr_res)
-                        if parsed.local_date is None and pf:
-                            parsed.local_date = date.fromisoformat(pf["date"])
-                        if parsed.local_time is None and pf:
-                            t_s = pf["time"]
-                            parsed.local_time = time(int(t_s[0:2]), int(t_s[2:4]), int(t_s[4:6]))
-                        if not parsed.evidence_type and pf:
-                            parsed.evidence_type = pf["ev_type"]
-                        candidates.append(
-                            RawEvidenceCandidate(
-                                file_path=fpath,
-                                sha256=f_sha,
-                                ocr_result=ocr_res,
-                                parsed=parsed,
-                                evidence_type=parsed.evidence_type or (pf["ev_type"] if pf else "AdditionalProof"),
-                                reserved_tx_id=None,
-                                standardized_info=None,
-                                original_filename=preserved_orig_name,
-                                status="ready",
-                                ignore_standardized_filename=True,
-                            )
-                        )
-                        continue
-
-                    ok_res, res_reason = (
-                        registry.validate_attached_reservation(pf["tx_id"], acc.account_id)
-                        if pf
-                        else (False, "Malformed standardized filename")
-                    )
-                    if not ok_res:
-                        summary["pending_verification"].append(
-                            {
-                                "account_id": acc.account_id,
-                                "account": acc.display_name,
-                                "filename": fpath.name,
-                                "reason": f"Invalid standardized reservation in Z-Raw: {res_reason}",
-                            }
-                        )
-                        continue
-
-                    cached_parsed_dict = cached_entry.get("parsed") or {}
-                    parsed_stub = ParsedEvidenceInfo(
-                        evidence_type=pf["ev_type"] if pf else cached_parsed_dict.get("evidence_type"),
-                        merchant=cached_parsed_dict.get("merchant"),
-                        receipt_number=cached_parsed_dict.get("receipt_number"),
-                        bank_reference=cached_parsed_dict.get("bank_reference"),
-                        currency=cached_parsed_dict.get("currency"),
-                    )
-                    if cached_parsed_dict.get("total_amount"):
-                        from accounting_core.money import quantize_money
-
-                        parsed_stub.total_amount = quantize_money(cached_parsed_dict["total_amount"])
-                    candidates.append(
-                        RawEvidenceCandidate(
-                            file_path=fpath,
-                            sha256=f_sha,
-                            parsed=parsed_stub,
-                            standardized_info=pf,
-                            original_filename=preserved_orig_name,
-                            status="reserved",
-                        )
-                    )
-                    summary["already_named"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "parsed_filename": pf,
-                        }
-                    )
-                    continue
-
-                # Run lightweight PP-OCR across all pages
-                ocr_res = ocr.run_ppocr(fpath)
-                if not ocr_res.success:
-                    summary["errors"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "filename": fpath.name,
-                            "error": ocr_res.error,
-                        }
-                    )
-                    summary["pending_verification"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "reason": f"OCR failure: {ocr_res.error}",
-                        }
-                    )
-                    continue
-
-                parsed = parse_evidence_text(ocr_res)
-
-                if parsed.evidence_type == "BankStatement":
-                    candidates.append(
-                        RawEvidenceCandidate(
-                            file_path=fpath,
-                            sha256=f_sha,
-                            ocr_result=ocr_res,
-                            parsed=parsed,
-                            evidence_type="BankStatement",
-                            status="bank_statement",
-                        )
-                    )
-                    summary["bank_statements_detected"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "sha256": f_sha,
-                            "total_pages": ocr_res.total_pages,
-                            "processed_pages": len(ocr_res.processed_pages),
-                            "is_complete": ocr_res.is_complete,
-                            "note": "Detected multi-transaction Bank Statement. Route via Transaction.py Bank Statements workflow.",
-                        }
-                    )
-                    metadata["files"][fpath.name] = {
-                        "original_filename": fpath.name,
-                        "sha256": f_sha,
-                        "status": "bank_statement_pending_routing",
-                        "ocr_engine": ocr_res.engine,
-                        "total_pages": ocr_res.total_pages,
-                        "processed_pages": ocr_res.processed_pages,
-                        "is_complete": ocr_res.is_complete,
-                        "raw_ocr_text": ocr_res.raw_text,
-                        "parsed": parsed.to_dict(),
-                    }
-                    continue
-
-                # Check completeness, identity, timestamp, historical date, & foreign bank timezone!
-                pending_reasons: List[str] = []
-                if not ocr_res.is_complete:
-                    pending_reasons.append(
-                        f"incomplete PDF OCR ({len(ocr_res.processed_pages)}/{ocr_res.total_pages} pages)"
-                    )
-                if not parsed.evidence_type or parsed.evidence_type == "Unrelated":
-                    pending_reasons.append("evidence type could not be reliably classified")
-                if parsed.local_date is None:
-                    pending_reasons.append("transaction date missing from OCR")
-                if parsed.local_time is None:
-                    pending_reasons.append("transaction time missing from OCR")
-                if parsed.local_date is not None and parsed.local_date < CANONICAL_START_DATE:
-                    pending_reasons.append(
-                        f"historical date {parsed.local_date.isoformat()} precedes canonical start "
-                        f"{CANONICAL_START_DATE.isoformat()} (must not consume canonical ID)"
-                    )
-                tz_conflict = _check_foreign_bank_timestamp_conflict(paths, acc.institution, parsed)
-                if tz_conflict:
-                    parsed.timestamp_requires_local_verification = True
-                    pending_reasons.append(tz_conflict)
-
-                if pending_reasons:
-                    reason_str = "Left pending for verification: " + "; ".join(pending_reasons)
-                    summary["pending_verification"].append(
-                        {
-                            "account_id": acc.account_id,
-                            "account": acc.display_name,
-                            "filename": fpath.name,
-                            "reason": reason_str,
-                            "parsed": parsed.to_dict(),
-                        }
-                    )
-                    metadata["files"][fpath.name] = {
-                        "original_filename": fpath.name,
-                        "sha256": f_sha,
-                        "status": "pending_verification",
-                        "reason": reason_str,
-                        "ocr_engine": ocr_res.engine,
-                        "raw_ocr_text": ocr_res.raw_text,
-                        "parsed": parsed.to_dict(),
-                    }
-                    continue
-
-                candidates.append(
-                    RawEvidenceCandidate(
-                        file_path=fpath,
-                        sha256=f_sha,
-                        ocr_result=ocr_res,
-                        parsed=parsed,
-                        evidence_type=parsed.evidence_type,
-                        status="ready",
-                    )
+                cand = _classify_raw_entry(
+                    paths,
+                    registry,
+                    ocr,
+                    acc,
+                    fpath,
+                    committed_hashes,
+                    metadata,
+                    summary,
+                    canonical_txs=canonical_scan["occurrences"],
                 )
+                if cand is not None:
+                    candidates.append(cand)
 
-            # Safe grouping (never merges unrelated identical-amount/nearby-time receipts!)
             plan = build_grouping_plan(candidates)
 
             for dup in plan.duplicates_in_raw:
@@ -481,164 +610,23 @@ def process_raw_folders(
                         "reason": f"Exact duplicate of '{dup['duplicate_of']}' inside Z-Raw",
                     }
                 )
-
             for amb in plan.ambiguous_pairs:
                 summary["ambiguous_groups"].append({"account_id": acc.account_id, **amb})
 
-            # Rename newly recognized files in each group directly inside Z-Raw
             for grp in plan.groups:
-                unrenamed = [c for c in grp.candidates if not c.standardized_info]
-                if not unrenamed:
-                    continue
-
-                # Determine Tx ID: reuse group's existing reserved ID ONLY if active & owned by this account!
-                if grp.reserved_tx_id:
-                    ok_res, res_reason = registry.validate_attached_reservation(
-                        grp.reserved_tx_id, acc.account_id
-                    )
-                    if not ok_res:
-                        summary["pending_verification"].append(
-                            {
-                                "account_id": acc.account_id,
-                                "account": acc.display_name,
-                                "filename": ", ".join(c.file_path.name for c in unrenamed),
-                                "reason": f"Cannot attach evidence to Tx '{grp.reserved_tx_id}': {res_reason}",
-                            }
-                        )
-                        continue
-                    tx_id = grp.reserved_tx_id
-                    # Find representative date/time & max existing sequence from already-named files in group
-                    existing_std = [c for c in grp.candidates if c.standardized_info]
-                    rep_std = existing_std[0].standardized_info
-                    tx_date = date.fromisoformat(rep_std["date"])
-                    t_raw = rep_std["time"]
-                    tx_time = time(int(t_raw[0:2]), int(t_raw[2:4]), int(t_raw[4:6]))
-                    next_seq = max(int(c.standardized_info["seq"]) for c in existing_std) + 1
-                else:
-                    rep = grp.candidates[0]
-                    tx_date = rep.effective_date
-                    tx_time = rep.effective_time
-                    group_fp_src = "|".join(sorted(c.sha256 for c in grp.candidates))
-                    group_fp = hashlib.sha256(
-                        f"{acc.account_id}:{group_fp_src}".encode("utf-8")
-                    ).hexdigest()[:32]
-                    orig_names = [c.original_filename or c.file_path.name for c in grp.candidates]
-                    if dry_run:
-                        tx_id = "PREVIEW"
-                    else:
-                        try:
-                            tx_id = registry.reserve_transaction_number(
-                                account_id=acc.account_id,
-                                source_fingerprint=group_fp,
-                                local_date_str=tx_date.isoformat(),
-                                local_time_str=tx_time.strftime("%H:%M:%S"),
-                                original_filenames=orig_names,
-                            )
-                        except (ValueError, PermissionError) as exc:
-                            summary["errors"].append(
-                                {
-                                    "account_id": acc.account_id,
-                                    "filename": ", ".join(c.file_path.name for c in unrenamed),
-                                    "error": str(exc),
-                                }
-                            )
-                            summary["pending_verification"].append(
-                                {
-                                    "account_id": acc.account_id,
-                                    "account": acc.display_name,
-                                    "filename": ", ".join(c.file_path.name for c in unrenamed),
-                                    "reason": str(exc),
-                                }
-                            )
-                            continue
-                    next_seq = 1
-
-                # Write atomic rename checkpoint before mutating filenames (Audit #8)
-                if not dry_run:
-                    atomic_write_text(
-                        rename_cp_path,
-                        json.dumps(
-                            {
-                                "operation_type": "raw_rename",
-                                "stage": "RENAMING",
-                                "account_id": acc.account_id,
-                                "transaction_id": tx_id,
-                                "raw_dir_rel": paths.to_relative_posix(raw_dir),
-                                "pending_files": [c.file_path.name for c in unrenamed],
-                                "snapshots": [],
-                                "created_paths": [],
-                                "updated_at": datetime.now().isoformat(timespec="seconds"),
-                            },
-                            indent=2,
-                        )
-                        + "\n",
-                    )
-
-                for cand in unrenamed:
-                    src_path = cand.file_path
-                    ev_type = cand.evidence_type or "AdditionalProof"
-                    new_name = build_evidence_filename(
-                        tx_id=tx_id,
-                        local_date=tx_date,
-                        local_time=tx_time,
-                        sequence=next_seq,
-                        evidence_type=ev_type,
-                        extension=src_path.suffix,
-                    )
-                    next_seq += 1
-                    dest_path = raw_dir / new_name
-
-                    if not dry_run:
-                        if simulate_interrupt_during_rename:
-                            raise InterruptedError("Simulated interruption during RENAMING stage.")
-                        if dest_path.exists() and dest_path.resolve() != src_path.resolve():
-                            summary["errors"].append(
-                                {
-                                    "account_id": acc.account_id,
-                                    "filename": src_path.name,
-                                    "error": f"Target filename collision in Z-Raw: {new_name}",
-                                }
-                            )
-                            continue
-                        src_path.rename(dest_path)
-
-                    orig_incoming_name = cand.original_filename or src_path.name
-                    if not dry_run and src_path.name != new_name and src_path.name in metadata["files"]:
-                        metadata["files"].pop(src_path.name, None)
-                    metadata["files"][new_name] = {
-                        "original_filename": orig_incoming_name,
-                        "standardized_filename": new_name,
-                        "transaction_id": tx_id,
-                        "sequence": next_seq - 1,
-                        "evidence_type": ev_type,
-                        "display_label": EVIDENCE_TYPES[ev_type]["display"],
-                        "sha256": cand.sha256,
-                        "status": "renamed_in_z_raw",
-                        "ocr_engine": cand.ocr_result.engine if cand.ocr_result else None,
-                        "total_pages": cand.ocr_result.total_pages if cand.ocr_result else 1,
-                        "processed_pages": cand.ocr_result.processed_pages if cand.ocr_result else [1],
-                        "is_complete": cand.ocr_result.is_complete if cand.ocr_result else True,
-                        "raw_ocr_text": cand.ocr_result.raw_text if cand.ocr_result else None,
-                        "parsed": cand.parsed.to_dict() if cand.parsed else {},
-                    }
-                    entry_rec = {
-                        "account_id": acc.account_id,
-                        "account": acc.display_name,
-                        "transaction_id": tx_id,
-                        "sequence": next_seq - 1,
-                        "evidence_type": ev_type,
-                        "original_filename": orig_incoming_name,
-                        "new_filename": new_name,
-                        "sha256": cand.sha256,
-                        "grouping_basis": grp.grouping_basis,
-                        "needs_confirmation": grp.needs_confirmation,
-                    }
-                    summary["renamed"].append(entry_rec)
-                    if grp.reserved_tx_id:
-                        summary["late_arrival_attached"].append(entry_rec)
-
-                if not dry_run:
-                    rename_cp_path.unlink(missing_ok=True)
+                _rename_group_files(
+                    paths,
+                    registry,
+                    acc,
+                    raw_dir,
+                    grp,
+                    metadata,
+                    summary,
+                    rename_cp_path,
+                    dry_run=dry_run,
+                    simulate_interrupt_during_rename=simulate_interrupt_during_rename,
+                    canonical_txs=canonical_scan["occurrences"],
+                )
 
             if not dry_run and metadata["files"]:
                 _save_raw_metadata(raw_dir, metadata)

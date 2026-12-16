@@ -278,6 +278,48 @@ class LocalOCREngine:
                 return f"Corrupted or unreadable PDF ({file_path.name}): {exc}", 0
         return f"Unsupported file format '{ext}' for {file_path.name}", 0
 
+    @staticmethod
+    def _ocr_error_result(
+        engine: str,
+        file_path: Path,
+        error: str,
+        *,
+        total_pages: int = 0,
+        processed_pages: Optional[List[int]] = None,
+        skipped_pages: Optional[List[int]] = None,
+    ) -> OCRRawResult:
+        return OCRRawResult(
+            engine=engine,
+            source_path=file_path,
+            success=False,
+            error=error,
+            total_pages=total_pages,
+            processed_pages=list(processed_pages or []),
+            skipped_pages=list(skipped_pages or []),
+            is_complete=False,
+        )
+
+    @staticmethod
+    def _apply_mock_pdf_pages(
+        res: OCRRawResult, total_pages: int, start_page: int, end_page: Optional[int]
+    ) -> OCRRawResult:
+        if total_pages > 1 and res.total_pages == 1:
+            eff_start = max(1, start_page)
+            eff_end = total_pages if end_page is None else min(total_pages, end_page)
+            res.total_pages = total_pages
+            res.processed_pages = list(range(eff_start, eff_end + 1))
+            res.skipped_pages = [p for p in range(1, total_pages + 1) if p not in res.processed_pages]
+            res.is_complete = len(res.skipped_pages) == 0
+        return res
+
+    @staticmethod
+    def _cleanup_temp_images(temp_images: List[Tuple[int, Path]]) -> None:
+        for _, tmp in temp_images:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def run_ppocr(
         self,
         file_path: Path,
@@ -287,27 +329,12 @@ class LocalOCREngine:
         """Run lightweight PP-OCR across ALL pages (or explicit page batch) without silent truncation."""
         err, total_pages = self._validate_file(file_path)
         if err:
-            return OCRRawResult(
-                engine="PP-OCR",
-                source_path=file_path,
-                success=False,
-                error=err,
-                total_pages=total_pages,
-                processed_pages=[],
-                skipped_pages=[],
-                is_complete=False,
-            )
+            return self._ocr_error_result("PP-OCR", file_path, err, total_pages=total_pages)
 
         if self._mock_ppocr is not None:
-            res = self._mock_ppocr(file_path)
-            if total_pages > 1 and res.total_pages == 1:
-                eff_start = max(1, start_page)
-                eff_end = total_pages if end_page is None else min(total_pages, end_page)
-                res.total_pages = total_pages
-                res.processed_pages = list(range(eff_start, eff_end + 1))
-                res.skipped_pages = [p for p in range(1, total_pages + 1) if p not in res.processed_pages]
-                res.is_complete = len(res.skipped_pages) == 0
-            return res
+            return self._apply_mock_pdf_pages(
+                self._mock_ppocr(file_path), total_pages, start_page, end_page
+            )
 
         temp_images: List[Tuple[int, Path]] = []
         processed_pages: List[int] = []
@@ -331,18 +358,15 @@ class LocalOCREngine:
                 outputs = pipeline.predict(str(target))
                 processed_pages.append(page_num)
                 for page_res in outputs:
-                    rec_texts: List[str] = []
-                    rec_scores: List[float] = []
-                    if isinstance(page_res, dict):
-                        rec_texts = list(page_res.get("rec_texts") or [])
-                        rec_scores = list(page_res.get("rec_scores") or [])
-                    elif hasattr(page_res, "get"):
+                    if isinstance(page_res, dict) or hasattr(page_res, "get"):
                         rec_texts = list(page_res.get("rec_texts") or [])
                         rec_scores = list(page_res.get("rec_scores") or [])
                     elif hasattr(page_res, "json"):
                         res_data = page_res.json.get("res", {})
                         rec_texts = list(res_data.get("rec_texts") or [])
                         rec_scores = list(res_data.get("rec_scores") or [])
+                    else:
+                        rec_texts, rec_scores = [], []
                     for idx, txt in enumerate(rec_texts):
                         score = float(rec_scores[idx]) if idx < len(rec_scores) else None
                         all_lines.append(str(txt))
@@ -361,22 +385,16 @@ class LocalOCREngine:
                 is_complete=(len(skipped_pages) == 0 and len(processed_pages) == total_pages),
             )
         except Exception as exc:
-            return OCRRawResult(
-                engine="PP-OCR",
-                source_path=file_path,
-                success=False,
-                error=f"PP-OCR execution error: {exc}",
+            return self._ocr_error_result(
+                "PP-OCR",
+                file_path,
+                f"PP-OCR execution error: {exc}",
                 total_pages=total_pages,
                 processed_pages=processed_pages,
                 skipped_pages=skipped_pages,
-                is_complete=False,
             )
         finally:
-            for _, tmp in temp_images:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            self._cleanup_temp_images(temp_images)
 
     def run_paddleocr_vl(
         self,
@@ -388,27 +406,12 @@ class LocalOCREngine:
         """Run advanced PaddleOCR-VL-1.8 across ALL pages (or explicit page batch)."""
         err, total_pages = self._validate_file(file_path)
         if err:
-            return OCRRawResult(
-                engine="PaddleOCR-VL",
-                source_path=file_path,
-                success=False,
-                error=err,
-                total_pages=total_pages,
-                processed_pages=[],
-                skipped_pages=[],
-                is_complete=False,
-            )
+            return self._ocr_error_result("PaddleOCR-VL", file_path, err, total_pages=total_pages)
 
         if self._mock_vl is not None:
-            res = self._mock_vl(file_path)
-            if total_pages > 1 and res.total_pages == 1:
-                eff_start = max(1, start_page)
-                eff_end = total_pages if end_page is None else min(total_pages, end_page)
-                res.total_pages = total_pages
-                res.processed_pages = list(range(eff_start, eff_end + 1))
-                res.skipped_pages = [p for p in range(1, total_pages + 1) if p not in res.processed_pages]
-                res.is_complete = len(res.skipped_pages) == 0
-            return res
+            return self._apply_mock_pdf_pages(
+                self._mock_vl(file_path), total_pages, start_page, end_page
+            )
 
         temp_images: List[Tuple[int, Path]] = []
         processed_pages: List[int] = []
@@ -439,8 +442,7 @@ class LocalOCREngine:
                             md_parts.append(str(md_text))
                     if hasattr(page, "json") and isinstance(page.json, dict):
                         res_obj = page.json.get("res", page.json)
-                        parsing_list = res_obj.get("parsing_res_list") or []
-                        for blk in parsing_list:
+                        for blk in res_obj.get("parsing_res_list") or []:
                             content = str(blk.get("block_content") or "").strip()
                             if content:
                                 lines.extend(content.splitlines())
@@ -453,8 +455,7 @@ class LocalOCREngine:
                                     }
                                 )
                     elif isinstance(page, dict):
-                        parsing_list = page.get("parsing_res_list") or []
-                        for blk in parsing_list:
+                        for blk in page.get("parsing_res_list") or []:
                             content = str(blk.get("block_content") or "").strip()
                             if content:
                                 lines.extend(content.splitlines())
@@ -464,8 +465,7 @@ class LocalOCREngine:
             if not lines and combined_md:
                 lines = [ln for ln in combined_md.splitlines() if ln.strip()]
 
-            all_expected = set(range(1, total_pages + 1))
-            skipped_final = sorted(all_expected - set(processed_pages))
+            skipped_final = sorted(set(range(1, total_pages + 1)) - set(processed_pages))
             return OCRRawResult(
                 engine="PaddleOCR-VL",
                 source_path=file_path,
@@ -486,22 +486,16 @@ class LocalOCREngine:
                     fb.fallback_used = True
                     fb.error = f"PaddleOCR-VL unavailable/failed ({exc}); used PP-OCR fallback."
                     return fb
-            return OCRRawResult(
-                engine="PaddleOCR-VL",
-                source_path=file_path,
-                success=False,
-                error=f"PaddleOCR-VL execution error: {exc}",
+            return self._ocr_error_result(
+                "PaddleOCR-VL",
+                file_path,
+                f"PaddleOCR-VL execution error: {exc}",
                 total_pages=total_pages,
                 processed_pages=processed_pages,
                 skipped_pages=skipped_pages,
-                is_complete=False,
             )
         finally:
-            for _, tmp in temp_images:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            self._cleanup_temp_images(temp_images)
 
 
 # --- Deterministic Evidence Classification & Structured Receipt Extraction ---
@@ -592,46 +586,51 @@ SUMMARY_KEYWORDS = (
 )
 
 
+def _parse_table_row_cells(cells: List[str]) -> Optional[Dict[str, Any]]:
+    """Convert a parsed table row's text cells into a structured item dict (shared by HTML & Markdown tables)."""
+    if len(cells) < 2:
+        return None
+    first_low = cells[0].lower()
+    if any(h in first_low for h in ("item", "description", "product", "particulars")) or any(
+        k in first_low for k in SUMMARY_KEYWORDS
+    ):
+        return None
+    desc = cells[0]
+    if not desc or re.fullmatch(r"[\d.,\s]+", desc):
+        return None
+    nums: List[Tuple[int, Decimal]] = []
+    qty = 1
+    for idx, c in enumerate(cells[1:], start=1):
+        clean = re.sub(r"^(?:RM|MYR|SAR|PKR|USD)\s*", "", c, flags=re.IGNORECASE).replace(",", "").strip()
+        if re.fullmatch(r"\d+", clean) and idx == 1 and len(cells) >= 3:
+            qty = max(1, int(clean))
+        elif re.fullmatch(r"\d+\.\d{2}", clean):
+            nums.append((idx, quantize_money(clean)))
+    if not nums:
+        return None
+    line_total = nums[-1][1]
+    unit_price = nums[-2][1] if len(nums) >= 2 else quantize_money(line_total / Decimal(qty))
+    return {
+        "quantity": qty,
+        "description": desc,
+        "unit_price": str(unit_price),
+        "line_price": str(line_total),
+    }
+
+
 def _extract_items_from_html_tables(text: str) -> List[Dict[str, Any]]:
     """Parse HTML `<table>` rows produced by PaddleOCR-VL on tabular receipts/invoices."""
     items: List[Dict[str, Any]] = []
     if not text or "<tr" not in text.lower():
         return items
     for tr_m in re.finditer(r"<tr[^>]*>(.*?)</tr>", text, re.IGNORECASE | re.DOTALL):
-        row_html = tr_m.group(1)
         cells = [
             re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", c)).strip()
-            for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row_html, re.IGNORECASE | re.DOTALL)
+            for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr_m.group(1), re.IGNORECASE | re.DOTALL)
         ]
-        if len(cells) < 2:
-            continue
-        first_low = cells[0].lower()
-        if any(h in first_low for h in ("item", "description", "product", "particulars")) or any(
-            k in first_low for k in SUMMARY_KEYWORDS
-        ):
-            continue
-        desc = cells[0]
-        if not desc or re.fullmatch(r"[\d.,\s]+", desc):
-            continue
-        nums: List[Tuple[int, Decimal]] = []
-        qty = 1
-        for idx, c in enumerate(cells[1:], start=1):
-            clean = re.sub(r"^(?:RM|MYR|SAR|PKR|USD)\s*", "", c, flags=re.IGNORECASE).replace(",", "").strip()
-            if re.fullmatch(r"\d+", clean) and idx == 1 and len(cells) >= 3:
-                qty = max(1, int(clean))
-            elif re.fullmatch(r"\d+\.\d{2}", clean):
-                nums.append((idx, quantize_money(clean)))
-        if nums:
-            line_total = nums[-1][1]
-            unit_price = nums[-2][1] if len(nums) >= 2 else quantize_money(line_total / Decimal(qty))
-            items.append(
-                {
-                    "quantity": qty,
-                    "description": desc,
-                    "unit_price": str(unit_price),
-                    "line_price": str(line_total),
-                }
-            )
+        item = _parse_table_row_cells(cells)
+        if item is not None:
+            items.append(item)
     return items
 
 
@@ -641,62 +640,19 @@ def _extract_items_from_markdown_tables(md_text: str) -> List[Dict[str, Any]]:
     if not md_text:
         return items
     for raw_ln in md_text.splitlines():
-        ln = raw_ln.strip()
-        m = MD_TABLE_ROW_RE.match(ln)
+        m = MD_TABLE_ROW_RE.match(raw_ln.strip())
         if not m:
             continue
         cells = [c.strip() for c in m.group(1).split("|")]
-        if len(cells) < 2:
-            continue
-        # Skip header/separator rows
         if all(set(c) <= {"-", ":", " "} for c in cells if c):
             continue
-        first_low = cells[0].lower()
-        if any(h in first_low for h in ("item", "description", "product", "particulars")) or any(
-            k in first_low for k in SUMMARY_KEYWORDS
-        ):
-            continue
-
-        desc = cells[0]
-        if not desc or re.fullmatch(r"[\d.,\s]+", desc):
-            continue
-
-        # Locate trailing numeric monetary columns & optional qty column
-        nums: List[Tuple[int, Decimal]] = []
-        qty = 1
-        for idx, c in enumerate(cells[1:], start=1):
-            clean = re.sub(r"^(?:RM|MYR|SAR|PKR|USD)\s*", "", c, flags=re.IGNORECASE).replace(",", "").strip()
-            if re.fullmatch(r"\d+", clean) and idx == 1 and len(cells) >= 3:
-                qty = max(1, int(clean))
-            elif re.fullmatch(r"\d+\.\d{2}", clean):
-                nums.append((idx, quantize_money(clean)))
-        if nums:
-            line_total = nums[-1][1]
-            unit_price = nums[-2][1] if len(nums) >= 2 else quantize_money(line_total / Decimal(qty))
-            items.append(
-                {
-                    "quantity": qty,
-                    "description": desc,
-                    "unit_price": str(unit_price),
-                    "line_price": str(line_total),
-                }
-            )
+        item = _parse_table_row_cells(cells)
+        if item is not None:
+            items.append(item)
     return items
 
 
-def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
-    """Deterministically extract classification, timestamps, totals, and itemized lines from OCR."""
-    info = ParsedEvidenceInfo()
-    text = ocr_result.raw_text or ""
-    md = ocr_result.structured_markdown or ""
-    lines = [ln.strip() for ln in (ocr_result.lines or text.splitlines()) if ln.strip()]
-    lower = text.lower()
-
-    if not text.strip():
-        info.warnings.append("OCR produced no readable text.")
-        return info
-
-    # 1. Classify evidence type
+def _classify_evidence_type(lower: str, info: ParsedEvidenceInfo) -> None:
     if any(k in lower for k in ("statement of account", "account statement", "opening balance", "closing balance", "statement period")):
         info.evidence_type = "BankStatement"
         info.confidence = "high"
@@ -705,10 +661,7 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
         info.confidence = "high"
         info.is_bank_origin_timestamp = True
     elif any(k in lower for k in ("transfer successful", "payment successful", "transaction successful", "maybank2u", "mae", "d360", "stc bank", "touch 'n go", "tng ewallet", "wise", "duitnow")):
-        if "confirmation" in lower or "order confirmed" in lower:
-            info.evidence_type = "PaymentConfirmation"
-        else:
-            info.evidence_type = "BankScreenshot"
+        info.evidence_type = "PaymentConfirmation" if ("confirmation" in lower or "order confirmed" in lower) else "BankScreenshot"
         info.confidence = "high"
         info.is_bank_origin_timestamp = True
     elif "tax invoice" in lower or ("invoice" in lower and "receipt" not in lower):
@@ -725,7 +678,8 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
         info.confidence = "low"
         info.warnings.append("Evidence type uncertain; owner verification required.")
 
-    # 2. Extract Date (strictly from OCR text — NEVER current clock!)
+
+def _extract_date_time_tz(text: str, info: ParsedEvidenceInfo) -> None:
     for pat, mode in DATE_PATTERNS:
         m = pat.search(text)
         if m:
@@ -735,18 +689,14 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
                 elif mode == "DMY":
                     info.local_date = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
                 elif mode == "DMonY":
-                    mon = MONTH_MAP[m.group(2)[:3].lower()]
-                    info.local_date = date(int(m.group(3)), mon, int(m.group(1)))
+                    info.local_date = date(int(m.group(3)), MONTH_MAP[m.group(2)[:3].lower()], int(m.group(1)))
                 break
             except ValueError:
                 continue
 
-    # 3. Extract Time
     m12 = TIME_12H_RE.search(text)
     if m12:
-        hh = int(m12.group(1))
-        mm = int(m12.group(2))
-        ss = int(m12.group(3) or 0)
+        hh, mm, ss = int(m12.group(1)), int(m12.group(2)), int(m12.group(3) or 0)
         ampm = m12.group(4).upper()
         if ampm == "PM" and hh != 12:
             hh += 12
@@ -758,25 +708,65 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
         if m24:
             info.local_time = time(int(m24.group(1)), int(m24.group(2)), int(m24.group(3) or 0))
 
-    # 4. Extract explicit timezone / UTC offset if present on document
     tzm = TZ_RE.search(text)
     if tzm:
         if tzm.group(1):
-            tok = tzm.group(1).upper()
-            info.detected_timezone, info.detected_utc_offset = TZ_TOKEN_MAP[tok]
+            info.detected_timezone, info.detected_utc_offset = TZ_TOKEN_MAP[tzm.group(1).upper()]
         elif tzm.group(2):
             off = tzm.group(2)
-            if len(off) == 5:
-                off = f"{off[:3]}:{off[3:]}"
-            info.detected_utc_offset = off
+            info.detected_utc_offset = f"{off[:3]}:{off[3:]}" if len(off) == 5 else off
 
-    # 5. Currency
+
+def _extract_text_line_items(lines: List[str]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for ln in lines:
+        low = ln.lower()
+        if any(w in low for w in SUMMARY_KEYWORDS):
+            continue
+        if DATE_PATTERNS[0][0].search(ln) or DATE_PATTERNS[1][0].search(ln):
+            continue
+        m_qty = ITEM_LINE_QTY_UNIT_RE.match(ln)
+        if m_qty:
+            qty = max(1, int(m_qty.group(1)))
+            line_total = quantize_money(m_qty.group(4))
+            unit_p = quantize_money(m_qty.group(3)) if m_qty.group(3) else quantize_money(line_total / Decimal(qty))
+            items.append({"quantity": qty, "description": m_qty.group(2).strip(), "unit_price": str(unit_p), "line_price": str(line_total)})
+            continue
+        m_cols = re.match(r"^(.+?)\s+(\d{1,3})\s+([0-9,]+\.\d{2})\s+([0-9,]+\.\d{2})$", ln)
+        if m_cols:
+            qty = max(1, int(m_cols.group(2)))
+            unit_p = quantize_money(m_cols.group(3))
+            line_total = quantize_money(m_cols.group(4))
+            if quantize_money(unit_p * Decimal(qty)) == line_total:
+                items.append({"quantity": qty, "description": m_cols.group(1).strip(), "unit_price": str(unit_p), "line_price": str(line_total)})
+                continue
+        m_simple = ITEM_LINE_SIMPLE_RE.match(ln)
+        if m_simple:
+            price = quantize_money(m_simple.group(2))
+            items.append({"quantity": 1, "description": m_simple.group(1).strip(), "unit_price": str(price), "line_price": str(price)})
+    return items
+
+
+def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
+    """Deterministically extract classification, timestamps, totals, and itemized lines from OCR."""
+    info = ParsedEvidenceInfo()
+    text = ocr_result.raw_text or ""
+    md = ocr_result.structured_markdown or ""
+    lines = [ln.strip() for ln in (ocr_result.lines or text.splitlines()) if ln.strip()]
+    lower = text.lower()
+
+    if not text.strip():
+        info.warnings.append("OCR produced no readable text.")
+        return info
+
+    _classify_evidence_type(lower, info)
+    _extract_date_time_tz(text, info)
+
     cm = CURRENCY_RE.search(text)
     if cm:
         tok = cm.group(1).upper()
         info.currency = "MYR" if tok == "RM" else tok
 
-    # 6. References & Merchant
     rm = RECEIPT_NO_RE.search(text)
     if rm:
         info.receipt_number = rm.group(1).strip()
@@ -802,13 +792,10 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
             info.merchant = ln
             break
 
-    # 7. Totals, subtotal, tax (and tax rate / inclusive hint), discount, service charge
-    # Strip subtotal matches first so multi-line OCR ("TOTAL MYR\n20.00") works cleanly without matching "Subtotal"
     sm = SUBTOTAL_RE.search(text)
     if sm:
         info.subtotal_amount = quantize_money(sm.group(1))
-    text_for_total = SUBTOTAL_RE.sub(" ", text)
-    text_for_total = SUBTOTAL_LINE_RE.sub(" ", text_for_total)
+    text_for_total = SUBTOTAL_LINE_RE.sub(" ", SUBTOTAL_RE.sub(" ", text))
     tm = GRAND_TOTAL_RE.search(text_for_total) or TOTAL_RE.search(text_for_total) or BANK_ACTION_AMOUNT_RE.search(text_for_total)
     if tm:
         info.total_amount = quantize_money(tm.group(1))
@@ -826,64 +813,11 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
     if svm:
         info.service_charge_amount = quantize_money(svm.group(1))
 
-    # 8. Extract structured items (prefer Markdown/HTML tables from PaddleOCR-VL, else text line parser)
     md_items = _extract_items_from_markdown_tables(md) or _extract_items_from_html_tables(md or text)
     if md_items:
         info.items = md_items
     elif info.evidence_type in ("Receipt", "Invoice", "AdditionalProof"):
-        for ln in lines:
-            low = ln.lower()
-            if any(w in low for w in SUMMARY_KEYWORDS):
-                continue
-            if DATE_PATTERNS[0][0].search(ln) or DATE_PATTERNS[1][0].search(ln):
-                continue
-            m_qty = ITEM_LINE_QTY_UNIT_RE.match(ln)
-            if m_qty:
-                qty = max(1, int(m_qty.group(1)))
-                desc = m_qty.group(2).strip()
-                line_total = quantize_money(m_qty.group(4))
-                unit_p = (
-                    quantize_money(m_qty.group(3))
-                    if m_qty.group(3)
-                    else quantize_money(line_total / Decimal(qty))
-                )
-                info.items.append(
-                    {
-                        "quantity": qty,
-                        "description": desc,
-                        "unit_price": str(unit_p),
-                        "line_price": str(line_total),
-                    }
-                )
-                continue
-            m_cols = re.match(r"^(.+?)\s+(\d{1,3})\s+([0-9,]+\.\d{2})\s+([0-9,]+\.\d{2})$", ln)
-            if m_cols:
-                desc = m_cols.group(1).strip()
-                qty = max(1, int(m_cols.group(2)))
-                unit_p = quantize_money(m_cols.group(3))
-                line_total = quantize_money(m_cols.group(4))
-                if quantize_money(unit_p * Decimal(qty)) == line_total:
-                    info.items.append(
-                        {
-                            "quantity": qty,
-                            "description": desc,
-                            "unit_price": str(unit_p),
-                            "line_price": str(line_total),
-                        }
-                    )
-                    continue
-            m_simple = ITEM_LINE_SIMPLE_RE.match(ln)
-            if m_simple:
-                desc = m_simple.group(1).strip()
-                price = quantize_money(m_simple.group(2))
-                info.items.append(
-                    {
-                        "quantity": 1,
-                        "description": desc,
-                        "unit_price": str(price),
-                        "line_price": str(price),
-                    }
-                )
+        info.items = _extract_text_line_items(lines)
 
     if info.local_date is None:
         info.warnings.append("Transaction date could not be reliably extracted from OCR.")
