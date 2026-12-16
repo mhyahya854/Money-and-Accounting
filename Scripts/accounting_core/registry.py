@@ -17,6 +17,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from .excel_engine import atomic_save_workbook
 from .models import AccountRecord
 from .numbering import format_canonical_tx_id, parse_canonical_tx_number
 from .paths import ProjectPaths
@@ -285,8 +286,7 @@ def create_account_registry_workbook(
         ws_res.column_dimensions[get_column_letter(idx)].width = width
     ws_res.freeze_panes = "A3"
 
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(target_path)
+    atomic_save_workbook(wb, target_path)
     return target_path
 
 
@@ -308,12 +308,7 @@ class AccountRegistry:
             ) from exc
 
     def _save_wb(self, wb: openpyxl.Workbook) -> None:
-        try:
-            wb.save(self.registry_path)
-        except PermissionError as exc:
-            raise PermissionError(
-                f"Cannot save Account Registry (file locked/open?): {self.registry_path}"
-            ) from exc
+        atomic_save_workbook(wb, self.registry_path)
 
     def list_accounts(self, include_closed: bool = True) -> List[AccountRecord]:
         wb = self._load_wb()

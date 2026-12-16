@@ -1,4 +1,11 @@
-"""Typed, deterministic data models for Money and Accounting."""
+"""Typed, deterministic data models for Money and Accounting.
+
+Audit Round 1 guarantees:
+- Strict separation between independent extracted totals (receipt_subtotal, receipt_tax_total,
+  receipt_final_total, bank_deduction) and calculated item totals.
+- No silent fabrication of bank_deduction from verified_total, no zero defaults for unknown tax.
+- Explicit metadata provenance tracking when JSON is regenerated from canonical Excel.
+"""
 
 from __future__ import annotations
 
@@ -77,15 +84,15 @@ class TransactionItem:
     description: str
     category: str
     subcategory: str
-    pre_tax_price: Optional[Decimal]  # Account currency (None only if non-monetary / unknown)
-    tax_amount: Optional[Decimal]  # None if unknown, Decimal("0.00") if exempt
-    final_price: Decimal  # Account currency final item price (pre_tax + tax - discount + adj)
+    pre_tax_price: Optional[Decimal]  # Account currency (None if unknown / non-monetary)
+    tax_amount: Optional[Decimal]  # None if unknown, Decimal("0.00") ONLY if confirmed exempt/zero
+    final_price: Decimal  # Account currency final item price
     item_id: str = ""
-    product_group_key: Optional[str] = None  # Identical products sharing group get 01.02.01 / 01.02.02
+    product_group_key: Optional[str] = None
     brand: Optional[str] = None
     size: Optional[str] = None
     tax_rate_percent: Optional[Decimal] = None
-    tax_mode: str = "exclusive"  # exclusive, inclusive, exempt, unknown
+    tax_mode: str = "unknown"  # exclusive, inclusive, exempt, not_applicable, unknown
     discount_amount: Decimal = ZERO
     service_charge_amount: Decimal = ZERO
     original_currency: Optional[str] = None
@@ -116,6 +123,8 @@ class TransactionItem:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TransactionItem":
+        raw_tax = data.get("tax_amount")
+        tax_mode = str(data.get("tax_mode") or ("unknown" if raw_tax in (None, "") else "exclusive"))
         return cls(
             item_id=str(data.get("item_id") or ""),
             description=str(data["description"]),
@@ -129,8 +138,8 @@ class TransactionItem:
                 else None
             ),
             tax_amount=(
-                quantize_money(data["tax_amount"])
-                if data.get("tax_amount") not in (None, "")
+                quantize_money(raw_tax)
+                if raw_tax not in (None, "")
                 else None
             ),
             tax_rate_percent=(
@@ -138,7 +147,7 @@ class TransactionItem:
                 if data.get("tax_rate_percent") not in (None, "")
                 else None
             ),
-            tax_mode=str(data.get("tax_mode") or "exclusive"),
+            tax_mode=tax_mode,
             discount_amount=quantize_money(data.get("discount_amount") or ZERO),
             service_charge_amount=quantize_money(data.get("service_charge_amount") or ZERO),
             final_price=quantize_money(data["final_price"]),
@@ -187,7 +196,7 @@ class SettlementPaymentRecord:
             settlement_tx_id=str(data["settlement_tx_id"]),
             amount=quantize_money(data["amount"]),
             local_date=str(data["local_date"]),
-            local_time=str(data.get("local_time") or "00:00:00"),
+            local_time=str(data.get("local_time") or ""),
             country=str(data.get("country") or ""),
             target_sheet=data.get("target_sheet"),
             target_workbook_rel=data.get("target_workbook_rel"),
@@ -198,7 +207,7 @@ class SettlementPaymentRecord:
 @dataclass
 class ObligationRecord:
     obligation_id: str  # e.g. OB-05-01
-    obligation_type: str  # receivable_shared, payable_shared, advance_held, loan_receivable, loan_payable, deposit_recoverable, deposit_repayable, treat, subscription_shared
+    obligation_type: str
     counterparty: str
     currency: str
     original_amount: Decimal
@@ -273,7 +282,6 @@ class ObligationRecord:
                 f"{rem_str} remaining."
             )
 
-        # UNRESOLVED default phrasing matching Section 20
         if self.obligation_type in ("receivable_shared", "subscription_shared"):
             return f"UNRESOLVED — {self.counterparty} owes me {rem_str}."
         if self.obligation_type == "advance_held":
@@ -342,7 +350,7 @@ class TransactionRecord:
     country: str
     income_cycle: str
     items: List[TransactionItem]
-    verified_total: Decimal
+    verified_total: Decimal  # Actual verified account-currency movement
     balance_before: Decimal
     balance_after: Decimal
     # Timestamps & location metadata
@@ -352,16 +360,17 @@ class TransactionRecord:
     bank_timezone: Optional[str] = None
     gps_coordinates: Optional[str] = None
     location_name: Optional[str] = None
-    # Merchant / references / FX
+    # Merchant / references / Independent Receipt & Bank Totals (Audit #4)
     merchant: Optional[str] = None
     receipt_number: Optional[str] = None
     bank_reference: Optional[str] = None
-    receipt_subtotal: Optional[Decimal] = None
-    receipt_tax_total: Optional[Decimal] = None
+    receipt_subtotal: Optional[Decimal] = None  # Independently extracted/approved receipt subtotal
+    receipt_tax_total: Optional[Decimal] = None  # Independently extracted/approved receipt tax
+    receipt_final_total: Optional[Decimal] = None  # Independently extracted/approved receipt final total
     receipt_discount_total: Decimal = ZERO
     receipt_service_charge: Decimal = ZERO
     receipt_rounding_adjustment: Decimal = ZERO
-    bank_deduction: Optional[Decimal] = None
+    bank_deduction: Optional[Decimal] = None  # Independently extracted/approved bank deduction (NEVER silently cloned)
     purchase_currency: Optional[str] = None
     purchase_amount: Optional[Decimal] = None
     exchange_rate: Optional[Decimal] = None
@@ -380,19 +389,18 @@ class TransactionRecord:
     canonical_evidence_account_id: Optional[str] = None
     ocr_verification: Dict[str, Any] = field(default_factory=dict)
     owner_approval: Dict[str, Any] = field(default_factory=dict)
+    metadata_provenance: Dict[str, Any] = field(default_factory=dict)
     is_canonical: Optional[bool] = None
     schema_version: str = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if self.is_canonical is None:
+        if self.is_canonical is None and self.local_date is not None:
             self.is_canonical = self.local_date >= CANONICAL_START_DATE
         if not self.flow_direction:
             meta = TRANSACTION_TYPES.get(self.transaction_type, {})
             self.flow_direction = meta.get("flow", "outgoing")
             if self.flow_direction == "transfer":
                 self.flow_direction = "outgoing"
-        if self.bank_deduction is None and self.flow_direction != "non_monetary":
-            self.bank_deduction = quantize_money(self.verified_total)
 
     @property
     def year(self) -> int:
@@ -414,7 +422,6 @@ class TransactionRecord:
     def proof_display_text(self) -> str:
         if not self.evidence:
             return ""
-        # Order: Receipt, Invoice, Bank Screenshot, Payment Confirmation, SMS, Additional Proof
         ordered = sorted(self.evidence, key=lambda e: (e.sequence, e.display_label))
         labels: List[str] = []
         for ev in ordered:

@@ -13,6 +13,8 @@ Because OpenPyXL writes Excel formulas without calculating them, this module:
 
 from __future__ import annotations
 
+import atexit
+import os
 import re
 import shutil
 import subprocess
@@ -390,6 +392,26 @@ def find_libreoffice() -> Optional[str]:
     return None
 
 
+_LO_PROFILE_DIR: Optional[Path] = None
+
+
+def _get_isolated_libreoffice_profile() -> Path:
+    """Return a PID-isolated temporary LibreOffice profile reused within this process
+    (avoids colliding with any open desktop LibreOffice instance while eliminating
+    repeated cold profile initialization overhead across multi-workbook validations).
+    """
+    global _LO_PROFILE_DIR
+    if _LO_PROFILE_DIR is None or not _LO_PROFILE_DIR.exists():
+        prof = Path(tempfile.mkdtemp(prefix=f"ma_lo_profile_{os.getpid()}_"))
+        _LO_PROFILE_DIR = prof
+
+        def _cleanup_prof(p: Path = prof) -> None:
+            shutil.rmtree(p, ignore_errors=True)
+
+        atexit.register(_cleanup_prof)
+    return _LO_PROFILE_DIR
+
+
 def validate_workbook_formulas(
     workbook_path: Path, use_libreoffice_if_available: bool = True
 ) -> FormulaValidationResult:
@@ -403,10 +425,14 @@ def validate_workbook_formulas(
     soffice = find_libreoffice() if use_libreoffice_if_available else None
     result.libreoffice_path = soffice
     if soffice and result.ok and result.formula_count > 0:
+        lo_profile = _get_isolated_libreoffice_profile()
         with tempfile.TemporaryDirectory() as tmpdir:
             cmd = [
                 soffice,
+                f"-env:UserInstallation={lo_profile.as_uri()}",
                 "--headless",
+                "--norestore",
+                "--nodefault",
                 "--convert-to",
                 "xlsx",
                 "--outdir",
