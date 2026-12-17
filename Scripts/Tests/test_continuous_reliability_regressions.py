@@ -1773,3 +1773,330 @@ def test_c2_04_bank_statement_new_year_rollback_cleans_dirs(sandbox, monkeypatch
     assert not (paths.account_folder(maybank.relative_folder) / "2027").exists()
     assert pdf_src.exists()
     assert verify_all_canonical_records(paths, registry)["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# Cycle 3 Regressions: Reactivation Formula Guard, Empty Multi-Sheet Continuity,
+# Cleanup Journal Path Containment, OCR Noise/TZ Hygiene, Stage 7 Discount/Service,
+# and Recovery External Backup Forwarding
+# ---------------------------------------------------------------------------
+
+
+def test_c3_01_reactivate_account_formula_guard_and_empty_sheet_continuity(sandbox):
+    from accounting_core.excel_engine import create_blank_account_workbook, ensure_cycle_worksheet
+
+    paths, registry, _ = sandbox
+
+    # 1. Reactivating an account whose existing note starts with '=' MUST keep literal text (not formula)
+    rec = registry.add_account(
+        institution="FormulaNoteBank",
+        account_name="Main",
+        currency="MYR",
+        account_type="Bank",
+        notes="=SUM(A1:A5) legacy note",
+        approved=True,
+    )
+    registry.close_account(rec.account_id, closing_date="2026-12-22", approved=True)
+    registry.reactivate_account(rec.account_id, reason="+1+1 reopened", approved=True)
+
+    wb = openpyxl.load_workbook(paths.account_registry, data_only=False)
+    try:
+        ws = wb["Accounts"]
+        note_cell = None
+        for r in range(3, ws.max_row + 1):
+            if str(ws.cell(r, 1).value or "").strip() == rec.account_id:
+                note_cell = ws.cell(r, 12)
+                break
+        assert note_cell is not None
+        assert note_cell.data_type == "s"
+        assert note_cell.quotePrefix is True
+        assert str(note_cell.value).startswith("=SUM(A1:A5)")
+    finally:
+        wb.close()
+
+    # 2. parse_canonical_workbook populates out_latest_balances even on 0-tx literal-balance workbooks
+    wb_path = paths.account_workbook(rec.relative_folder, 2026)
+    create_blank_account_workbook(
+        wb_path,
+        year=2026,
+        account_display=rec.display_name,
+        currency=rec.currency,
+        cycle_title="Dec 2026",
+        opening_balance=Decimal("500.00"),
+    )
+    lb_out: dict = {}
+    txs, fres = parse_canonical_workbook(wb_path, rec, project_root=paths.root, out_latest_balances=lb_out)
+    assert txs == [] and fres.ok is True
+    assert lb_out["by_sheet"]["Dec 2026"][0] == Decimal("500.00")
+
+    # 3. verify_all_canonical_records catches manually mismatched literal H4 across two 0-tx/0-formula sheets
+    wb_acc = openpyxl.load_workbook(wb_path, data_only=False)
+    ensure_cycle_worksheet(
+        wb_acc,
+        year=2026,
+        cycle_title="Jan 2027",
+        account_display=rec.display_name,
+        currency=rec.currency,
+        opening_balance=Decimal("777.00"),  # Mismatched literal (500.00 -> 777.00) with 0 formulas!
+    )
+    atomic_save_workbook(wb_acc, wb_path)
+    wb_acc.close()
+
+    audit = verify_all_canonical_records(paths, registry)
+    assert audit["ok"] is False
+    assert any("Balance continuity broken across sheets" in e for e in audit["workbook_errors"])
+
+
+def test_c3_02_cleanup_journal_path_containment_and_corrupted_resume(sandbox, tmp_path: Path):
+    from accounting_core.evidence_cleanup import (
+        CleanupRecoveryAnomalyError,
+        ExternalBackupPrerequisiteError,
+        UnsafeDeletionPathError,
+        inspect_cleanup_journal_state,
+        resume_evidence_cleanup,
+        verify_external_backup_copy,
+    )
+
+    paths, registry, _ = sandbox
+
+    # 1. Tampered cleanup journal with escaping HTML & raw paths MUST classify safely (never crash!)
+    j_path = paths.temporary_dir / "cleanup_journal_01_A006_APPR_TEST.json"
+    j_path.parent.mkdir(parents=True, exist_ok=True)
+    j_path.write_text(
+        json.dumps(
+            {
+                "journal_id": "CLN-01-A006-APPR_TEST",
+                "transaction_id": "01",
+                "account_id": "A006",
+                "approval_id": "APPR_TEST",
+                "finalized_html_path": "../../outside.html",
+                "finalized_html_sha256": "a" * 64,
+                "stage": "DELETING",
+                "files": [
+                    {
+                        "raw_relative_path": "../../outside_secret.txt",
+                        "approved_sha256": "b" * 64,
+                        "status": "DELETED",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = inspect_cleanup_journal_state(paths, registry, j_path)
+    assert state["can_resume_safely"] is False
+    assert state["html_status"] == "INVALID_PATH"
+    assert len(state["unsafe_paths"]) == 1
+
+    # 2. resume_evidence_cleanup rejects journals outside Z-Temporary and corrupted JSON cleanly
+    outside_j = tmp_path / "outside_journal.json"
+    outside_j.write_text("{}", encoding="utf-8")
+    with pytest.raises(UnsafeDeletionPathError):
+        resume_evidence_cleanup(paths, registry, outside_j)
+
+    j_path.write_text("{BROKEN_JSON", encoding="utf-8")
+    with pytest.raises(CleanupRecoveryAnomalyError):
+        resume_evidence_cleanup(paths, registry, j_path)
+    j_path.unlink(missing_ok=True)
+
+    # 3. verify_external_backup_copy rejects escaping or absolute html_rel upfront
+    ext_dir = tmp_path / "ext_backup"
+    ext_dir.mkdir()
+    for bad_rel in ("../escape.html", str(tmp_path / "abs.html")):
+        with pytest.raises(ExternalBackupPrerequisiteError):
+            verify_external_backup_copy(paths, bad_rel, "0" * 64, ext_dir)
+
+
+def test_c3_03_ocr_noisy_commas_and_invoice_number_tz_false_positive(tmp_path: Path):
+    from accounting_core.ocr_engine import OCRRawResult, parse_evidence_text
+
+    # Invoice suffix '-1230', invalid '-1459', malformed OCR comma totals '1,23.45' & ',9.99'
+    noisy_raw = OCRRawResult(
+        engine="PP-OCR",
+        source_path=tmp_path / "noisy_receipt.jpg",
+        success=True,
+        raw_text=(
+            "Jaya Grocer\n"
+            "Receipt No: INV-1230\n"
+            "Order Ref-1459\n"
+            "Date: 2026-12-26 14:30:00\n"
+            "Milk ,9.99\n"
+            "Bread 5.00\n"
+            "Subtotal: 1,23.45\n"
+            "Grand Total: 1,23.45\n"
+        ),
+        lines=[
+            "Jaya Grocer",
+            "Receipt No: INV-1230",
+            "Order Ref-1459",
+            "Date: 2026-12-26 14:30:00",
+            "Milk ,9.99",
+            "Bread 5.00",
+            "Subtotal: 1,23.45",
+            "Grand Total: 1,23.45",
+        ],
+    )
+    parsed = parse_evidence_text(noisy_raw)
+    assert parsed.detected_utc_offset is None, "Must NOT mistake INV-1230 or Ref-1459 for a UTC offset!"
+    assert parsed.total_amount is None
+    assert any("ambiguous formatting" in w for w in parsed.warnings)
+    assert len(parsed.items) == 1 and parsed.items[0]["description"] == "Bread"
+
+    # Valid UTC offsets MUST still be extracted cleanly
+    valid_raw = OCRRawResult(
+        engine="PP-OCR",
+        source_path=tmp_path / "good_receipt.jpg",
+        success=True,
+        raw_text="Receipt\n2026-12-26T14:30:00+08:00\nTotal: RM 15.00\n",
+        lines=["Receipt", "2026-12-26T14:30:00+08:00", "Total: RM 15.00"],
+    )
+    parsed_ok = parse_evidence_text(valid_raw)
+    assert parsed_ok.local_date == date(2026, 12, 26)
+    assert parsed_ok.local_time == time(14, 30, 0)
+    assert parsed_ok.detected_utc_offset == "+08:00"
+    assert parsed_ok.total_amount == Decimal("15.00")
+
+    # UTC+08:00 must extract +08:00, not bare UTC (+00:00)
+    utc_off_raw = OCRRawResult(
+        engine="PP-OCR",
+        source_path=tmp_path / "utc_off.jpg",
+        success=True,
+        raw_text="Receipt\n2026-12-26 14:30:00 UTC+08:00\nTotal: RM 15.00\n",
+        lines=["Receipt", "2026-12-26 14:30:00 UTC+08:00", "Total: RM 15.00"],
+    )
+    assert parse_evidence_text(utc_off_raw).detected_utc_offset == "+08:00"
+
+    # Non-ASCII Arabic-Indic digits rejected in UTC offset validation
+    with pytest.raises(ValueError):
+        validate_utc_offset("+٠٨:٠٠")
+
+
+def test_c3_04_stage7_correction_preserves_discount_service_and_recover_backup_root(
+    sandbox, tmp_path: Path, monkeypatch
+):
+    from accounting_core.approvals import record_owner_deletion_approval
+    from accounting_core.evidence_cleanup import delete_approved_raw_evidence
+    from accounting_core.excel_engine import verify_transaction_math
+    from accounting_core.models import TransactionItem, TransactionRecord
+    from accounting_core.recovery import inspect_and_recover_interruption
+
+    paths, registry, catalog = sandbox
+
+    # 1. Stage 7 item corrections preserve discount_amount & service_charge_amount
+    item = TransactionItem(
+        description="Coffee",
+        category="Basic Needs",
+        subcategory="Groceries",
+        pre_tax_price=Decimal("10.00"),
+        tax_amount=Decimal("0.60"),
+        tax_mode="exclusive",
+        discount_amount=Decimal("2.00"),
+        service_charge_amount=Decimal("1.00"),
+        final_price=Decimal("9.60"),
+    )
+    tx = TransactionRecord(
+        transaction_id="01",
+        account_id="A006",
+        account_display_name="Maybank",
+        currency="MYR",
+        transaction_type="purchase",
+        title="Cafe",
+        summary_description="Cafe",
+        primary_category="Basic Needs",
+        primary_subcategory="Groceries",
+        local_date=date(2026, 12, 22),
+        local_time=time(10, 0, 0),
+        country="Malaysia",
+        income_cycle="Dec 2026",
+        items=[item],
+        verified_total=Decimal("9.60"),
+        balance_before=Decimal("100.00"),
+        balance_after=Decimal("90.40"),
+    )
+
+    # Change pre-tax price from 10.00 -> 20.00: final = 20.00 + 0.60 - 2.00 + 1.00 = 19.60
+    inputs = iter(["1", "1", "4", "20.00"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(inputs))
+    tx_module._interactive_corrections_stage7(tx, catalog)
+    assert tx.items[0].final_price == Decimal("19.60")
+
+    # Change tax rate to 10%: tax = 2.00, final = 20.00 + 2.00 - 2.00 + 1.00 = 21.00
+    inputs = iter(["1", "1", "5", "10"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(inputs))
+    tx_module._interactive_corrections_stage7(tx, catalog)
+    assert tx.items[0].tax_amount == Decimal("2.00")
+    assert tx.items[0].final_price == Decimal("21.00")
+
+    # Change tax status to Confirmed 0.00 (exempt): final = 20.00 + 0.00 - 2.00 + 1.00 = 19.00
+    inputs = iter(["1", "1", "6", "2"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(inputs))
+    tx_module._interactive_corrections_stage7(tx, catalog)
+    assert tx.items[0].tax_amount == ZERO
+    assert tx.items[0].final_price == Decimal("19.00")
+
+    tx.verified_total = Decimal("19.00")
+    tx.balance_after = Decimal("81.00")
+    assert verify_transaction_math(tx).ok is True
+
+    # 2. inspect_and_recover_interruption forwards external_backup_root to resume_evidence_cleanup
+    maybank = registry.get_account("A006")
+    assert maybank is not None
+    raw_dir = paths.account_raw_dir(maybank.relative_folder)
+    raw1 = _make_img(raw_dir / "r1.png", "Receipt 1")
+    raw2 = _make_img(raw_dir / "r2.png", "Bank Slip 2")
+    res = _commit_payload(
+        paths,
+        registry,
+        catalog,
+        _purchase_payload(
+            opening_balance="500.00",
+            extra={
+                "evidence_files": [
+                    {"path": paths.to_relative_posix(raw1), "evidence_type": "Receipt"},
+                    {"path": paths.to_relative_posix(raw2), "evidence_type": "BankScreenshot"},
+                ]
+            },
+        ),
+    )
+    html_rel = res["html_proof"]
+    html_sha = res["html_proof_sha256"]
+    ext_root = tmp_path / "ext_drive"
+    mirrored = ext_root / Path(html_rel)
+    mirrored.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(paths.resolve_relative(html_rel), mirrored)
+
+    del_appr = record_owner_deletion_approval(
+        paths,
+        transaction_id=res["transaction_id"],
+        account_id="A006",
+        html_proof_relative_path=html_rel,
+        html_proof_sha256=html_sha,
+        raw_file_hashes={
+            paths.to_relative_posix(raw1): sha256_file(raw1),
+            paths.to_relative_posix(raw2): sha256_file(raw2),
+        },
+        owner_confirmation_text=f"DELETE {html_sha[:8].upper()}",
+        interactive_confirmed=True,
+    )
+    with pytest.raises(InterruptedError):
+        delete_approved_raw_evidence(
+            paths,
+            registry,
+            transaction_id=res["transaction_id"],
+            account_id="A006",
+            approval_id=del_appr["approval_id"],
+            simulate_interrupt_after_count=1,
+            external_backup_root=ext_root,
+        )
+    # Without external_backup_root (and none in registry/env), recovery halts safely
+    rec_no_backup = inspect_and_recover_interruption(paths, registry, auto_rollback_incomplete=True)
+    assert rec_no_backup["halt_required"] is True
+
+    # With external_backup_root forwarded, recovery resumes and deletes remaining approved raw file cleanly!
+    rec_ok = inspect_and_recover_interruption(
+        paths, registry, auto_rollback_incomplete=True, external_backup_root=ext_root
+    )
+    assert rec_ok["ok"] is True
+    assert not raw1.exists() and not raw2.exists()
+    assert paths.resolve_relative(html_rel).exists()
+    assert verify_all_canonical_records(paths, registry)["ok"] is True

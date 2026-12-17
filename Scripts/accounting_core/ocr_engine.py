@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .constants import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_PDF_EXTENSIONS
 from .money import ZERO, quantize_money, to_decimal
 from .paths import ProjectPaths
+from .travel import validate_utc_offset
 
 
 @dataclass
@@ -501,7 +502,7 @@ class LocalOCREngine:
 # --- Deterministic Evidence Classification & Structured Receipt Extraction ---
 
 DATE_PATTERNS = [
-    (re.compile(r"\b(2[01]\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b"), "YMD"),
+    (re.compile(r"\b(2[01]\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])(?=\b|T)"), "YMD"),
     (re.compile(r"\b(0?[1-9]|[12]\d|3[01])[-/](0?[1-9]|1[0-2])[-/](2[01]\d{2})\b"), "DMY"),
     (
         re.compile(
@@ -514,7 +515,7 @@ DATE_PATTERNS = [
 ]
 
 TIME_12H_RE = re.compile(r"\b(0?[1-9]|1[0-2]):([0-5]\d)(?::([0-5]\d))?\s*(AM|PM)\b", re.IGNORECASE)
-TIME_24H_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b")
+TIME_24H_RE = re.compile(r"(?:(?<![\dA-Za-z+-])|(?<=T))([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?=\b|[+-]|Z)")
 
 TZ_TOKEN_MAP = {
     "MYT": ("Asia/Kuala_Lumpur", "+08:00"),
@@ -525,7 +526,11 @@ TZ_TOKEN_MAP = {
     "UTC": ("UTC", "+00:00"),
     "GMT": ("UTC", "+00:00"),
 }
-TZ_RE = re.compile(r"\b(MYT|SGT|AST|KSA|PKT|UTC|GMT)\b|(?:UTC|GMT)?([+-](?:0\d|1[0-4]):?[0-5]\d)\b")
+TZ_RE = re.compile(
+    r"(?:^|(?<=\s)|(?<=UTC)|(?<=GMT))([+-](?:0\d|1[0-4]):?[0-5]\d)\b"
+    r"|(?<=:[0-5]\d)([+-](?:0\d|1[0-4]):[0-5]\d)\b"
+    r"|\b(MYT|SGT|AST|KSA|PKT|UTC|GMT)\b(?![+-]\d)"
+)
 
 CURRENCY_RE = re.compile(r"\b(MYR|SAR|PKR|USD|EUR|GBP|AED|SGD|RM)\b", re.IGNORECASE)
 GRAND_TOTAL_RE = re.compile(
@@ -586,6 +591,14 @@ SUMMARY_KEYWORDS = (
 )
 
 
+def _safe_ocr_money(raw: Any) -> Optional[Decimal]:
+    """Parse an OCR monetary string with strict validation, returning None on malformed noise."""
+    try:
+        return quantize_money(raw)
+    except (ValueError, TypeError):
+        return None
+
+
 def _parse_table_row_cells(cells: List[str]) -> Optional[Dict[str, Any]]:
     """Convert a parsed table row's text cells into a structured item dict (shared by HTML & Markdown tables)."""
     if len(cells) < 2:
@@ -601,11 +614,13 @@ def _parse_table_row_cells(cells: List[str]) -> Optional[Dict[str, Any]]:
     nums: List[Tuple[int, Decimal]] = []
     qty = 1
     for idx, c in enumerate(cells[1:], start=1):
-        clean = re.sub(r"^(?:RM|MYR|SAR|PKR|USD)\s*", "", c, flags=re.IGNORECASE).replace(",", "").strip()
+        clean = re.sub(r"^(?:RM|MYR|SAR|PKR|USD)\s*", "", c, flags=re.IGNORECASE).strip()
         if re.fullmatch(r"\d+", clean) and idx == 1 and len(cells) >= 3:
             qty = max(1, int(clean))
-        elif re.fullmatch(r"\d+\.\d{2}", clean):
-            nums.append((idx, quantize_money(clean)))
+        elif re.fullmatch(r"[0-9,]+\.\d{2}", clean):
+            parsed_amt = _safe_ocr_money(clean)
+            if parsed_amt is not None:
+                nums.append((idx, parsed_amt))
     if not nums:
         return None
     line_total = nums[-1][1]
@@ -710,11 +725,15 @@ def _extract_date_time_tz(text: str, info: ParsedEvidenceInfo) -> None:
 
     tzm = TZ_RE.search(text)
     if tzm:
-        if tzm.group(1):
-            info.detected_timezone, info.detected_utc_offset = TZ_TOKEN_MAP[tzm.group(1).upper()]
-        elif tzm.group(2):
-            off = tzm.group(2)
-            info.detected_utc_offset = f"{off[:3]}:{off[3:]}" if len(off) == 5 else off
+        off_match = tzm.group(1) or tzm.group(2)
+        if off_match:
+            cand_off = f"{off_match[:3]}:{off_match[3:]}" if len(off_match) == 5 else off_match
+            try:
+                info.detected_utc_offset = validate_utc_offset(cand_off)
+            except ValueError:
+                pass
+        elif tzm.group(3):
+            info.detected_timezone, info.detected_utc_offset = TZ_TOKEN_MAP[tzm.group(3).upper()]
 
 
 def _extract_text_line_items(lines: List[str]) -> List[Dict[str, Any]]:
@@ -728,22 +747,26 @@ def _extract_text_line_items(lines: List[str]) -> List[Dict[str, Any]]:
         m_qty = ITEM_LINE_QTY_UNIT_RE.match(ln)
         if m_qty:
             qty = max(1, int(m_qty.group(1)))
-            line_total = quantize_money(m_qty.group(4))
-            unit_p = quantize_money(m_qty.group(3)) if m_qty.group(3) else quantize_money(line_total / Decimal(qty))
-            items.append({"quantity": qty, "description": m_qty.group(2).strip(), "unit_price": str(unit_p), "line_price": str(line_total)})
+            line_total = _safe_ocr_money(m_qty.group(4))
+            unit_p = _safe_ocr_money(m_qty.group(3)) if m_qty.group(3) else (
+                quantize_money(line_total / Decimal(qty)) if line_total is not None else None
+            )
+            if line_total is not None and unit_p is not None:
+                items.append({"quantity": qty, "description": m_qty.group(2).strip(), "unit_price": str(unit_p), "line_price": str(line_total)})
             continue
         m_cols = re.match(r"^(.+?)\s+(\d{1,3})\s+([0-9,]+\.\d{2})\s+([0-9,]+\.\d{2})$", ln)
         if m_cols:
             qty = max(1, int(m_cols.group(2)))
-            unit_p = quantize_money(m_cols.group(3))
-            line_total = quantize_money(m_cols.group(4))
-            if quantize_money(unit_p * Decimal(qty)) == line_total:
+            unit_p = _safe_ocr_money(m_cols.group(3))
+            line_total = _safe_ocr_money(m_cols.group(4))
+            if unit_p is not None and line_total is not None and quantize_money(unit_p * Decimal(qty)) == line_total:
                 items.append({"quantity": qty, "description": m_cols.group(1).strip(), "unit_price": str(unit_p), "line_price": str(line_total)})
                 continue
         m_simple = ITEM_LINE_SIMPLE_RE.match(ln)
         if m_simple:
-            price = quantize_money(m_simple.group(2))
-            items.append({"quantity": 1, "description": m_simple.group(1).strip(), "unit_price": str(price), "line_price": str(price)})
+            price = _safe_ocr_money(m_simple.group(2))
+            if price is not None:
+                items.append({"quantity": 1, "description": m_simple.group(1).strip(), "unit_price": str(price), "line_price": str(price)})
     return items
 
 
@@ -794,24 +817,29 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
 
     sm = SUBTOTAL_RE.search(text)
     if sm:
-        info.subtotal_amount = quantize_money(sm.group(1))
+        info.subtotal_amount = _safe_ocr_money(sm.group(1))
     text_for_total = SUBTOTAL_LINE_RE.sub(" ", SUBTOTAL_RE.sub(" ", text))
     tm = GRAND_TOTAL_RE.search(text_for_total) or TOTAL_RE.search(text_for_total) or BANK_ACTION_AMOUNT_RE.search(text_for_total)
     if tm:
-        info.total_amount = quantize_money(tm.group(1))
+        info.total_amount = _safe_ocr_money(tm.group(1))
+        if info.total_amount is None:
+            info.warnings.append(f"OCR total candidate '{tm.group(1)}' had ambiguous formatting; verify manually.")
     txm = TAX_RE.search(text)
     if txm:
         if txm.group(1):
-            info.tax_rate_percent = to_decimal(txm.group(1))
-        info.tax_amount = quantize_money(txm.group(2))
+            try:
+                info.tax_rate_percent = to_decimal(txm.group(1))
+            except (ValueError, TypeError):
+                pass
+        info.tax_amount = _safe_ocr_money(txm.group(2))
     if any(k in lower for k in ("tax incl", "incl. vat", "incl. sst", "inclusive of", "vat included")):
         info.tax_inclusive_hint = True
     dm = DISCOUNT_RE.search(text)
     if dm:
-        info.discount_amount = quantize_money(dm.group(1))
+        info.discount_amount = _safe_ocr_money(dm.group(1))
     svm = SERVICE_RE.search(text)
     if svm:
-        info.service_charge_amount = quantize_money(svm.group(1))
+        info.service_charge_amount = _safe_ocr_money(svm.group(1))
 
     md_items = _extract_items_from_markdown_tables(md) or _extract_items_from_html_tables(md or text)
     if md_items:

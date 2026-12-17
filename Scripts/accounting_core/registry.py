@@ -2226,7 +2226,7 @@ class AccountRegistry:
             extra = f"Reactivated on {date.today().isoformat()}"
             if reason:
                 extra += f" ({reason})"
-            ws.cell(row=row_idx, column=12, value=f"{existing_note}; {extra}".strip("; "))
+            set_text_cell(ws, row_idx, 12, f"{existing_note}; {extra}".strip("; "))
             _style_data_row(ws, row_idx, len(ACCOUNT_HEADERS), zebra=(row_idx % 2 == 0))
 
         return self._mutate_account_row(

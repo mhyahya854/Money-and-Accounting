@@ -2076,7 +2076,7 @@ def parse_canonical_workbook(
     """
     owns_wb = _preloaded is None
     if owns_wb:
-        if not workbook_has_content_or_formulas(workbook_path):
+        if not workbook_has_content_or_formulas(workbook_path) and out_latest_balances is None:
             return [], FormulaValidationResult(ok=True, formula_count=0)
         wb = openpyxl.load_workbook(workbook_path, data_only=False)
         evaluator = WorkbookFormulaEvaluator(wb)

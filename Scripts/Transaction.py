@@ -1380,24 +1380,30 @@ def _interactive_corrections_stage7(
         assert new_p is not None
         for i in indices:
             tx.items[i].pre_tax_price = new_p
-            tx.items[i].final_price = quantize_money(new_p + (tx.items[i].tax_amount or ZERO))
+            tx.items[i].final_price = quantize_money(
+                new_p + (tx.items[i].tax_amount or ZERO) - tx.items[i].discount_amount + tx.items[i].service_charge_amount
+            )
     elif field_choice == 5:
         rate = _prompt_decimal("Tax Rate % (e.g. 6 or 15)", required=True, min_value=ZERO)
         assert rate is not None
         for i in indices:
             base = tx.items[i].pre_tax_price or tx.items[i].final_price
-            tax_amt, final_p = compute_tax_exclusive(base, rate)
+            tax_amt, _ = compute_tax_exclusive(base, rate)
             tx.items[i].tax_rate_percent = rate
             tx.items[i].tax_amount = tax_amt
             tx.items[i].tax_mode = "exclusive"
-            tx.items[i].final_price = final_p
+            tx.items[i].final_price = quantize_money(
+                base + tax_amt - tx.items[i].discount_amount + tx.items[i].service_charge_amount
+            )
     elif field_choice == 6:
         new_t, new_mode = _prompt_tax_status(tx.items[indices[0]].description)
         for i in indices:
             tx.items[i].tax_amount = new_t
             tx.items[i].tax_mode = new_mode
             base = tx.items[i].pre_tax_price or ZERO
-            tx.items[i].final_price = quantize_money(base + (new_t or ZERO))
+            tx.items[i].final_price = quantize_money(
+                base + (new_t or ZERO) - tx.items[i].discount_amount + tx.items[i].service_charge_amount
+            )
     elif field_choice == 7:
         qty = _prompt_int("Total identical units for selected item", "1", required=True, min_value=1)
         assert qty is not None
@@ -3527,7 +3533,10 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
 
     if cmd == "recover":
         return inspect_and_recover_interruption(
-            paths, registry, auto_rollback_incomplete=bool(args.rollback)
+            paths,
+            registry,
+            auto_rollback_incomplete=bool(args.rollback),
+            external_backup_root=args.external_backup_root,
         )
 
     if cmd == "accounts":

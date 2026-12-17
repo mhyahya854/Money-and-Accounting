@@ -1392,10 +1392,23 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
                 wb_empty = openpyxl.load_workbook(wb_path, data_only=False)
                 try:
                     ev_e = WorkbookFormulaEvaluator(wb_empty)
-                    h4_first = ev_e.get_cell_value(wb_empty.sheetnames[0], "H4") if wb_empty.sheetnames else None
-                    h4_last = ev_e.get_cell_value(wb_empty.sheetnames[-1], "H4") if wb_empty.sheetnames else None
-                    open_b = quantize_money(h4_first) if h4_first is not None else None
-                    close_b = quantize_money(h4_last) if h4_last is not None else None
+                    open_b: Optional[Decimal] = None
+                    close_b: Optional[Decimal] = None
+                    prev_sn_empty: Optional[str] = None
+                    for sn in wb_empty.sheetnames:
+                        h4_v = ev_e.get_cell_value(sn, "H4")
+                        cur_b = quantize_money(h4_v) if h4_v is not None else None
+                        if open_b is None and cur_b is not None:
+                            open_b = cur_b
+                        if close_b is not None and cur_b is not None and cur_b != close_b:
+                            workbook_errors.append(
+                                f"[{acc.display_name}] Balance continuity broken across sheets in {wb_path.name}: "
+                                f"sheet '{prev_sn_empty}' closed at {close_b:.2f}, but sheet '{sn}' opens at {cur_b:.2f}."
+                            )
+                            all_ok = False
+                        if cur_b is not None:
+                            close_b = cur_b
+                            prev_sn_empty = sn
                     account_year_balances.setdefault(acc.account_id, []).append(
                         (year_num, open_b, close_b, acc.display_name)
                     )
@@ -1559,7 +1572,7 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
     # Discover ALL Master workbooks on disk (not only years_needed!) to catch extra/phantom Master txs & corrupted files
     master_years_to_check: set[int] = set(years_needed)
     if paths.master_records_dir.exists():
-        for y_dir in sorted(p for p in paths.master_records_dir.iterdir() if p.is_dir() and p.name.isdigit() and len(p.name) == 4):
+        for y_dir in sorted(p for p in paths.master_records_dir.iterdir() if is_year_dir(p)):
             mp = y_dir / f"{y_dir.name}.xlsx"
             if mp.exists():
                 master_years_to_check.add(int(y_dir.name))
@@ -1864,6 +1877,7 @@ def _recover_transaction_checkpoint(
     allow_forward_recovery: bool,
     resume_cleanup_fn: Callable[..., Any],
     ignore_missing_year_dirs: Optional[set[Path]] = None,
+    external_backup_root: Optional[str | Path] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Recover an interrupted transaction-commit checkpoint. Returns `(report, halted)`."""
     op_type = str(cp.get("operation_type") or "transaction_commit")
@@ -1935,7 +1949,7 @@ def _recover_transaction_checkpoint(
                 jp = paths.resolve_relative(pj["_journal_rel"])
                 handled_journal_rels.add(pj["_journal_rel"])
                 try:
-                    resume_cleanup_fn(paths, registry, jp)
+                    resume_cleanup_fn(paths, registry, jp, external_backup_root=external_backup_root)
                 except Exception as exc:
                     cleanup_errors.append(str(exc))
             if cleanup_errors:
@@ -2046,6 +2060,7 @@ def inspect_and_recover_interruption(
     auto_rollback_incomplete: bool = False,
     *,
     allow_forward_recovery: bool = True,
+    external_backup_root: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Execute Section 28 & Audit Round 2/3 Interruption Recovery Protocol consistently across
     pending transaction commits, Master sync, account management, bank statements, raw renaming,
@@ -2207,6 +2222,7 @@ def inspect_and_recover_interruption(
                 allow_forward_recovery=allow_forward_recovery,
                 resume_cleanup_fn=resume_evidence_cleanup,
                 ignore_missing_year_dirs=planned_in_flight_dirs,
+                external_backup_root=external_backup_root,
             )
             if halted:
                 overall_ok = False
@@ -2249,7 +2265,9 @@ def inspect_and_recover_interruption(
                 )
                 if allow_forward_recovery and auto_rollback_incomplete:
                     try:
-                        act_res = resume_evidence_cleanup(paths, registry, jp)
+                        act_res = resume_evidence_cleanup(
+                            paths, registry, jp, external_backup_root=external_backup_root
+                        )
                     except Exception as exc:
                         overall_ok = False
                         halt_required = True

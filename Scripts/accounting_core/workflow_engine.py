@@ -381,7 +381,7 @@ def get_account_prior_year_closing_balance(
         (
             int(p.name)
             for p in acc_dir.iterdir()
-            if p.is_dir() and p.name.isdigit() and len(p.name) == 4 and int(p.name) < target_year
+            if is_year_dir(p) and int(p.name) < target_year
         ),
         reverse=True,
     )

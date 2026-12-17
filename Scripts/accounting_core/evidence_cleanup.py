@@ -126,6 +126,10 @@ def verify_external_backup_copy(
         )
 
     rel_norm = Path(str(html_rel).replace("\\", "/"))
+    if rel_norm.is_absolute() or ".." in rel_norm.parts:
+        raise ExternalBackupPrerequisiteError(
+            f"EXTERNAL BACKUP INVALID: Finalized HTML relative path '{html_rel}' must be relative with no '..' traversal."
+        )
     candidates = [backup_res / rel_norm, backup_res / root_res.name / rel_norm]
     backup_html: Optional[Path] = None
     for cand in candidates:
@@ -517,15 +521,24 @@ def inspect_cleanup_journal_state(
         state["reasons"].append(f"Approval record unavailable: {exc}")
 
     # 2. Check finalized HTML proof integrity & ownership
-    html_abs = paths.resolve_relative(html_rel)
     extracted_by_sha: Dict[str, bytes] = {}
-    if not html_abs.exists():
+    html_abs: Optional[Path] = None
+    try:
+        html_abs = paths.resolve_relative(html_rel)
+    except ValueError as exc:
+        state["html_status"] = "INVALID_PATH"
+        state["html_changed"] = True
+        state["awaiting_renewed_approval"] = True
+        state["can_resume_safely"] = False
+        state["reasons"].append(f"Finalized HTML proof path escapes project root: {exc}")
+
+    if html_abs is not None and not html_abs.exists():
         state["html_status"] = "MISSING"
         state["html_changed"] = True
         state["awaiting_renewed_approval"] = True
         state["can_resume_safely"] = False
         state["reasons"].append(f"Finalized HTML proof is missing: {html_rel}")
-    else:
+    elif html_abs is not None:
         actual_html_sha = sha256_file(html_abs)
         if actual_html_sha != expected_html_sha:
             state["html_status"] = "CHANGED"
@@ -552,7 +565,14 @@ def inspect_cleanup_journal_state(
         rel_p = str(entry["raw_relative_path"])
         exp_sha = str(entry["approved_sha256"])
         j_status = str(entry.get("status") or "PENDING")
-        candidate = paths.root / Path(rel_p)
+        try:
+            candidate = paths.resolve_relative(rel_p)
+        except ValueError as exc:
+            state["unsafe_paths"].append({"path": rel_p, "error": str(exc)})
+            state["can_resume_safely"] = False
+            state["awaiting_renewed_approval"] = True
+            state["reasons"].append(str(exc))
+            continue
 
         exists_on_disk = candidate.exists() or is_symlink_or_junction(candidate)
 
@@ -634,10 +654,13 @@ def _check_already_completed_cleanup(
     jtx = read_transaction_json(jp)
     if jtx.owner_approval.get("raw_deletion_approval_id") != approval_id:
         return None
-    all_gone = all(
-        not (paths.root / Path(rp)).exists()
-        for rp in (appr_consumed.get("raw_file_hashes") or {})
-    )
+    try:
+        all_gone = all(
+            not paths.resolve_relative(rp).exists()
+            for rp in (appr_consumed.get("raw_file_hashes") or {})
+        )
+    except ValueError:
+        return None
     if not all_gone:
         return None
     return {
@@ -689,8 +712,12 @@ def _init_or_resume_cleanup_journal(
 
     file_entries: List[Dict[str, Any]] = []
     for rel_path, approved_sha in sorted(approved_files.items()):
+        try:
+            raw_target = paths.resolve_relative(rel_path)
+        except ValueError as exc:
+            raise UnsafeDeletionPathError(str(exc)) from exc
         safe_path = assert_safe_z_raw_target(
-            paths, registry, paths.root / Path(rel_path), expected_account_id=acc_up
+            paths, registry, raw_target, expected_account_id=acc_up
         )
         current_sha = sha256_file(safe_path)
         if current_sha != approved_sha:
@@ -758,7 +785,13 @@ def _execute_journaled_unlinks(
 
         rel_path = str(f_entry["raw_relative_path"])
         expected_sha = str(f_entry["approved_sha256"])
-        candidate_path = paths.root / Path(rel_path)
+        try:
+            candidate_path = paths.resolve_relative(rel_path)
+        except ValueError as exc:
+            f_entry["error"] = str(exc)
+            journal["stage"] = "HALTED_ANOMALY"
+            _save_journal(j_path, journal)
+            raise UnsafeDeletionPathError(str(exc)) from exc
 
         if not html_abs.exists() or sha256_file(html_abs) != expected_html_sha:
             journal["stage"] = "HALTED_ANOMALY"
@@ -1084,15 +1117,31 @@ def resume_evidence_cleanup(
     require_external_backup: bool = True,
 ) -> Dict[str, Any]:
     """Safely resume an interrupted raw-evidence cleanup from its persisted cleanup journal."""
-    if not journal_path.exists():
+    resolved_jp = journal_path.resolve()
+    if not resolved_jp.is_relative_to(paths.temporary_dir.resolve()):
+        raise UnsafeDeletionPathError(
+            f"Cleanup journal '{journal_path}' lies outside authorized Z-Temporary directory."
+        )
+    if not resolved_jp.exists():
         raise FileNotFoundError(f"Cleanup journal not found: {journal_path}")
-    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    try:
+        journal = json.loads(resolved_jp.read_text(encoding="utf-8"))
+        if not isinstance(journal, dict):
+            raise ValueError("Cleanup journal JSON root must be an object.")
+        tx_id = str(journal["transaction_id"])
+        acc_id = str(journal["account_id"])
+        appr_id = str(journal["approval_id"])
+    except Exception as exc:
+        raise CleanupRecoveryAnomalyError(
+            f"Corrupted or unreadable cleanup journal '{resolved_jp.name}': {exc}",
+            classification=inspect_cleanup_journal_state(paths, registry, resolved_jp),
+        ) from exc
     return delete_approved_raw_evidence(
         paths,
         registry,
-        transaction_id=str(journal["transaction_id"]),
-        account_id=str(journal["account_id"]),
-        approval_id=str(journal["approval_id"]),
+        transaction_id=tx_id,
+        account_id=acc_id,
+        approval_id=appr_id,
         check_master=check_master,
         simulate_interrupt_after_count=simulate_interrupt_after_count,
         on_before_unlink=on_before_unlink,

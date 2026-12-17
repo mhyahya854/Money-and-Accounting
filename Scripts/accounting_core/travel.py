@@ -51,7 +51,7 @@ def _parse_offset(offset_str: str) -> Optional[timezone]:
             hh_s, mm_s = body[:2], body[2:]
         else:
             return None
-        if not (hh_s.isdigit() and mm_s.isdigit()):
+        if not (hh_s.isascii() and mm_s.isascii() and hh_s.isdigit() and mm_s.isdigit()):
             return None
         hh = int(hh_s)
         mm = int(mm_s)
