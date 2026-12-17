@@ -2,8 +2,8 @@
 
 **Last reviewed:** 17 December 2026  
 **Repository:** [Money-and-Accounting](https://github.com/mhyahya854/Money-and-Accounting)  
-**Implementation snapshot:** [6c5b30ce3d570ec3d7239cec1f4e24371bf51a73](https://github.com/mhyahya854/Money-and-Accounting/tree/6c5b30ce3d570ec3d7239cec1f4e24371bf51a73)  
-**Status:** Accounting foundation implemented; further reliability and functional audits pending. Live accounting, advanced financial intelligence and the large-scale stress test have not been authorized to begin.
+**Implementation snapshot:** [50937fde81f583002c67936eb3d70181d8768dec](https://github.com/mhyahya854/Money-and-Accounting/tree/50937fde81f583002c67936eb3d70181d8768dec)  
+**Status:** Accounting foundation and six reported Ponytail/function/reliability cycles completed; 69 regression tests reportedly passed at the latest implementation revision, including two clean review cycles. Source presence and remote revision independently checked, not the local test execution. Remaining owner decisions, native cross-platform verification, full offline environment preservation, large-scale stress testing and financial intelligence are pending. Live accounting, stress testing and feature development still require owner authorization.
 
 This is the consolidated project plan: the latest agreed design, what is already implemented, what still needs correction, and the future financial intelligence requirements. Update this file in place as decisions change. Do not create competing roadmaps or reintroduce superseded designs. The existing [operational rules](Money%20and%20Accounting%20-%20Rules.md) and [category catalog](Money%20and%20Accounting%20-%20Categories%20and%20Subcategories.md) remain the detailed accounting and classification contracts. The [README](README.md) documents actual execution commands. Do not interpret future proposals in this plan as already-approved accounting policy changes.
 
@@ -266,9 +266,9 @@ The repository snapshot contains the accounting foundation below. Implemented me
 
 Production implementation is split across the two entry points and the accounting_core modules: approvals, bank_statements, categories, constants, evidence_cleanup, excel_engine, formula_eval, grouping, html_proof, json_records, locking, models, money, numbering, ocr_engine, paths, recovery, registry, settlements, sync_master, transfers, travel and workflow_engine (plus package initialization). Keep related responsibilities clear; do not merge unrelated things to reduce file count.
 
-### 7.1 Direct repository and workbook inspection (17 December 2026)
+### 7.1 Direct repository and workbook inspection at the pre-reliability baseline (17 December 2026)
 
-A read-only inspection verified the production source and documentation against the GitHub snapshot, and opened all 15 tracked XLSX files rather than relying only on a handover or README:
+A read-only inspection verified the production source and documentation against the earlier 6c5b30c snapshot and opened all 15 then-tracked XLSX files rather than relying only on a handover or README. This is a historical baseline; by the 50937fd reliability update only the two reusable template XLSX files remain GitHub tracked, while the handover reports the thirteen live workbooks were preserved locally, byte-for-byte:
 
 | Verified artifact | Actual state |
 |---|---|
@@ -307,9 +307,56 @@ The present system uses Python for verified accounting, evidence and OCR, and Ex
 
 The code was reportedly simplified through reduced duplication, shorter functions and faster workflows, although total source lines increased. Do not equate test success, shorter functions or performance gains with a guarantee of correctness. Track actual comparable runs, commands, environment and whether results include OCR/verification. Windows LibreOffice Calc and real offline PP-OCR/PaddleOCR-VL were reported tested; native Microsoft Excel and booted CachyOS remain unverified. No 800,000-transaction stress test yet.
 
+### 7.3 Continuous reliability completion handover (17 December 2026)
+
+The next implementation series advanced from 6c5b30c to [50937fd](https://github.com/mhyahya854/Money-and-Accounting/commit/50937fde81f583002c67936eb3d70181d8768dec). The six development cycles are reported complete; cycles 1–4 implemented corrections, cycles 5–6 reported no newly identified actionable defects after distinct review passes. The installed Ponytail core/audit/review/debt instructions were reportedly used in all six. GitHub HEAD was independently confirmed at 50937fd, the earlier plan was preserved, the new production code and 32 new test definitions exist, and only the two blank reusable XLSX templates are tracked. Local Git status, runtime results, external source/model archives and live workbook hashes below are the developer's handover evidence rather than independently rerun checks.
+
+#### Latest implementation and corrections register
+
+| Cycle | Changes reported implemented |
+|---|---|
+| 1 — 2764aa2 | Missing account and yearly workbooks now raise findings; committed/retired reservations reconciled; extra or corrupt Master workbooks detected; statement registry hash baselines and disk reconciliation; untracked live-data XLSX files and added Git ignore/hook safeguards; independently retrievable external HTML backup prerequisite for irreversible raw deletion; fail-closed LibreOffice/formula handling including arity, range and rounding limits; strict monetary parsing for grouping, non-finite inputs and Excel precision; collision-resistant income-cycle sheet names; strict relative/absolute path containment; UTC offset bounds; corrupt PID and stale-lock reclaim safeguards; combined forfeiture/write-off status; interactive input retries; direction/formula injection correction using explicit text cells; cross-year balance continuity and safe year-folder provisioning; file/directory durability flush and spreadsheet-editor lock/fingerprint checks; orphan/duplicate evidence checks and HTML SHA in canonical Excel META; major schema-version rejection; yearly reservation archive partitioning and rebuildable prior-year scan cache. |
+| 2 — d2bd7a7 | Validate proposal/approval/cleanup IDs against traversal; handle corrupt approval/proposal JSON and unsafe evidence paths; invalidate stale derived-cache entries on source change; reject single-leg transfers and non-finite exchange rates; strict ASCII transaction/year naming, safe extension/sequence tokens; guard 32,767-character Excel cell and 1,048,576-row sheet limits; roll back newly provisioned statement-year directories. |
+| 3 — bf6e616 | Protect reactivated account notes against spreadsheet formula injection; contain and validate cleanup journal paths and corrupted resume data; improve OCR comma/noise, invoice-reference versus offset disambiguation and ISO-8601 timestamps; fix canonical balance retrieval and consecutive empty-sheet continuity; consistent ASCII year filtering; preserve discount/service-charge adjustments during corrections; forward external backup root during recovery. |
+| 4 — 50937fd | Bound reservation archive index by counts instead of accumulating all retired IDs in one cell; narrow lookup to matching yearly archive ranges; roll back newly created archive dirs; correct settlement links to actual collision-disambiguated sheet names; reject negative allocation weights. |
+| 5 — reported review | Audit all production file writes, exception paths and Excel cell writes; inspect hooks, ignores, setup scripts, Windows name/path boundaries; reportedly verified read-only live status and record verification; no newly identified actionable defects reported. |
+| 6 — reported review | Verify local model and wheel manifests, templates, bounded 11-year cache benchmark, Ponytail debt/dead-code check, full regression test run; no newly identified actionable defects reported. |
+
+Ponytail consolidations included shared path/ID validation and atomic file helpers, removal of dead workbook iterator/recovery alias and unused imports, reused theme/obligation styles and shared archive readers. No newly added third-party dependency was reported. Complexity increased where essential validation and reliability mechanisms were introduced; this is not a mandate for future feature bloat. One documented capacity shortcut is the 500,000-row per-year archive part limit, with split parts and a review trigger near the ceiling.
+
+#### Verification and measurements
+
+| Measure | Pre-reliability 6c5b30c | Latest 50937fd handover |
+|---|---:|---:|
+| Production files | 26 | 26 |
+| Production lines | 20,137 | 22,551 |
+| Functions | 428 | 465 |
+| Classes | 31 | 32 |
+| Control-flow branches | 3,894 | 4,402 |
+| Existing regression tests | 37 | 37 retained |
+| New regression tests | — | 32 |
+| Total passing tests (reported) | 37 | 69 passed, 0 failed/skipped |
+| Test run duration | 19m 38s (previous) | 17m 19s |
+| Historical cache small benchmark | — | 121 blank workbooks, 11 years; cold 476.2 ms, warm 212.7 ms, 110/110 prior-year hits (2.24x) |
+
+The 32 added tests are tracked in [test_continuous_reliability_regressions.py](Scripts/Tests/test_continuous_reliability_regressions.py), covering initial defects, archive/cache/schema, financial approvals and all cycles 2–4 corrections. The latest full run reportedly included actual offline PP-OCR, PaddleOCR-VL and LibreOffice Calc. Source test-definition checks verify 37 earlier tests and 32 added (69 total); the original suite has 6 accounting, 9 round 1, 14 round 2 and 8 round 3 test functions. The handover's per-suite counts for rounds 2 and 3 were off by one in opposite directions; total was correct. Prior benchmarks and test outcomes must not be treated as proof of 800k capacity. No repeated full native test run was conducted by this separate documentation review.
+
+#### Long-term reservation and verification design now implemented
+
+- Active Number Reservations archive threshold defaults to 50,000; finalized IDs move into yearly Master-record reservation workbooks, with parts at 500,000 rows, never reusing numbers. Archive index stores compact ranges/counts, not unbounded retired-ID lists. The reported 101-year projection is roughly 16.5 KB for the archive index, under Excel's 32,767-character cell limit; Master fingerprints roughly 7.5 KB and statement registry hashes roughly 15 KB for 200 accounts. Capacity projections are not measured production load.
+- Rebuildable, non-authoritative canonical-history cache uses source SHA-256; routine reads avoid some historical parsing, full audits/recovery do not trust the cache. Routine scans still hash historical content rather than O(1) operation; cost grows with historical bytes.
+- Retain all essential reconciliation, external proof backup, rollback/recovery, no-loss protections, formula and spreadsheet capacity guards. New combined FORFEITED / WRITTEN OFF status preserves both amounts.
+- Raw evidence deletion now requires an independent, hash-matched, extractable HTML copy outside the project, with path/root configured via Account Registry, MONEY_ACCOUNTING_EXTERNAL_BACKUP_ROOT or --external-backup-root. Configure the real backup root before live deletion; this is not permission to delete anything.
+- GitHub now tracks code, blank templates and skeletons only; Account Registry.xlsx, Accounts and Master Records live files are ignored and untracked. Activate tracked [pre-commit guard](.githooks/pre-commit) on a fresh clone via git config core.hooksPath .githooks. Do not synchronize real data to the public repo. Historical blank templates in old commits remain; no history rewriting reported.
+- The handover reports all thirteen actual uninitialized local workbooks were verified unchanged SHA-256, clean local Git and remote parity, no pending checkpoints. Remote tree confirms only two templates; local preservation/clean state was not independently observed.
+
+#### Offline preservation still outstanding
+
+Handover reports 120/120 Windows wheel checksums (366.74 MB), 111/111 frozen package dependencies resolvable offline, 30/30 PP-OCR model files and 56/56 PaddleOCR-VL files matching manifests, PaddleOCR 3.8.0 source on E:\Source Codes\PaddleOCR. Updated Windows and CachyOS setup scripts and tracked checksums/manifests exist in the remote tree. Outstanding: archive Python 3.11.9 Windows installer and source; PaddlePaddle 3.4.0 source; LibreOffice Windows offline installer and CachyOS package closure; CachyOS wheels, frozen requirements and wheels-cachyos.sha256 generated/tested on native CachyOS. Native CachyOS execution and Microsoft Excel recalculation remain untested; Calc is verified only as reported. External recovery/restore remains to be physically demonstrated. A local same-OS-privilege adversary is outside the ordinary approval workflow protection model.
+
 ## 8. Known issues and long-term reliability work
 
-Independent source inspection and small isolated checks of the snapshot identified the following problems. These are engineering tasks to verify, reproduce, correct and regress-test; do not change accounting policies to hide them.
+Independent inspection of the earlier snapshot identified the following problems. The 50937fd handover reports corrections for every item in this historical register; the new regression code and major mechanisms are present. Preserve these as verification/review criteria, not an assertion that each is still unfixed. Native testing and larger workload validation remain open. If a recurrence is found, reproduce it and fix the root cause rather than changing accounting policies.
 
 | Priority | Finding / risk | Required outcome |
 |---|---|---|
@@ -329,10 +376,10 @@ Additional long-term risks to inspect: Excel external/manual edits while scripts
 
 ### Century-scale constraints
 
-- One hundred years does not justify speculative infrastructure today, but must be accounted for in design. XLSX worksheets have a finite row limit and transaction blocks consume several rows. The registry's single-sheet reservation history and full-workbook scans may become a major bottleneck. At a workload of 800,000 transactions over 30 years, the equivalent 100-year volume is about 2.67 million transactions; a single reservation worksheet could exhaust its capacity after roughly 39 years at that rate. Consider a verified, compatible partitioning strategy only after establishing actual requirements and owner approval.
+- One hundred years does not justify speculative infrastructure today, but must be accounted for in design. XLSX worksheets have a finite row limit and transaction blocks consume several rows. At a workload of 800,000 transactions over 30 years, the equivalent 100-year volume is about 2.67 million transactions. The former single reservation worksheet would have exhausted its capacity after roughly 39 years at that rate; the latest implementation introduces bounded yearly reservation archive parts and a compact range/count index (see section 7.3). Validate real populated-workbook throughput, memory, archive lookup/rollover and scale; the 121-blank-workbook benchmark is not a substitute for this.
 - Annual partitioning and deterministic rebuildable index/cache strategies are preferable to keeping all history open in memory or repeatedly scanning it on every transaction. Derived acceleration must not become a second financial authority.
 - Estimate storage for original images, PDFs, HTML Base64 overhead and recovery data; test bounded memory and large documents. Ensure naming, IDs and schemas stay portable. Preserve source archives, dependency manifests and offline restore instructions; periodically verify checksums and restorability rather than assuming hardware lasts 100 years.
-- Before live accounting, prevent actual personal financial data from entering the public development repository. Tracked blank Excel files and current ignore rules do not automatically protect future personal edits, so verify a clear code/template vs live-data synchronization boundary. This is an operational readiness requirement, not a request to upload real statements.
+- Before live accounting, prevent actual personal financial data from entering the public development repository. The latest implementation untracks all live Excel slots, ignores live records and adds a Git hook. Verify that the hook is activated on every fresh clone, test the code/template vs live-data boundary, and never treat local hooks as an infallible authorization barrier. This is an operational readiness requirement, not a request to upload real statements.
 
 ## 9. Financial intelligence — future feature requirements
 
@@ -474,7 +521,7 @@ Before changes: establish clean local/remote Git baseline and preserve legitimat
 
 ### B. Scale and operating-system readiness — deferred until authorized
 
-The owner increased the planned synthetic stress test to **800,000 transactions**. Do not generate it yet. After simplification and independent functional/reliability audits, obtain owner authorization for isolated synthetic data, realistic transaction mixes, time zones, multiple currencies/accounts, years, shared obligations, refunds, statements, interruptions and storage/performance limits. No live data mutation. Establish native Windows and CachyOS tests, offline installation and reconstruction, Calc/Excel compatibility verification, backup restore and evidence extraction. Benchmark repeatably and retain conclusions, not enormous unnecessary datasets in GitHub. No claim of a 100-year lifetime proven by one stress test.
+The owner increased the planned synthetic stress test to **800,000 transactions**. The latest reported six-cycle reliability loop has reached its review milestone, but the owner has not yet explicitly authorized this test. Do not generate it yet. After simplification and independent functional/reliability audits, obtain owner authorization for isolated synthetic data, realistic transaction mixes, time zones, multiple currencies/accounts, years, shared obligations, refunds, statements, interruptions and storage/performance limits. No live data mutation. Establish native Windows and CachyOS tests, offline installation and reconstruction, Calc/Excel compatibility verification, backup restore and evidence extraction. Benchmark repeatably and retain conclusions, not enormous unnecessary datasets in GitHub. No claim of a 100-year lifetime proven by one stress test.
 
 ### C. Financial intelligence — after the accounting foundation is stable
 
@@ -487,13 +534,15 @@ Keep Python as the accounting/OCR backend. A Rust desktop GUI/rendering layer is
 ## 12. Owner decisions and readiness checklist
 
 - [ ] Verify final changes and actual local/remote Git HEAD consistency with the owner's Windows workspace.
-- [ ] Resolve the confirmed accounting and reliability defects using the three-step loop.
+- [x] Six continuous reliability cycles reported complete; fixes at 50937fd and 32 added regression test definitions verified present. Retain independent acceptance review and native/scale checks; reopen defects if reproduced.
 - [ ] Verify native CachyOS, Microsoft Excel compatibility, local OCR/source archive, model/dependency reconstruction and external backup restoration.
 - [ ] Decide exact opening balances and dates for each existing account/currency. Initial consultation reported no outstanding debts; verify actual obligations at start rather than assuming a permanent zero.
 - [ ] Confirm initial income-cycle date/name and cross-year cycle policy.
 - [ ] Confirm historical pre-cutoff ID/storage convention separate from canonical numbering.
 - [ ] Confirm final Refundable Deposits category name.
-- [ ] Verify public-repository separation from future real financial records and proofs.
+- [x] Public-repository tracking separation implemented and remote tree verified: only the two blank workbook templates tracked. Before live use, activate local pre-commit hook on each fresh clone and verify future data remain local.
+- [ ] Configure actual external backup root for verified raw-evidence deletion; run a local restore/extraction test before any real deletion.
+- [ ] Archive missing Python, PaddlePaddle, LibreOffice and CachyOS dependency binaries/source/wheels; verify native offline reconstruction.
 - [ ] Obtain authorization for the 800,000-transaction isolated stress test after reliability work.
 - [ ] Review reuse candidates and obtain approval before introducing new analytics dependencies, policies or features.
 - [ ] Confirm personal inflation basket/comparability rules, standardized product identity/unit representation, owner-approved goal data and the owner's actual savings goals when enough verified data is available.
@@ -505,4 +554,4 @@ Keep Python as the accounting/OCR backend. A Rust desktop GUI/rendering layer is
 
 The owner has stated that only two days are available to get the project work done. Prioritize the existing Ponytail / functional-correction / reliability loop and concrete verification rather than prolonged redundant audits, speculative infrastructure, visual polish or waiting indefinitely on known slow benchmarks. Use time-boxed comparable checks, document genuine blockers, preserve all original regression assertions, and provide an honest handover on what is complete and what still needs action. This deadline is a target, not proof of 100-year reliability or permission to bypass approval, weaken safeguards, begin actual accounting or launch the separately deferred 800,000-transaction test. No new competing plan file is needed.
 
-**Current instruction:** Maintain this one plan. Finish simplification, functional correction and long-term reliability in repeated verified cycles first. Do not start large synthetic generation, real accounting, a dashboard, a Rust rewrite, or new financial intelligence implementation without the owner's next authorization. Same functionality, same accounting accuracy, same safety, simpler implementation — and an evidence-based path toward long-term independence.
+**Current instruction:** Maintain this one plan. Six cycles of simplification, functional correction and long-term reliability are reported complete, with two clean review passes; preserve that baseline and complete the remaining independent readiness/reliability checks. Obtain explicit owner direction before advancing to scale testing or new features. Do not start large synthetic generation, real accounting, a dashboard, a Rust rewrite, or new financial intelligence implementation without the owner's next authorization. Same functionality, same accounting accuracy, same safety, simpler implementation — and an evidence-based path toward long-term independence.
