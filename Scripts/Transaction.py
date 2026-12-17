@@ -142,6 +142,23 @@ from accounting_core.registry import AccountRegistry, CanonicalIntegrityError  #
 from accounting_core.settlements import (  # noqa: E402
     find_all_obligations,
     find_all_obligations_detailed,
+    update_obligation_due_date,
+)
+from accounting_core.intelligence import (  # noqa: E402
+    analyze_debts,
+    analyze_personal_inflation,
+    analyze_savings_goals,
+    analyze_spending,
+    analyze_subscriptions,
+    analyze_travel_expenditure,
+    detect_anomalies,
+    export_full_report_bundle,
+    forecast_financial_position,
+    forecast_spending,
+    generate_full_intelligence_report,
+    load_intelligence_dataset,
+    recommend_budgets,
+    upsert_savings_goal,
 )
 from accounting_core.sync_master import (  # noqa: E402
     ManualMasterEditError,
@@ -672,8 +689,17 @@ def build_transaction_from_payload(
             items.append(
                 TransactionItem(
                     description=str(raw_item["description"]),
+                    product_key=raw_item.get("product_key"),
                     brand=raw_item.get("brand"),
                     size=raw_item.get("size"),
+                    unit_quantity=(
+                        to_decimal(raw_item["unit_quantity"])
+                        if raw_item.get("unit_quantity") not in (None, "")
+                        else None
+                    ),
+                    unit_of_measure=raw_item.get("unit_of_measure"),
+                    barcode=raw_item.get("barcode"),
+                    comparison_tier=str(raw_item.get("comparison_tier") or "exact"),
                     category=str(raw_item["category"]),
                     subcategory=str(raw_item["subcategory"]),
                     pre_tax_price=pre_dec,
@@ -780,6 +806,7 @@ def build_transaction_from_payload(
             original_amount=quantize_money(ob_raw["original_amount"]),
             status=str(ob_raw.get("status") or "UNRESOLVED"),
             summary_text=str(ob_raw.get("summary_text") or ""),
+            due_date=ob_raw.get("due_date") or None,
         )
         ob.refresh_status()
         obligations.append(ob)
@@ -3100,9 +3127,10 @@ def run_interactive_menu(
             "[6] Account Management\n"
             "[7] Review & Clean Up Retained Raw Evidence\n"
             "[8] Process Bank Statements\n"
+            "[9] Financial Intelligence & Charts (Read-Only)\n"
             "[0] Exit"
         )
-        choice = _prompt_menu_choice(8)
+        choice = _prompt_menu_choice(9)
         if choice == 0:
             print("Goodbye.")
             return 0
@@ -3173,6 +3201,18 @@ def run_interactive_menu(
                         ocr = ocr_engine or LocalOCREngine(paths)
                         ocr_res = ocr.run_ppocr(files[sel - 1])
                         _interactive_process_single_bank_statement(paths, registry, acc, files[sel - 1], ocr_res)
+            elif choice == 9:
+                ds = load_intelligence_dataset(paths, registry)
+                rep = generate_full_intelligence_report(ds)
+                print(
+                    f"\nFinancial Intelligence generated (as of {rep['as_of_date']}, "
+                    f"{rep['canonical_transactions_analyzed']} canonical transactions analyzed)."
+                )
+                if _prompt_yes_no("Export derived HTML/SVG + Excel Charts + JSON report to Master Records/Reports/?", default=True):
+                    bundle = export_full_report_bundle(rep, paths.master_records_dir / "Reports")
+                    print(json.dumps(bundle, indent=2, ensure_ascii=False))
+                else:
+                    print(json.dumps(rep, indent=2, ensure_ascii=False))
         except Exception as exc:
             print(f"\nERROR: {exc}")
 
@@ -3591,6 +3631,75 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             return {"ok": True, "account": rec.to_dict()}
         raise ValueError(f"Unsupported account action: {action}")
 
+    if cmd == "intelligence":
+        as_of_d = date.fromisoformat(args.as_of_date) if args.as_of_date else None
+        start_d = date.fromisoformat(args.period_start) if args.period_start else None
+        end_d = date.fromisoformat(args.period_end) if args.period_end else None
+        ds = load_intelligence_dataset(paths, registry, as_of_date=as_of_d)
+        feat = args.intel_feature or "all"
+
+        if feat == "all":
+            rep = generate_full_intelligence_report(
+                ds,
+                income_cycle=args.income_cycle,
+                year=args.year,
+                start_date=start_d,
+                end_date=end_d,
+                account_id=args.account_id,
+                currency=args.currency,
+                country=args.country,
+                horizon_cycles=args.horizon_cycles,
+                delayed_income_days=args.delayed_income_days,
+            )
+            if args.export_dir:
+                out_dir = paths.resolve_relative(args.export_dir)
+                rep["exported_files"] = export_full_report_bundle(rep, out_dir)
+            return rep
+        if feat == "spending":
+            return {"ok": True, **analyze_spending(ds, income_cycle=args.income_cycle, year=args.year, start_date=start_d, end_date=end_d, account_id=args.account_id, currency=args.currency, country=args.country)}
+        if feat == "spending-forecast":
+            return {"ok": True, **forecast_spending(ds, currency=args.currency, target_cycle=args.income_cycle)}
+        if feat == "subscriptions":
+            return {"ok": True, **analyze_subscriptions(ds, currency=args.currency, account_id=args.account_id)}
+        if feat == "inflation":
+            return {"ok": True, **analyze_personal_inflation(ds, country=args.country, currency=args.currency)}
+        if feat == "budgets":
+            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency)
+            return {"ok": True, **recommend_budgets(ds, inflation_report=inf_r, currency=args.currency, target_cycle=args.income_cycle)}
+        if feat == "anomalies":
+            return {"ok": True, **detect_anomalies(ds, currency=args.currency, account_id=args.account_id)}
+        if feat == "travel":
+            return {"ok": True, **analyze_travel_expenditure(ds, country=args.country, currency=args.currency, start_date=start_d, end_date=end_d)}
+        if feat == "financial-forecast":
+            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency)
+            return {"ok": True, **forecast_financial_position(ds, inflation_report=inf_r, currency=args.currency, horizon_cycles=args.horizon_cycles, delayed_income_days=args.delayed_income_days)}
+        if feat == "debts":
+            return {"ok": True, **analyze_debts(ds, currency=args.currency, as_of_date=as_of_d)}
+        if feat == "savings-goals":
+            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency)
+            return {"ok": True, **analyze_savings_goals(ds, inflation_report=inf_r, currency=args.currency)}
+        raise ValueError(f"Unsupported intelligence feature: {feat}")
+
+    if cmd == "set-goal":
+        if not args.payload:
+            raise ValueError("Provide '--payload <goal.json>' for set-goal.")
+        goal_data = json.loads(Path(args.payload).read_text(encoding="utf-8"))
+        ds = load_intelligence_dataset(paths, registry)
+        return upsert_savings_goal(paths, ds, goal_data, approved=bool(args.approve))
+
+    if cmd == "set-obligation-due-date":
+        if not args.tx_id or not args.obligation_id:
+            raise ValueError("Provide '--tx-id' and '--obligation-id' for set-obligation-due-date.")
+        res = update_obligation_due_date(
+            paths,
+            registry,
+            original_tx_id=args.tx_id,
+            obligation_id=args.obligation_id,
+            due_date=args.due_date,
+            approved=bool(args.approve),
+        )
+        return {"ok": True, **res}
+
     raise ValueError(f"Unknown command: {cmd}")
 
 
@@ -3620,6 +3729,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "sync-master",
             "recover",
             "accounts",
+            "intelligence",
+            "set-goal",
+            "set-obligation-due-date",
         ],
         default=None,
     )
@@ -3651,7 +3763,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-open-obligations", action="store_true")
     p.add_argument("--allow-retained-raw", action="store_true")
     p.add_argument("--confirm-close-physical-cash", action="store_true")
-    p.add_argument("--approve", action="store_true", help="Explicit approval for account management.")
+    p.add_argument("--approve", action="store_true", help="Explicit approval for account, goal, or due-date actions.")
+    p.add_argument(
+        "--intel-feature",
+        choices=[
+            "all",
+            "spending",
+            "spending-forecast",
+            "subscriptions",
+            "inflation",
+            "budgets",
+            "anomalies",
+            "travel",
+            "financial-forecast",
+            "debts",
+            "savings-goals",
+        ],
+        default="all",
+        help="Financial intelligence feature to compute (default: all).",
+    )
+    p.add_argument("--income-cycle", default=None, help="Optional income-cycle filter for financial intelligence.")
+    p.add_argument("--country", default=None, help="Optional verified physical country filter.")
+    p.add_argument("--as-of-date", default=None, help="Optional ISO YYYY-MM-DD as-of date for reports/aging.")
+    p.add_argument("--horizon-cycles", type=int, default=6, help="Projection horizon in income cycles.")
+    p.add_argument("--delayed-income-days", type=int, default=0, help="What-if delayed income days for runway stress test.")
+    p.add_argument("--export-dir", default=None, help="Optional project-relative directory to export JSON/HTML/XLSX intelligence reports.")
+    p.add_argument("--obligation-id", default=None, help="Obligation ID (e.g., OB-05-01) for due-date updates.")
+    p.add_argument("--due-date", default=None, help="Explicitly agreed ISO YYYY-MM-DD due date (omit to clear).")
     p.add_argument(
         "--external-backup-root",
         default=None,

@@ -1,0 +1,682 @@
+"""Read-only canonical data loading, classification, and prospective owner configuration
+for the ten Financial Intelligence features (`accounting_core/intelligence`).
+
+Design guarantees:
+- Canonical individual account Excel workbooks remain the sole financial authority.
+- All monetary arithmetic uses exact `Decimal`; zero binary float drift.
+- Strict currency isolation by default; never sums distinct currencies without explicit
+  owner-supplied, dated FX rates.
+- Historical transactions (< 2026-12-21) are kept explicitly separate from canonical analytics.
+- Prospective owner configurations (savings goals, optional approved budgets, known future
+  commitments, owner-supplied quotes, anomaly review statuses) live in
+  `Master Records/intelligence_config.json` and NEVER mutate canonical ledgers.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from ..constants import (
+    CANONICAL_START_DATE,
+    CLOSED_OBLIGATION_STATUSES,
+    SCHEMA_VERSION,
+    TRANSFER_TRANSACTION_TYPES,
+)
+from ..excel_engine import parse_canonical_workbook
+from ..models import AccountRecord, TransactionRecord
+from ..money import ZERO, quantize_money
+from ..paths import ProjectPaths, atomic_write_json, discover_account_workbooks, format_unreadable_wb_error
+from ..registry import AccountRegistry
+
+D_ZERO = ZERO
+D_HUNDRED = Decimal("100")
+
+DEFAULT_ESSENTIAL_CATEGORIES = frozenset(
+    {
+        "Basic Needs",
+        "Housing",
+        "Health",
+        "Education",
+        "Transportation",
+    }
+)
+
+DEFAULT_DISCRETIONARY_CATEGORIES = frozenset(
+    {
+        "Dining",
+        "Entertainment",
+        "Fitness",
+        "Clothing",
+        "Technology",
+        "Subscriptions",
+        "Personal Care",
+        "Travel",
+        "Gifts",
+    }
+)
+
+INCOME_TRANSACTION_TYPES = frozenset(
+    {
+        "income_regular_allowance",
+        "income_additional_allowance",
+        "income_salary",
+    }
+)
+
+LOAN_TRANSACTION_TYPES = frozenset(
+    {
+        "loan_lent",
+        "loan_borrowed",
+        "loan_repayment_received",
+        "loan_repayment_paid",
+    }
+)
+
+DEPOSIT_NON_EXPENSE_TYPES = frozenset(
+    {
+        "deposit_paid",
+        "deposit_returned",
+        "deposit_received",
+    }
+)
+
+REIMBURSEMENT_SETTLEMENT_TYPES = frozenset(
+    {
+        "shared_payment_advance_received",
+        "shared_payment_reimbursement",
+        "shared_payment_repayment_paid",
+    }
+)
+
+REFUND_TRANSACTION_TYPES = frozenset({"refund_full", "refund_partial"})
+GIFT_RECEIVED_TYPES = frozenset({"gift_monetary_received", "gift_physical_received"})
+
+SPENDING_TRANSACTION_TYPES = frozenset(
+    {
+        "purchase",
+        "shared_payment_i_paid",
+        "shared_payment_friend_paid",
+        "shared_payment_treat",
+        "gift_monetary_given",
+        "gift_physical_given",
+        "deposit_forfeited",
+        "financial_charge",
+        "subscription_individual",
+        "subscription_shared",
+        "other",
+    }
+)
+
+RECEIVABLE_OBLIGATION_TYPES = frozenset(
+    {
+        "receivable_shared",
+        "subscription_shared",
+        "loan_receivable",
+        "deposit_recoverable",
+    }
+)
+
+PAYABLE_OBLIGATION_TYPES = frozenset(
+    {
+        "payable_shared",
+        "loan_payable",
+        "advance_held",
+        "deposit_repayable",
+    }
+)
+
+HELD_FUNDS_OBLIGATION_TYPES = frozenset({"advance_held", "deposit_repayable"})
+
+
+def q2(value: Decimal | int | str) -> Decimal:
+    return quantize_money(value)
+
+
+def q4(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+def safe_div(num: Decimal, den: Decimal, *, scale: str = "0.0001") -> Optional[Decimal]:
+    if den == D_ZERO:
+        return None
+    return (num / den).quantize(Decimal(scale), rounding=ROUND_HALF_UP)
+
+
+def pct(part: Decimal, whole: Decimal) -> Optional[Decimal]:
+    if whole == D_ZERO:
+        return None
+    return ((part * D_HUNDRED) / whole).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def median_decimal(values: Sequence[Decimal]) -> Optional[Decimal]:
+    if not values:
+        return None
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return s[mid]
+    return ((s[mid - 1] + s[mid]) / Decimal("2")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+def percentile_decimal(values: Sequence[Decimal], p: Decimal) -> Optional[Decimal]:
+    """Deterministic linear-interpolated percentile `p` in [0, 100] using exact Decimal."""
+    if not values:
+        return None
+    s = sorted(values)
+    if len(s) == 1:
+        return s[0]
+    rank = (p / D_HUNDRED) * Decimal(len(s) - 1)
+    lo = int(rank)
+    hi = min(lo + 1, len(s) - 1)
+    frac = rank - Decimal(lo)
+    val = s[lo] + (s[hi] - s[lo]) * frac
+    return val.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+def mad_decimal(values: Sequence[Decimal]) -> Tuple[Optional[Decimal], Optional[Decimal]]:
+    """Return `(median, MAD)` using exact Decimal."""
+    med = median_decimal(values)
+    if med is None:
+        return None, None
+    devs = [abs(v - med) for v in values]
+    return med, median_decimal(devs)
+
+
+def normalize_key(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"[^a-z0-9]+", "_", str(text).strip().lower()).strip("_")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class TxEntry:
+    """Read-only wrapper pairing a canonical TransactionRecord with its account & source workbook."""
+
+    tx: TransactionRecord
+    account: AccountRecord
+    year: int
+    workbook_rel: str
+
+    def source_ref(self) -> Dict[str, Any]:
+        return {
+            "transaction_id": self.tx.transaction_id,
+            "account_id": self.account.account_id,
+            "account_display": self.account.display_name,
+            "year": self.year,
+            "income_cycle": self.tx.income_cycle,
+            "local_date": self.tx.local_date.isoformat(),
+            "local_time": self.tx.local_time.strftime("%H:%M:%S"),
+            "country": self.tx.country,
+            "currency": self.tx.currency,
+            "workbook_rel": self.workbook_rel,
+            "html_proof_rel": self.tx.html_proof_relative_path,
+        }
+
+
+@dataclass
+class TxSpendingEffect:
+    """Decomposed spending effect of a single transaction without double-counting."""
+
+    gross_outflow: Decimal
+    personal_net_spend: Decimal
+    friend_share: Decimal
+    refunded_amount: Decimal
+    non_expenditure_amount: Decimal
+    movement_class: str  # spending | income | transfer | loan | deposit | reimbursement | refund | gift_received
+    is_essential: Optional[bool]
+    is_financial_charge: bool
+
+
+@dataclass
+class IntelligenceDataset:
+    """Read-only snapshot of canonical transactions, accounts, balances, travel & owner config."""
+
+    project_root: Path
+    as_of_date: date
+    accounts: List[AccountRecord]
+    accounts_by_id: Dict[str, AccountRecord]
+    canonical_entries: List[TxEntry]
+    historical_entries: List[TxEntry]
+    account_balances: Dict[str, Optional[Decimal]]  # account_id -> latest canonical balance
+    refunds_by_original_tx: Dict[str, List[TxEntry]]
+    unlinked_refunds: List[TxEntry]
+    config: Dict[str, Any]
+    travel_timeline: Dict[str, Any]
+    scan_errors: List[str] = field(default_factory=list)
+    _effect_cache: Dict[int, TxSpendingEffect] = field(default_factory=dict, repr=False, compare=False)
+
+    def essential_categories(self) -> frozenset[str]:
+        override = self.config.get("essential_categories")
+        if isinstance(override, list) and override:
+            return frozenset(str(x).strip() for x in override if str(x).strip())
+        return DEFAULT_ESSENTIAL_CATEGORIES
+
+    def filter_entries(
+        self,
+        *,
+        income_cycle: Optional[str] = None,
+        year: Optional[int] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        account_id: Optional[str] = None,
+        currency: Optional[str] = None,
+        country: Optional[str] = None,
+        include_historical: bool = False,
+    ) -> List[TxEntry]:
+        pool = (
+            list(self.canonical_entries) + list(self.historical_entries)
+            if include_historical
+            else list(self.canonical_entries)
+        )
+        ccy_up = currency.upper().strip() if currency else None
+        ctry_lo = country.lower().strip() if country else None
+        cyc_lo = income_cycle.strip().lower() if income_cycle else None
+        out: List[TxEntry] = []
+        for e in pool:
+            tx = e.tx
+            if year is not None and tx.local_date.year != year:
+                continue
+            if start_date is not None and tx.local_date < start_date:
+                continue
+            if end_date is not None and tx.local_date > end_date:
+                continue
+            if account_id is not None and tx.account_id != account_id:
+                continue
+            if ccy_up is not None and tx.currency.upper() != ccy_up:
+                continue
+            if ctry_lo is not None and tx.country.strip().lower() != ctry_lo:
+                continue
+            if cyc_lo is not None and tx.income_cycle.strip().lower() != cyc_lo:
+                continue
+            out.append(e)
+        return out
+
+    def spending_effect(self, entry: TxEntry) -> TxSpendingEffect:
+        key = id(entry)
+        cached = self._effect_cache.get(key)
+        if cached is not None:
+            return cached
+        eff = classify_tx_spending(
+            entry.tx,
+            refunds_by_original_tx=self.refunds_by_original_tx,
+            essential_cats=self.essential_categories(),
+        )
+        self._effect_cache[key] = eff
+        return eff
+
+    def currency_cash_balances(self, *, active_only: bool = True) -> Dict[str, Decimal]:
+        totals: Dict[str, Decimal] = {}
+        for acc in self.accounts:
+            if active_only and acc.status != "Active":
+                continue
+            bal = self.account_balances.get(acc.account_id)
+            if bal is None:
+                continue
+            ccy = acc.currency.upper()
+            totals[ccy] = q2(totals.get(ccy, D_ZERO) + bal)
+        return totals
+
+    def held_funds_by_currency(self) -> Dict[str, Decimal]:
+        """Funds currently held in owner accounts that belong to other people (NOT spendable!)."""
+        held: Dict[str, Decimal] = {}
+        for e in self.canonical_entries:
+            for ob in e.tx.obligations:
+                ob.refresh_status()
+                if ob.status in CLOSED_OBLIGATION_STATUSES:
+                    continue
+                if ob.obligation_type in HELD_FUNDS_OBLIGATION_TYPES and ob.remaining_amount > D_ZERO:
+                    ccy = ob.currency.upper()
+                    held[ccy] = q2(held.get(ccy, D_ZERO) + ob.remaining_amount)
+        return held
+
+    def spendable_cash_by_currency(self) -> Dict[str, Decimal]:
+        cash = self.currency_cash_balances(active_only=True)
+        held = self.held_funds_by_currency()
+        out: Dict[str, Decimal] = {}
+        for ccy in sorted(set(cash) | set(held)):
+            out[ccy] = q2(cash.get(ccy, D_ZERO) - held.get(ccy, D_ZERO))
+        return out
+
+
+def classify_tx_spending(
+    tx: TransactionRecord,
+    *,
+    refunds_by_original_tx: Optional[Dict[str, List[TxEntry]]] = None,
+    essential_cats: frozenset[str] = DEFAULT_ESSENTIAL_CATEGORIES,
+) -> TxSpendingEffect:
+    """Deterministically classify a transaction's gross cash outflow vs actual personal spending."""
+    tt = tx.transaction_type
+    amt = q2(tx.verified_total)
+    is_fin_charge = tt == "financial_charge" or tx.primary_category == "Financial Charges"
+
+    if tt in TRANSFER_TRANSACTION_TYPES:
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "transfer", None, False)
+    if tt in INCOME_TRANSACTION_TYPES:
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "income", None, False)
+    if tt in LOAN_TRANSACTION_TYPES:
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "loan", None, False)
+    if tt in DEPOSIT_NON_EXPENSE_TYPES:
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "deposit", None, False)
+    if tt in REIMBURSEMENT_SETTLEMENT_TYPES:
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "reimbursement", None, False)
+    if tt in REFUND_TRANSACTION_TYPES:
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, amt, amt, "refund", None, False)
+    if tt in GIFT_RECEIVED_TYPES:
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "gift_received", None, False)
+
+    # Compute linked refunds in the same currency against this original transaction
+    linked_refund = D_ZERO
+    if refunds_by_original_tx:
+        for ref_entry in refunds_by_original_tx.get(tx.transaction_id, ()):
+            if ref_entry.tx.currency.upper() == tx.currency.upper():
+                linked_refund = q2(linked_refund + q2(ref_entry.tx.verified_total))
+
+    # Friend's share fronted by owner (receivable_shared / subscription_shared) is NOT personal consumption.
+    # Also capture explicit "Shared Payments" item rows (handles advance-funded shared subscriptions where
+    # participant shares settle a prior advance_held obligation rather than creating a new receivable).
+    friend_share = D_ZERO
+    for ob in tx.obligations:
+        if ob.obligation_type in ("receivable_shared", "subscription_shared"):
+            friend_share = q2(friend_share + q2(ob.original_amount))
+    if tt in ("shared_payment_i_paid", "subscription_shared") and tx.items:
+        shared_item_share = q2(
+            sum(
+                (q2(it.final_price) for it in tx.items if (it.category or "").strip() == "Shared Payments"),
+                D_ZERO,
+            )
+        )
+        friend_share = min(amt, max(friend_share, shared_item_share))
+
+    is_ess = tx.primary_category in essential_cats if not is_fin_charge else False
+
+    if tt == "shared_payment_friend_paid":
+        # Non-monetary on purchase date: owner did not spend cash yet, but incurred personal share
+        payable_share = q2(
+            sum(
+                (q2(ob.original_amount) for ob in tx.obligations if ob.obligation_type == "payable_shared"),
+                D_ZERO,
+            )
+        )
+        base_personal = payable_share if payable_share > D_ZERO else amt
+        net = max(D_ZERO, q2(base_personal - linked_refund))
+        return TxSpendingEffect(D_ZERO, net, D_ZERO, linked_refund, D_ZERO, "spending", is_ess, is_fin_charge)
+
+    if tt == "deposit_forfeited":
+        # Realized loss of previously paid deposit (no new cash outflow today)
+        net = max(D_ZERO, q2(amt - linked_refund))
+        return TxSpendingEffect(D_ZERO, net, D_ZERO, linked_refund, D_ZERO, "spending", False, False)
+
+    # Standard outgoing spending (purchase, shared_payment_i_paid, subscription_*, treat, gifts given, financial_charge)
+    gross = amt if tx.flow_direction == "outgoing" else D_ZERO
+    net = max(D_ZERO, q2(gross - friend_share - linked_refund))
+    return TxSpendingEffect(
+        gross_outflow=gross,
+        personal_net_spend=net,
+        friend_share=friend_share,
+        refunded_amount=linked_refund,
+        non_expenditure_amount=D_ZERO,
+        movement_class="spending",
+        is_essential=is_ess,
+        is_financial_charge=is_fin_charge,
+    )
+
+
+def intelligence_config_path(paths: ProjectPaths) -> Path:
+    """Prospective owner configuration path inside git-ignored Master Records/."""
+    return paths.master_records_dir / "intelligence_config.json"
+
+
+def default_intelligence_config() -> Dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "savings_goals": [],
+        "approved_budgets": {},
+        "future_commitments": [],
+        "product_quotes": [],
+        "fx_rates": {},
+        "anomaly_reviews": {},
+        "essential_categories": [],
+        "travel_trips": [],
+    }
+
+
+def load_intelligence_config(paths: ProjectPaths) -> Dict[str, Any]:
+    cfg_path = intelligence_config_path(paths)
+    base = default_intelligence_config()
+    if not cfg_path.exists():
+        return base
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Malformed intelligence config at {cfg_path}: expected JSON object.")
+    base.update(raw)
+    return base
+
+
+def save_intelligence_config(paths: ProjectPaths, config: Dict[str, Any]) -> Path:
+    cfg_path = intelligence_config_path(paths)
+    merged = default_intelligence_config()
+    merged.update(config)
+    atomic_write_json(cfg_path, merged)
+    return cfg_path
+
+
+def _load_travel_timeline_readonly(paths: ProjectPaths) -> Dict[str, Any]:
+    tl_path = paths.journal_travel_timeline
+    if not tl_path.exists():
+        return {}
+    try:
+        data = json.loads(tl_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def build_dataset_from_records(
+    *,
+    project_root: Path,
+    accounts: Sequence[AccountRecord],
+    entries: Sequence[TxEntry],
+    account_balances: Optional[Dict[str, Optional[Decimal]]] = None,
+    config: Optional[Dict[str, Any]] = None,
+    travel_timeline: Optional[Dict[str, Any]] = None,
+    as_of_date: Optional[date] = None,
+    scan_errors: Optional[List[str]] = None,
+) -> IntelligenceDataset:
+    """Construct an `IntelligenceDataset` directly from in-memory canonical records.
+
+    Shared by both canonical Excel scanning and isolated synthetic/stress harnesses.
+    """
+    acc_list = list(accounts)
+    acc_by_id = {a.account_id: a for a in acc_list}
+    sorted_entries = sorted(
+        entries,
+        key=lambda e: (e.tx.local_date, e.tx.local_time, e.tx.transaction_id, e.account.account_id),
+    )
+
+    canonical: List[TxEntry] = []
+    historical: List[TxEntry] = []
+    latest_bal: Dict[str, Optional[Decimal]] = dict(account_balances or {})
+
+    for e in sorted_entries:
+        is_can = e.tx.local_date >= CANONICAL_START_DATE if e.tx.is_canonical is None else bool(e.tx.is_canonical)
+        if is_can and e.tx.local_date >= CANONICAL_START_DATE:
+            canonical.append(e)
+            if account_balances is None:
+                latest_bal[e.account.account_id] = q2(e.tx.balance_after)
+        else:
+            historical.append(e)
+
+    # Index refunds linked to original transactions (canonical only)
+    canonical_tx_ids = {e.tx.transaction_id for e in canonical}
+    refunds_by_orig: Dict[str, List[TxEntry]] = {}
+    unlinked_refunds: List[TxEntry] = []
+    for e in canonical:
+        if e.tx.transaction_type in REFUND_TRANSACTION_TYPES:
+            linked = [rid for rid in e.tx.related_transaction_ids if rid in canonical_tx_ids and rid != e.tx.transaction_id]
+            if linked:
+                # Attach refund to the first matching canonical original transaction ID (prevent multi-count)
+                refunds_by_orig.setdefault(linked[0], []).append(e)
+            else:
+                unlinked_refunds.append(e)
+
+    if as_of_date is None:
+        as_of_date = max((e.tx.local_date for e in canonical), default=date.today())
+
+    cfg = default_intelligence_config()
+    if config:
+        cfg.update(config)
+
+    return IntelligenceDataset(
+        project_root=project_root,
+        as_of_date=as_of_date,
+        accounts=acc_list,
+        accounts_by_id=acc_by_id,
+        canonical_entries=canonical,
+        historical_entries=historical,
+        account_balances=latest_bal,
+        refunds_by_original_tx=refunds_by_orig,
+        unlinked_refunds=unlinked_refunds,
+        config=cfg,
+        travel_timeline=dict(travel_timeline or {}),
+        scan_errors=list(scan_errors or []),
+    )
+
+
+def load_intelligence_dataset(
+    paths: ProjectPaths,
+    registry: Optional[AccountRegistry] = None,
+    *,
+    as_of_date: Optional[date] = None,
+    config_override: Optional[Dict[str, Any]] = None,
+    travel_timeline_override: Optional[Dict[str, Any]] = None,
+    use_cache: bool = False,
+) -> IntelligenceDataset:
+    """Load all canonical transactions read-only directly from individual account Excel workbooks.
+
+    Reads canonical `.xlsx` workbooks directly (never relying on summary-only derived cache
+    entries that omit itemized TransactionRecords, and never invoking external LibreOffice
+    subprocesses during read-only analytics).
+    """
+    _ = use_cache  # Preserved for API compatibility; canonical Excel parsing is always full & exact
+    reg = registry or AccountRegistry(paths)
+    accounts = reg.list_accounts(include_closed=True)
+    discovered_wbs, missing_errs = discover_account_workbooks(paths, accounts)
+    scan_errors: List[str] = list(missing_errs)
+
+    entries: List[TxEntry] = []
+    latest_balances: Dict[str, Optional[Decimal]] = {a.account_id: None for a in accounts}
+    latest_balance_year: Dict[str, int] = {}
+
+    for acc, yr, y_dir, wb_path in discovered_wbs:
+        wb_rel = paths.to_relative_posix(wb_path)
+        lb: Dict[str, Any] = {}
+        try:
+            txs, _ = parse_canonical_workbook(
+                wb_path, acc, project_root=paths.root, out_latest_balances=lb
+            )
+        except Exception as exc:
+            scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
+            continue
+
+        for tx in txs:
+            entries.append(TxEntry(tx=tx, account=acc, year=yr, workbook_rel=wb_rel))
+
+        if txs:
+            if yr >= latest_balance_year.get(acc.account_id, -1):
+                latest_balances[acc.account_id] = q2(txs[-1].balance_after)
+                latest_balance_year[acc.account_id] = yr
+        else:
+            by_sheet = lb.get("by_sheet") or {}
+            bal_val: Optional[Decimal] = None
+            for sn in reversed(lb.get("sheets") or []):
+                cand = by_sheet.get(sn)
+                if cand and cand[0] is not None:
+                    bal_val = cand[0]
+                    break
+            if bal_val is not None and yr >= latest_balance_year.get(acc.account_id, -1):
+                latest_balances[acc.account_id] = q2(bal_val)
+                latest_balance_year[acc.account_id] = yr
+
+    cfg = load_intelligence_config(paths)
+    if config_override:
+        cfg.update(config_override)
+    tl = travel_timeline_override if travel_timeline_override is not None else _load_travel_timeline_readonly(paths)
+
+    return build_dataset_from_records(
+        project_root=paths.root,
+        accounts=accounts,
+        entries=entries,
+        account_balances=latest_balances,
+        config=cfg,
+        travel_timeline=tl,
+        as_of_date=as_of_date,
+        scan_errors=scan_errors,
+    )
+
+
+def infer_income_cycles(entries: Sequence[TxEntry]) -> List[Dict[str, Any]]:
+    """Order observed income cycles chronologically with verified date bounds and duration."""
+    by_cycle: Dict[str, Dict[str, Any]] = {}
+    for e in entries:
+        cyc = e.tx.income_cycle.strip()
+        if not cyc:
+            continue
+        dt = e.tx.local_date
+        rec = by_cycle.get(cyc)
+        if rec is None:
+            by_cycle[cyc] = {
+                "income_cycle": cyc,
+                "first_date": dt,
+                "last_date": dt,
+                "tx_count": 1,
+                "has_regular_allowance": e.tx.transaction_type == "income_regular_allowance",
+                "regular_allowance_date": dt if e.tx.transaction_type == "income_regular_allowance" else None,
+            }
+        else:
+            if dt < rec["first_date"]:
+                rec["first_date"] = dt
+            if dt > rec["last_date"]:
+                rec["last_date"] = dt
+            rec["tx_count"] += 1
+            if e.tx.transaction_type == "income_regular_allowance":
+                rec["has_regular_allowance"] = True
+                if rec["regular_allowance_date"] is None or dt < rec["regular_allowance_date"]:
+                    rec["regular_allowance_date"] = dt
+
+    ordered = sorted(by_cycle.values(), key=lambda c: (c["first_date"], c["income_cycle"]))
+    for i, c in enumerate(ordered):
+        start_d = c["first_date"]
+        c["start_date"] = start_d
+        if i + 1 < len(ordered):
+            next_start = ordered[i + 1]["first_date"]
+            end_d = max(c["last_date"], next_start - timedelta(days=1))
+            c["is_complete"] = True
+        else:
+            end_d = c["last_date"]
+            c["is_complete"] = False
+        c["end_date"] = end_d
+        c["observed_days"] = max(1, (end_d - start_d).days + 1)
+    return ordered
+
+
+def personal_item_weights(tx: TransactionRecord) -> List[Decimal]:
+    """Return item weights for personal-net allocation, zeroing pass-through Shared Payments rows
+    whenever the transaction also contains genuine consumption items.
+    """
+    if not tx.items:
+        return []
+    has_non_shared = any((it.category or "").strip() != "Shared Payments" for it in tx.items)
+    if has_non_shared:
+        return [
+            D_ZERO if (it.category or "").strip() == "Shared Payments" else q2(it.final_price)
+            for it in tx.items
+        ]
+    return [q2(it.final_price) for it in tx.items]

@@ -86,6 +86,8 @@ DISC_NOTE_RE = re.compile(r"Discount:\s*-?([0-9,]+\.\d{2})")
 SVC_NOTE_RE = re.compile(r"Service:\s*\+?([0-9,]+\.\d{2})")
 TAX_RATE_NOTE_RE = re.compile(r"Tax\s+([0-9.]+)%(?:\s*(incl\.))?")
 REP_TX_RE = re.compile(r"Tx\s+([A-Za-z0-9\-]+)")
+_ITEM_QTY_NOTE_RE = re.compile(r"^qty=([0-9]+(?:\.[0-9]+)?)\s+([A-Za-z0-9_/% .-]+)$")
+_OB_DUE_DATE_RE = re.compile(r"\[Due:\s*(\d{4}-\d{2}-\d{2})\]")
 
 
 _DETERMINISTIC_XLSX_DT = datetime(2026, 12, 21, 0, 0, 0)
@@ -866,6 +868,19 @@ def _item_secondary_note(tx: TransactionRecord, item: TransactionItem) -> Option
         parts.append("Tax unknown")
     elif item.tax_rate_percent and item.tax_rate_percent > ZERO:
         parts.append(f"Tax {item.tax_rate_percent.normalize()}%")
+    if item.product_key:
+        parts.append(f"prod={item.product_key}")
+    if item.brand:
+        parts.append(f"brand={item.brand}")
+    if item.unit_quantity is not None and item.unit_of_measure:
+        q_str = format(item.unit_quantity.normalize(), "f")
+        parts.append(f"qty={q_str} {item.unit_of_measure}")
+    elif item.size:
+        parts.append(f"size={item.size}")
+    if item.barcode:
+        parts.append(f"barcode={item.barcode}")
+    if item.comparison_tier and item.comparison_tier != "exact":
+        parts.append(f"tier={item.comparison_tier}")
     return " | ".join(parts) if parts else None
 
 
@@ -1763,6 +1778,13 @@ def _parse_item_note(note_text: Optional[str], default_tax_mode: str) -> Dict[st
         "tax_rate": None,
         "tax_mode": default_tax_mode,
         "clean_note": None,
+        "product_key": None,
+        "brand": None,
+        "size": None,
+        "unit_quantity": None,
+        "unit_of_measure": None,
+        "barcode": None,
+        "comparison_tier": "exact",
     }
     if not note_text:
         return res
@@ -1794,6 +1816,26 @@ def _parse_item_note(note_text: Optional[str], default_tax_mode: str) -> Dict[st
             continue
         if s == "Tax unknown":
             res["tax_mode"] = "unknown"
+            continue
+        if s.startswith("prod="):
+            res["product_key"] = s[5:].strip() or None
+            continue
+        if s.startswith("brand="):
+            res["brand"] = s[6:].strip() or None
+            continue
+        if s.startswith("size="):
+            res["size"] = s[5:].strip() or None
+            continue
+        m_q = _ITEM_QTY_NOTE_RE.fullmatch(s)
+        if m_q:
+            res["unit_quantity"] = to_decimal(m_q.group(1))
+            res["unit_of_measure"] = m_q.group(2).strip()
+            continue
+        if s.startswith("barcode="):
+            res["barcode"] = s[8:].strip() or None
+            continue
+        if s.startswith("tier="):
+            res["comparison_tier"] = s[5:].strip() or "exact"
             continue
         user_parts.append(s)
     res["clean_note"] = " | ".join(user_parts) if user_parts else None
@@ -2001,19 +2043,32 @@ def _parse_block_obligations(
         else:
             forf_amt, wo_amt = ZERO, ZERO
 
+        m_due = _OB_DUE_DATE_RE.search(summary_txt)
+        parsed_due_date: Optional[str] = None
+        clean_summary_txt = summary_txt
+        if m_due:
+            cand = m_due.group(1)
+            try:
+                date.fromisoformat(cand)
+                parsed_due_date = cand
+                clean_summary_txt = _OB_DUE_DATE_RE.sub("", summary_txt).strip()
+            except ValueError:
+                parsed_due_date = None
+
         parsed.append(
             {
                 "obligation_id": ob_id,
                 "obligation_type": ob_type,
                 "counterparty": counterparty,
                 "status": status,
-                "summary_text": summary_txt,
+                "summary_text": clean_summary_txt,
                 "original_amount": orig_amt_d,
                 "remaining_amount": rem_amt_d,
                 "settled_total": settled_tot_d,
                 "sum_repayments": sum_rep,
                 "forfeited_amount": forf_amt,
                 "written_off_amount": wo_amt,
+                "due_date": parsed_due_date,
                 "settlements": settlements_list,
             }
         )
@@ -2168,6 +2223,13 @@ def parse_canonical_workbook(
                             TransactionItem(
                                 item_id=b_val,
                                 description=str(ws.cell(r1, 6).value or "").strip(),
+                                product_key=note_info["product_key"],
+                                brand=note_info["brand"],
+                                size=note_info["size"],
+                                unit_quantity=note_info["unit_quantity"],
+                                unit_of_measure=note_info["unit_of_measure"],
+                                barcode=note_info["barcode"],
+                                comparison_tier=note_info["comparison_tier"],
                                 category=str(ws.cell(r1, 5).value or "").strip(),
                                 subcategory=str(ws.cell(r2, 5).value or "").strip(),
                                 pre_tax_price=quantize_money(pre_v) if pre_v is not None else None,
@@ -2245,6 +2307,7 @@ def parse_canonical_workbook(
                         settlements=ob_d["settlements"],
                         forfeited_amount=ob_d["forfeited_amount"],
                         written_off_amount=ob_d["written_off_amount"],
+                        due_date=ob_d["due_date"],
                     )
                     ob_rec.refresh_status()
                     obligations.append(ob_rec)

@@ -345,6 +345,8 @@ def compare_excel_vs_json(
                     diffs.append(f"obligation_id: Excel={eo.obligation_id} vs JSON={jo.obligation_id}")
                 if eo.status != jo.status:
                     diffs.append(f"obligation {eo.obligation_id} status: Excel={eo.status} vs JSON={jo.status}")
+                if (eo.due_date or None) != (jo.due_date or None):
+                    diffs.append(f"obligation {eo.obligation_id} due_date: Excel={eo.due_date} vs JSON={jo.due_date}")
                 for ob_f in ("original_amount", "settled_amount", "forfeited_amount", "written_off_amount", "remaining_amount"):
                     if quantize_money(getattr(eo, ob_f)) != quantize_money(getattr(jo, ob_f)):
                         diffs.append(
@@ -362,6 +364,7 @@ def compare_excel_vs_json(
                 or quantize_money(eo.forfeited_amount) != quantize_money(jo.forfeited_amount)
                 or quantize_money(eo.written_off_amount) != quantize_money(jo.written_off_amount)
                 or quantize_money(eo.remaining_amount) != quantize_money(jo.remaining_amount)
+                or (eo.due_date or None) != (jo.due_date or None)
             ):
                 diffs.append(
                     f"obligation {eo.obligation_id}: Excel=({eo.status}, rem={eo.remaining_amount}) "

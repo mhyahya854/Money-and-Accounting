@@ -2176,6 +2176,26 @@ def inspect_and_recover_interruption(
                 )
                 continue
 
+            if op_type == "obligation_due_date_update" or cp_file.name.startswith("checkpoint_duedate_"):
+                act_res = rollback_from_checkpoint(paths, cp_file) if auto_rollback_incomplete else None
+                if act_res is not None and not act_res["ok"]:
+                    overall_ok = False
+                    halt_required = True
+                reports.append(
+                    {
+                        "operation_type": "obligation_due_date_update",
+                        "interrupted_tx_id": tx_id,
+                        "stage": stage,
+                        "checkpoint_file_rel": cp["_checkpoint_file_rel"],
+                        "recommended_action": (
+                            f"Interrupted obligation due-date update on Tx '{tx_id}' at stage '{stage}'. "
+                            "Safe to roll back affected account workbook and JSON sidecar atomically."
+                        ),
+                        "action_result": act_res,
+                    }
+                )
+                continue
+
             if op_type == "bank_statement" or cp_file.name.startswith("checkpoint_bank_statement_"):
                 rep, halted = _recover_bank_statement_checkpoint(
                     paths,

@@ -89,8 +89,13 @@ class TransactionItem:
     final_price: Decimal  # Account currency final item price
     item_id: str = ""
     product_group_key: Optional[str] = None
+    product_key: Optional[str] = None
     brand: Optional[str] = None
     size: Optional[str] = None
+    unit_quantity: Optional[Decimal] = None
+    unit_of_measure: Optional[str] = None
+    barcode: Optional[str] = None
+    comparison_tier: str = "exact"  # exact | equivalent
     tax_rate_percent: Optional[Decimal] = None
     tax_mode: str = "unknown"  # exclusive, inclusive, exempt, not_applicable, unknown
     discount_amount: Decimal = ZERO
@@ -104,8 +109,13 @@ class TransactionItem:
         return {
             "item_id": self.item_id,
             "description": self.description,
+            "product_key": self.product_key,
             "brand": self.brand,
             "size": self.size,
+            "unit_quantity": str(self.unit_quantity) if self.unit_quantity is not None else None,
+            "unit_of_measure": self.unit_of_measure,
+            "barcode": self.barcode,
+            "comparison_tier": self.comparison_tier,
             "category": self.category,
             "subcategory": self.subcategory,
             "pre_tax_price": money_str(self.pre_tax_price) if self.pre_tax_price is not None else None,
@@ -128,8 +138,17 @@ class TransactionItem:
         return cls(
             item_id=str(data.get("item_id") or ""),
             description=str(data["description"]),
+            product_key=data.get("product_key"),
             brand=data.get("brand"),
             size=data.get("size"),
+            unit_quantity=(
+                to_decimal(data["unit_quantity"])
+                if data.get("unit_quantity") not in (None, "")
+                else None
+            ),
+            unit_of_measure=data.get("unit_of_measure"),
+            barcode=data.get("barcode"),
+            comparison_tier=str(data.get("comparison_tier") or "exact"),
             category=str(data["category"]),
             subcategory=str(data["subcategory"]),
             pre_tax_price=(
@@ -216,6 +235,15 @@ class ObligationRecord:
     settlements: List[SettlementPaymentRecord] = field(default_factory=list)
     forfeited_amount: Decimal = ZERO
     written_off_amount: Decimal = ZERO
+    due_date: Optional[str] = None  # Optional explicitly agreed ISO YYYY-MM-DD (never inferred)
+
+    def __post_init__(self) -> None:
+        if self.due_date is not None:
+            text = str(self.due_date).strip()
+            if not text:
+                self.due_date = None
+            else:
+                self.due_date = date.fromisoformat(text).isoformat()
 
     @property
     def settled_amount(self) -> Decimal:
@@ -254,8 +282,15 @@ class ObligationRecord:
             self.status = "UNRESOLVED"
 
     def render_status_text(self) -> str:
+        due_tag = f" [Due: {self.due_date}]" if self.due_date else ""
+
+        def _with_due(text: str) -> str:
+            if not due_tag or f"[Due: {self.due_date}]" in text:
+                return text
+            return f"{text}{due_tag}"
+
         if self.summary_text and not self.settlements and self.status in ("UNRESOLVED", "TREAT"):
-            return self.summary_text
+            return _with_due(self.summary_text)
         amt_str = f"{quantize_money(self.original_amount):.2f} {self.currency}"
         rem_str = f"{self.remaining_amount:.2f} {self.currency}"
         set_str = f"{self.settled_amount:.2f} {self.currency}"
@@ -263,19 +298,19 @@ class ObligationRecord:
         if self.status == "TREAT":
             return f"TREAT — {self.counterparty}. No repayment expected."
         if self.status == "FORFEITED / WRITTEN OFF":
-            return (
+            return _with_due(
                 f"FORFEITED / WRITTEN OFF — {self.counterparty}: "
                 f"forfeited: {quantize_money(self.forfeited_amount):.2f} {self.currency}, "
                 f"written off: {quantize_money(self.written_off_amount):.2f} {self.currency} "
                 f"(settled: {set_str})."
             )
         if self.status == "FORFEITED":
-            return (
+            return _with_due(
                 f"FORFEITED — {self.counterparty}: {quantize_money(self.forfeited_amount):.2f} "
                 f"{self.currency} forfeited (returned: {set_str})."
             )
         if self.status == "WRITTEN OFF":
-            return (
+            return _with_due(
                 f"WRITTEN OFF — {self.counterparty}: {quantize_money(self.written_off_amount):.2f} "
                 f"{self.currency} written off (settled: {set_str})."
             )
@@ -283,11 +318,11 @@ class ObligationRecord:
         if self.status == "RESOLVED":
             last = self.settlements[-1] if self.settlements else None
             if last:
-                return (
+                return _with_due(
                     f"RESOLVED — {self.counterparty} settled {set_str} "
                     f"(latest: {last.local_date} {last.local_time}, {last.country}, Tx {last.settlement_tx_id})."
                 )
-            return f"RESOLVED — {self.counterparty} ({amt_str})."
+            return _with_due(f"RESOLVED — {self.counterparty} ({amt_str}).")
 
         if self.status == "PARTIALLY RESOLVED":
             extras: List[str] = []
@@ -296,26 +331,26 @@ class ObligationRecord:
             if self.written_off_amount > ZERO:
                 extras.append(f"written off: {quantize_money(self.written_off_amount):.2f} {self.currency}")
             extra_str = f" ({', '.join(extras)})" if extras else ""
-            return (
+            return _with_due(
                 f"PARTIALLY RESOLVED — {self.counterparty}: {set_str} settled of {amt_str}{extra_str}; "
                 f"{rem_str} remaining."
             )
 
         if self.obligation_type in ("receivable_shared", "subscription_shared"):
-            return f"UNRESOLVED — {self.counterparty} owes me {rem_str}."
+            return _with_due(f"UNRESOLVED — {self.counterparty} owes me {rem_str}.")
         if self.obligation_type == "advance_held":
-            return f"UNRESOLVED — Holding {rem_str} on behalf of {self.counterparty}."
+            return _with_due(f"UNRESOLVED — Holding {rem_str} on behalf of {self.counterparty}.")
         if self.obligation_type == "payable_shared":
-            return f"UNRESOLVED — I owe {self.counterparty} {rem_str}."
+            return _with_due(f"UNRESOLVED — I owe {self.counterparty} {rem_str}.")
         if self.obligation_type == "loan_receivable":
-            return f"UNRESOLVED — Loan lent to {self.counterparty}: {rem_str} outstanding."
+            return _with_due(f"UNRESOLVED — Loan lent to {self.counterparty}: {rem_str} outstanding.")
         if self.obligation_type == "loan_payable":
-            return f"UNRESOLVED — Loan borrowed from {self.counterparty}: {rem_str} outstanding."
+            return _with_due(f"UNRESOLVED — Loan borrowed from {self.counterparty}: {rem_str} outstanding.")
         if self.obligation_type == "deposit_recoverable":
-            return f"UNRESOLVED — Recoverable deposit with {self.counterparty}: {rem_str}."
+            return _with_due(f"UNRESOLVED — Recoverable deposit with {self.counterparty}: {rem_str}.")
         if self.obligation_type == "deposit_repayable":
-            return f"UNRESOLVED — Refundable deposit held for {self.counterparty}: {rem_str}."
-        return f"UNRESOLVED — {self.counterparty}: {rem_str}."
+            return _with_due(f"UNRESOLVED — Refundable deposit held for {self.counterparty}: {rem_str}.")
+        return _with_due(f"UNRESOLVED — {self.counterparty}: {rem_str}.")
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -329,6 +364,7 @@ class ObligationRecord:
             "written_off_amount": money_str(self.written_off_amount),
             "remaining_amount": money_str(self.remaining_amount),
             "status": self.status,
+            "due_date": self.due_date,
             "summary_text": self.render_status_text(),
             "settlements": [s.to_dict() for s in self.settlements],
         }
@@ -348,6 +384,7 @@ class ObligationRecord:
             ],
             forfeited_amount=quantize_money(data.get("forfeited_amount") or ZERO),
             written_off_amount=quantize_money(data.get("written_off_amount") or ZERO),
+            due_date=data.get("due_date") or None,
         )
         obj.refresh_status()
         return obj
