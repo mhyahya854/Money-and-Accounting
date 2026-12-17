@@ -31,6 +31,22 @@ _PROCESS_LOCK = threading.Lock()
 _HELD_LOCKS: Dict[str, Tuple[int, int, str]] = {}
 
 
+def _parse_pid_safe(raw_pid: object) -> Optional[int]:
+    """Parse a positive integer PID from lock JSON, returning None if malformed/non-numeric."""
+    if isinstance(raw_pid, bool) or raw_pid is None:
+        return None
+    if isinstance(raw_pid, int):
+        return raw_pid if raw_pid > 0 else None
+    try:
+        s = str(raw_pid).strip()
+        if not s:
+            return None
+        val = int(s)
+        return val if val > 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
 def _is_pid_running(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -93,39 +109,66 @@ class ExecutionLock:
             return None
 
     def _try_reclaim_stale_lock(self) -> bool:
-        """Atomically move aside a stale lock ONLY if its owner PID is genuinely dead."""
-        info = self._read_lock_info()
-        if not info:
-            # Could be mid-write by another process; check file age before touching
+        """Atomically move aside a stale/corrupted lock ONLY under a serialized reclaim sentinel
+        so concurrent contenders cannot reclaim a newly acquired live lock.
+        """
+        reclaim_sentinel = self.temp_dir / ".execution.lock.reclaim"
+        try:
+            rfd = os.open(str(reclaim_sentinel), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(rfd)
+        except FileExistsError:
+            # Reclaim already in progress by another process; clean up only if abandoned > 10s
             try:
-                age = time.time() - self.lock_path.stat().st_mtime
-                if age < 2.0:
-                    return False
+                if time.time() - reclaim_sentinel.stat().st_mtime > 10.0:
+                    reclaim_sentinel.unlink(missing_ok=True)
             except OSError:
+                pass
+            return False
+        except OSError:
+            return False
+
+        try:
+            if not self.lock_path.exists():
                 return True
+            info = self._read_lock_info()
+            if not info:
+                # Could be mid-write by another process; check file age before touching
+                try:
+                    age = time.time() - self.lock_path.stat().st_mtime
+                    if age < 2.0:
+                        return False
+                except OSError:
+                    return True
+                stale_tmp = self.temp_dir / f".execution.lock.stale.{uuid.uuid4().hex}"
+                try:
+                    os.replace(str(self.lock_path), str(stale_tmp))
+                    stale_tmp.unlink(missing_ok=True)
+                    return True
+                except OSError:
+                    return False
+
+            old_pid = _parse_pid_safe(info.get("pid"))
+            if old_pid is not None:
+                if old_pid == os.getpid():
+                    return False
+                if _is_pid_running(old_pid):
+                    return False
+            # Complete JSON with invalid/non-numeric PID (old_pid is None) cannot belong
+            # to any live ExecutionLock writer -> reclaim safely under reclaim sentinel.
+
+            # Owner OS process is confirmed dead (or PID malformed past grace) -> atomic rename + unlink
             stale_tmp = self.temp_dir / f".execution.lock.stale.{uuid.uuid4().hex}"
             try:
-                os.replace(str(self.lock_path), str(stale_tmp))
+                os.rename(str(self.lock_path), str(stale_tmp))
                 stale_tmp.unlink(missing_ok=True)
                 return True
             except OSError:
                 return False
-
-        old_pid = int(info.get("pid") or 0)
-        if old_pid == os.getpid():
-            # Held by another live thread inside our own process (or stale in-process)
-            return False
-        if old_pid > 0 and _is_pid_running(old_pid):
-            return False
-
-        # Owner OS process is confirmed dead -> rename atomically before unlinking
-        stale_tmp = self.temp_dir / f".execution.lock.stale.{uuid.uuid4().hex}"
-        try:
-            os.rename(str(self.lock_path), str(stale_tmp))
-            stale_tmp.unlink(missing_ok=True)
-            return True
-        except OSError:
-            return False
+        finally:
+            try:
+                reclaim_sentinel.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def acquire(self) -> None:
         self.temp_dir.mkdir(parents=True, exist_ok=True)
@@ -203,9 +246,9 @@ class ExecutionLock:
                     _HELD_LOCKS[self._lock_key] = (owner_tid, depth - 1, owner_token)
                 else:
                     _HELD_LOCKS.pop(self._lock_key, None)
-                    # Only unlink if the lock file still belongs to our token
+                    # Only unlink if the lock file is readable AND still belongs to our token
                     info = self._read_lock_info()
-                    if info is None or info.get("token") == owner_token:
+                    if info is not None and info.get("token") == owner_token:
                         try:
                             self.lock_path.unlink(missing_ok=True)
                         except OSError:

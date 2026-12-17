@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from datetime import datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -39,7 +39,11 @@ from .approvals import (
     verify_commit_approval,
 )
 from .categories import CategoryCatalog
-from .constants import CANONICAL_START_DATE, TRANSFER_TRANSACTION_TYPES
+from .constants import (
+    CANONICAL_START_DATE,
+    CLOSED_OBLIGATION_STATUSES,
+    TRANSFER_TRANSACTION_TYPES,
+)
 from .evidence_cleanup import delete_approved_raw_evidence
 from .excel_engine import (
     append_transaction_to_sheet,
@@ -49,6 +53,7 @@ from .excel_engine import (
     ensure_cycle_worksheet,
     get_latest_account_balance,
     parse_canonical_workbook,
+    resolve_cycle_sheet_name,
     sanitize_sheet_title,
     verify_transaction_math,
 )
@@ -75,11 +80,18 @@ from .numbering import (
     normalize_tx_id,
     parse_canonical_tx_number,
 )
-from .paths import ProjectPaths, atomic_write_json, iter_account_workbooks
+from .paths import (
+    ProjectPaths,
+    atomic_replace_file,
+    atomic_write_json,
+    discover_account_workbooks,
+)
 from .recovery import (
     TemporaryRollbackSession,
     assert_no_unresolved_recovery_state,
     inspect_unresolved_recovery_state,
+    load_derived_index_cache,
+    save_derived_index_cache,
     scan_canonical_workbooks,
     verify_transaction_integrity,
 )
@@ -87,7 +99,7 @@ from .registry import AccountRegistry, CanonicalIntegrityError
 from .settlements import apply_settlement_to_obligation, find_all_obligations
 from .sync_master import synchronize_master_workbook
 from .transfers import validate_transfer_pair
-from .travel import _resolve_verified_utc, lookup_travel_location_verified
+from .travel import _resolve_verified_utc, lookup_travel_location_verified, validate_utc_offset
 
 
 def _collect_html_evidence_hashes(
@@ -100,11 +112,40 @@ def _collect_html_evidence_hashes(
     errors: List[str],
     visited_html: set[Path],
     use_setdefault: bool = False,
-) -> None:
+    html_cache: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Extract embedded raw evidence hashes from `hp`, reusing SHA-256-verified derived cache if unchanged.
+
+    Returns True if `html_cache` was mutated.
+    """
     hp_res = hp.resolve()
     if hp_res in visited_html:
-        return
+        return False
     visited_html.add(hp_res)
+    try:
+        actual_html_sha = sha256_file(hp)
+    except Exception as exc:
+        errors.append(
+            f"Corrupted/unreadable finalized HTML proof '{hp_rel}' "
+            f"({context_label}): {type(exc).__name__}: {exc}"
+        )
+        return False
+
+    if html_cache is not None:
+        cached = html_cache.get(hp_rel)
+        if (
+            isinstance(cached, dict)
+            and cached.get("sha256") == actual_html_sha
+            and isinstance(cached.get("embedded_shas"), list)
+            and cached["embedded_shas"]
+        ):
+            for emb_sha in cached["embedded_shas"]:
+                if use_setdefault:
+                    known.setdefault(str(emb_sha), owner_ref)
+                else:
+                    known[str(emb_sha)] = owner_ref
+            return False
+
     try:
         extracted = extract_embedded_files(hp)
         if not extracted:
@@ -112,21 +153,30 @@ def _collect_html_evidence_hashes(
                 f"Corrupted finalized HTML proof '{hp_rel}' ({context_label}): "
                 "contains zero embedded files."
             )
+            return False
+        emb_shas: List[str] = []
+        all_valid = True
         for item in extracted:
             if item["actual_sha256"] != item["expected_sha256"]:
+                all_valid = False
                 errors.append(
                     f"Corrupted embedded evidence in HTML proof '{hp_rel}' "
                     f"({item['standardized_filename']}): SHA-256 mismatch."
                 )
+            emb_shas.append(item["actual_sha256"])
             if use_setdefault:
                 known.setdefault(item["actual_sha256"], owner_ref)
             else:
                 known[item["actual_sha256"]] = owner_ref
+        if html_cache is not None and all_valid and emb_shas:
+            html_cache[hp_rel] = {"sha256": actual_html_sha, "embedded_shas": emb_shas}
+            return True
     except Exception as exc:
         errors.append(
             f"Corrupted/unreadable finalized HTML proof '{hp_rel}' "
             f"({context_label}): {type(exc).__name__}: {exc}"
         )
+    return False
 
 
 def collect_existing_evidence_hashes_detailed(
@@ -134,6 +184,7 @@ def collect_existing_evidence_hashes_detailed(
     registry: AccountRegistry,
     *,
     _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
+    use_derived_cache: bool = True,
 ) -> Tuple[Dict[str, str], List[str]]:
     """Discover all committed evidence SHA-256 hashes anchored directly to canonical Excel
     workbooks + finalized HTML proof manifests (never depends solely on JSON!), recording
@@ -146,13 +197,17 @@ def collect_existing_evidence_hashes_detailed(
     scan = (
         _pre_scanned_workbooks
         if _pre_scanned_workbooks is not None
-        else scan_canonical_workbooks(paths, registry)
+        else scan_canonical_workbooks(paths, registry, use_derived_cache=use_derived_cache)
     )
     errors.extend(scan.get("errors") or [])
     accounts = scan.get("accounts") or registry.list_accounts(include_closed=True)
-    txs_by_wb: Dict[Path, List[TransactionRecord]] = {
-        e["workbook_path"].resolve(): e["txs"] for e in (scan.get("workbooks") or [])
+    entry_by_wb: Dict[Path, Dict[str, Any]] = {
+        e["workbook_path"].resolve(): e for e in (scan.get("workbooks") or [])
     }
+
+    derived_cache = load_derived_index_cache(paths) if use_derived_cache else None
+    html_cache = derived_cache.setdefault("html_proofs", {}) if derived_cache is not None else None
+    cache_dirty = False
 
     for acc in accounts:
         acc_dir = paths.account_folder(acc.relative_folder)
@@ -161,30 +216,40 @@ def collect_existing_evidence_hashes_detailed(
         for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
             wb_path = y_dir / f"{y_dir.name}.xlsx"
             if wb_path.exists():
-                for tx in txs_by_wb.get(wb_path.resolve(), []):
-                    if not tx.html_proof_relative_path:
-                        continue
-                    hp = paths.resolve_relative(tx.html_proof_relative_path)
+                wb_entry = entry_by_wb.get(wb_path.resolve())
+                html_refs: List[Tuple[str, str]] = []
+                if wb_entry is not None:
+                    if wb_entry.get("cached_summary") is not None:
+                        for tid_s, hp_rel_s in wb_entry["cached_summary"].get("html_proof_refs") or []:
+                            html_refs.append((str(tid_s), str(hp_rel_s)))
+                    else:
+                        for tx in wb_entry.get("txs") or []:
+                            if tx.html_proof_relative_path:
+                                html_refs.append((tx.transaction_id, tx.html_proof_relative_path))
+                for tid_s, hp_rel_s in html_refs:
+                    hp = paths.resolve_relative(hp_rel_s)
                     if not hp.exists():
                         errors.append(
-                            f"Missing finalized HTML proof '{tx.html_proof_relative_path}' "
-                            f"referenced by canonical Tx {tx.transaction_id} ({acc.display_name})."
+                            f"Missing finalized HTML proof '{hp_rel_s}' "
+                            f"referenced by canonical Tx {tid_s} ({acc.display_name})."
                         )
                         continue
-                    _collect_html_evidence_hashes(
+                    if _collect_html_evidence_hashes(
                         hp,
-                        hp_rel=tx.html_proof_relative_path,
-                        context_label=f"Tx {tx.transaction_id}, {acc.display_name}",
-                        owner_ref=f"Tx {tx.transaction_id} ({acc.display_name})",
+                        hp_rel=hp_rel_s,
+                        context_label=f"Tx {tid_s}, {acc.display_name}",
+                        owner_ref=f"Tx {tid_s} ({acc.display_name})",
                         known=known,
                         errors=errors,
                         visited_html=visited_html,
                         use_setdefault=False,
-                    )
+                        html_cache=html_cache,
+                    ):
+                        cache_dirty = True
             ev_dir = y_dir / "Transaction Evidence"
             if ev_dir.exists():
                 for hp in sorted(ev_dir.glob("*_Proof.html")):
-                    _collect_html_evidence_hashes(
+                    if _collect_html_evidence_hashes(
                         hp,
                         hp_rel=paths.to_relative_posix(hp),
                         context_label=acc.display_name,
@@ -193,7 +258,12 @@ def collect_existing_evidence_hashes_detailed(
                         errors=errors,
                         visited_html=visited_html,
                         use_setdefault=True,
-                    )
+                        html_cache=html_cache,
+                    ):
+                        cache_dirty = True
+
+    if derived_cache is not None and cache_dirty:
+        save_derived_index_cache(paths, derived_cache)
     return known, errors
 
 
@@ -294,6 +364,39 @@ def reconcile_evidence_filenames(
     return reconciled
 
 
+def get_account_prior_year_closing_balance(
+    paths: ProjectPaths,
+    account: AccountRecord,
+    target_year: int,
+    *,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Decimal], Optional[int]]:
+    """Return `(closing_balance, prior_year)` from the most recent initialized year < `target_year`,
+    or `(None, None)` if uninitialized across all prior years (NEVER fabricates 0.00).
+    """
+    acc_dir = paths.account_folder(account.relative_folder)
+    if not acc_dir.exists():
+        return None, None
+    prior_years = sorted(
+        (
+            int(p.name)
+            for p in acc_dir.iterdir()
+            if p.is_dir() and p.name.isdigit() and len(p.name) == 4 and int(p.name) < target_year
+        ),
+        reverse=True,
+    )
+    for yr in prior_years:
+        wb_path = paths.account_workbook(account.relative_folder, yr)
+        if not wb_path.exists():
+            continue
+        bal, _, _ = get_latest_account_balance(
+            wb_path, _pre_scanned_workbooks=_pre_scanned_workbooks
+        )
+        if bal is not None:
+            return quantize_money(bal), yr
+    return None, None
+
+
 def check_chronological_order_for_account(
     paths: ProjectPaths,
     account: AccountRecord,
@@ -320,6 +423,7 @@ def check_chronological_order_for_account(
     tx_naive = datetime.combine(tx.local_date, tx.local_time)
 
     wb_tx_pairs: List[Tuple[Path, List[TransactionRecord]]] = []
+    cached_latest_entries: List[Tuple[Path, Dict[str, Any]]] = []
     if _pre_scanned_workbooks is not None:
         acc_errs = [
             e for e in (_pre_scanned_workbooks.get("errors") or [])
@@ -328,9 +432,18 @@ def check_chronological_order_for_account(
         if acc_errs:
             raise CanonicalIntegrityError(acc_errs[0], errors=acc_errs)
         for entry in _pre_scanned_workbooks.get("by_account", {}).get(account.account_id, []):
-            wb_tx_pairs.append((entry["workbook_path"], entry["txs"]))
+            c_sum = entry.get("cached_summary")
+            if c_sum is not None:
+                lt = c_sum.get("latest_tx")
+                if isinstance(lt, dict):
+                    cached_latest_entries.append((entry["workbook_path"], lt))
+            else:
+                wb_tx_pairs.append((entry["workbook_path"], entry["txs"]))
     else:
-        for _, _, _, wb_path in iter_account_workbooks(paths, [account]):
+        found_wbs, missing_errs = discover_account_workbooks(paths, [account])
+        if missing_errs:
+            raise CanonicalIntegrityError(missing_errs[0], errors=missing_errs)
+        for _, _, _, wb_path in found_wbs:
             wb_rel = paths.to_relative_posix(wb_path)
             try:
                 existing_txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
@@ -342,6 +455,32 @@ def check_chronological_order_for_account(
             wb_tx_pairs.append((wb_path, existing_txs))
 
     later_txs: List[Dict[str, Any]] = []
+    for wb_path, lt in cached_latest_entries:
+        ex_dt = date.fromisoformat(lt["local_date"])
+        ex_tm = time.fromisoformat(lt["local_time"])
+        ex_utc = _resolve_verified_utc(
+            local_date_val=ex_dt,
+            local_time_val=ex_tm,
+            local_timezone=lt.get("local_timezone"),
+            utc_offset=lt.get("utc_offset"),
+        )
+        is_earlier = (
+            tx_utc < ex_utc
+            if (tx_utc is not None and ex_utc is not None)
+            else tx_naive < datetime.combine(ex_dt, ex_tm)
+        )
+        if is_earlier:
+            later_txs.append(
+                {
+                    "transaction_id": lt["transaction_id"],
+                    "local_date": lt["local_date"],
+                    "local_time": lt["local_time"],
+                    "income_cycle": lt["income_cycle"],
+                    "balance_before": lt["balance_before"],
+                    "balance_after": lt["balance_after"],
+                    "workbook": paths.to_relative_posix(wb_path),
+                }
+            )
     for wb_path, existing_txs in wb_tx_pairs:
         for ex in existing_txs:
             ex_utc = _resolve_verified_utc(
@@ -433,39 +572,57 @@ def _validate_leg_preview(
             report.add_error(f"{pfx}{'item' if is_counterparty else 'Item'} '{item.description}' classification error: {msg_i}")
 
     wb_path = paths.account_workbook(acc.relative_folder, leg_tx.year)
+    latest_bal: Optional[Decimal] = None
+    wb_read_ok = True
     if wb_path.exists():
         try:
             latest_bal, _, _ = get_latest_account_balance(
                 wb_path, leg_tx.income_cycle, _pre_scanned_workbooks=_canonical_scan
             )
         except Exception as exc:
+            wb_read_ok = False
             report.add_error(
                 f"Cannot read {'counterparty ' if is_counterparty else ''}canonical workbook "
                 f"'{paths.to_relative_posix(wb_path)}' for {acc.display_name}: {type(exc).__name__}: {exc}"
             )
-        else:
-            if latest_bal is not None and quantize_money(latest_bal) != quantize_money(leg_tx.balance_before):
+
+    if wb_read_ok:
+        if latest_bal is not None:
+            if quantize_money(latest_bal) != quantize_money(leg_tx.balance_before):
                 report.add_error(
                     f"{pfx}{'balance' if is_counterparty else 'Balance'} continuity error for {acc.display_name}: "
                     f"canonical workbook latest balance is {quantize_money(latest_bal):.2f} {acc.currency}, "
                     f"but {'balance_before' if is_counterparty else 'transaction balance_before'} is "
                     f"{quantize_money(leg_tx.balance_before):.2f} {acc.currency}."
                 )
-            elif latest_bal is None and opening_balance is None:
-                if is_counterparty:
+        else:
+            prior_bal, prior_yr = get_account_prior_year_closing_balance(
+                paths, acc, leg_tx.year, _pre_scanned_workbooks=_canonical_scan
+            )
+            if prior_bal is not None:
+                if quantize_money(prior_bal) != quantize_money(leg_tx.balance_before):
                     report.add_error(
-                        f"Counterparty account {acc.display_name} ({acc.account_id}) opening balance is uninitialized."
+                        f"{pfx}{'cross-year balance' if is_counterparty else 'Cross-year balance'} continuity error "
+                        f"for {acc.display_name}: year {prior_yr} closed at {quantize_money(prior_bal):.2f} "
+                        f"{acc.currency}, but year {leg_tx.year} balance_before is "
+                        f"{quantize_money(leg_tx.balance_before):.2f} {acc.currency}."
                     )
+            elif opening_balance is None:
+                if wb_path.exists():
+                    if is_counterparty:
+                        report.add_error(
+                            f"Counterparty account {acc.display_name} ({acc.account_id}) opening balance is uninitialized."
+                        )
+                    else:
+                        report.add_error(
+                            f"Account {acc.display_name} ({acc.account_id}) opening balance is uninitialized. "
+                            "Never default to 0.00 — provide an explicit verified opening balance."
+                        )
                 else:
                     report.add_error(
-                        f"Account {acc.display_name} ({acc.account_id}) opening balance is uninitialized. "
-                        "Never default to 0.00 — provide an explicit verified opening balance."
+                        f"{pfx}{'yearly' if is_counterparty else 'Yearly'} workbook {wb_path.name} is uninitialized "
+                        "and no explicit opening balance was provided."
                     )
-    elif opening_balance is None:
-        report.add_error(
-            f"{pfx}{'yearly' if is_counterparty else 'Yearly'} workbook {wb_path.name} is uninitialized "
-            "and no explicit opening balance was provided."
-        )
 
     ooo_conflict: Optional[Dict[str, Any]] = None
     try:
@@ -540,6 +697,16 @@ def build_accounting_preview(
         report.add_error("Local transaction date is unknown. Explicit verification required.")
     if tx.local_time is None:
         report.add_error("Local transaction time is unknown. Explicit verification required.")
+    if tx.utc_offset:
+        try:
+            validate_utc_offset(tx.utc_offset)
+        except ValueError as exc:
+            report.add_error(str(exc))
+    if counterparty_tx is not None and counterparty_tx.utc_offset:
+        try:
+            validate_utc_offset(counterparty_tx.utc_offset)
+        except ValueError as exc:
+            report.add_error(f"Counterparty {exc}")
 
     if tx.local_date is not None:
         if tx.local_date < CANONICAL_START_DATE:
@@ -564,7 +731,11 @@ def build_accounting_preview(
             )
 
     # Single canonical scan shared across ID validation, chronology, duplicate evidence, and obligations
-    scan = _canonical_scan if _canonical_scan is not None else scan_canonical_workbooks(paths, registry)
+    scan = (
+        _canonical_scan
+        if _canonical_scan is not None
+        else scan_canonical_workbooks(paths, registry, use_derived_cache=True, active_year=tx.year)
+    )
 
     if tx.is_canonical:
         if scan["errors"]:
@@ -668,11 +839,17 @@ def build_accounting_preview(
         )
         open_obs = [
             o for o in all_obs_preview
-            if o["obligation"].status not in ("RESOLVED", "FORFEITED", "WRITTEN OFF", "TREAT")
+            if o["obligation"].status not in CLOSED_OBLIGATION_STATUSES
         ]
         if settlement_targets:
             applied_by_ob: Dict[Tuple[str, str], Decimal] = {}
             for st in settlement_targets:
+                if bool(st.get("is_forfeiture", False)) and bool(st.get("is_write_off", False)):
+                    report.add_error(
+                        f"Settlement target for {st.get('obligation_id') or '?'} cannot set both "
+                        "is_forfeiture=True and is_write_off=True simultaneously."
+                    )
+                    continue
                 orig_tid = normalize_tx_id(str(st.get("original_tx_id") or ""))
                 ob_id = str(st.get("obligation_id") or "").strip()
                 matched_ob = next(
@@ -815,33 +992,56 @@ def _provision_new_income_cycle_across_accounts(
     skip_account_ids: set[str],
 ) -> List[str]:
     """Provision the confirmed new income-cycle worksheet consistently across all other active
-    accounts, carrying forward balances via native Excel cross-sheet formulas without fabricating
-    opening balances for uninitialized accounts (Audit Round 2 Section 10).
+    accounts — including cross-year workbook creation carrying forward prior-year closing balances
+    without ever fabricating opening balances for uninitialized accounts.
     """
     provisioned: List[str] = []
-    carry_sheet = sanitize_sheet_title(previous_cycle) if previous_cycle else None
 
     for other_acc in registry.list_accounts(include_closed=False):
         if other_acc.account_id in skip_account_ids:
             continue
         other_wb_path = paths.account_workbook(other_acc.relative_folder, year)
         if not other_wb_path.exists():
+            paths.account_evidence_dir(other_acc.relative_folder, year).mkdir(parents=True, exist_ok=True)
+            paths.account_statements_dir(other_acc.relative_folder, year).mkdir(parents=True, exist_ok=True)
+            prior_bal, _ = get_account_prior_year_closing_balance(paths, other_acc, year)
+            create_blank_account_workbook(
+                other_wb_path,
+                year=year,
+                account_display=other_acc.display_name,
+                currency=other_acc.currency,
+                cycle_title=new_cycle,
+                opening_balance=prior_bal,  # None if uninitialized — NEVER fabricate 0.00!
+            )
+            f_chk = validate_workbook_formulas(other_wb_path)
+            if not f_chk.ok:
+                raise RuntimeError(
+                    f"Formula validation failed after cross-year cycle provisioning '{new_cycle}' on "
+                    f"{other_acc.display_name}: {f_chk.errors}"
+                )
+            provisioned.append(other_acc.account_id)
             continue
+
         wb = openpyxl.load_workbook(other_wb_path, data_only=False)
         try:
-            new_sheet_name = sanitize_sheet_title(new_cycle)
-            if new_sheet_name in wb.sheetnames:
+            if resolve_cycle_sheet_name(wb, new_cycle) is not None:
                 continue
 
             eff_carry = None
-            if carry_sheet and carry_sheet in wb.sheetnames:
-                bal_prev, _, _ = get_latest_account_balance(other_wb_path, previous_cycle)
-                if bal_prev is not None:
-                    eff_carry = carry_sheet
-            else:
+            if previous_cycle:
+                prev_sh = resolve_cycle_sheet_name(wb, previous_cycle)
+                if prev_sh and prev_sh in wb.sheetnames:
+                    bal_prev, _, _ = get_latest_account_balance(other_wb_path, previous_cycle)
+                    if bal_prev is not None:
+                        eff_carry = prev_sh
+            if eff_carry is None:
                 bal_last, last_sh, _ = get_latest_account_balance(other_wb_path)
                 if bal_last is not None and last_sh and last_sh in wb.sheetnames:
                     eff_carry = last_sh
+
+            opening_val: Optional[Decimal] = None
+            if eff_carry is None:
+                opening_val, _ = get_account_prior_year_closing_balance(paths, other_acc, year)
 
             ensure_cycle_worksheet(
                 wb,
@@ -849,7 +1049,7 @@ def _provision_new_income_cycle_across_accounts(
                 cycle_title=new_cycle,
                 account_display=other_acc.display_name,
                 currency=other_acc.currency,
-                opening_balance=None,  # NEVER fabricate 0.00 for uninitialized accounts!
+                opening_balance=opening_val,  # NEVER fabricate 0.00 for uninitialized accounts!
                 carry_from_sheet=eff_carry,
                 is_master=False,
             )
@@ -962,7 +1162,42 @@ def _plan_and_start_commit_session(
                 settlement_snapshot_paths.append(matched_ob["json_path"])
             affected_master_years.add(int(matched_ob["year"]))
 
+    def _collect_new_dirs(target_dirs: List[Path], acc_list: List[Path]) -> None:
+        for target_d in target_dirs:
+            chain: List[Path] = []
+            cur = target_d
+            while not cur.exists() and cur != cur.parent:
+                chain.append(cur)
+                cur = cur.parent
+            for d in reversed(chain):
+                if d not in acc_list:
+                    acc_list.append(d)
+
     cycle_provision_workbooks: List[Path] = []
+    cycle_provision_new_dirs: List[Path] = []
+    acc_rec = registry.get_account(tx.account_id)
+    if acc_rec is not None and not wb_path.exists():
+        _collect_new_dirs(
+            [
+                paths.account_evidence_dir(acc_rec.relative_folder, tx.year),
+                paths.account_statements_dir(acc_rec.relative_folder, tx.year),
+            ],
+            cycle_provision_new_dirs,
+        )
+    if counterparty_tx is not None and cp_wb_path is not None and not cp_wb_path.exists():
+        cp_rec = registry.get_account(counterparty_tx.account_id)
+        if cp_rec is not None:
+            _collect_new_dirs(
+                [
+                    paths.account_evidence_dir(cp_rec.relative_folder, counterparty_tx.year),
+                    paths.account_statements_dir(cp_rec.relative_folder, counterparty_tx.year),
+                ],
+                cycle_provision_new_dirs,
+            )
+    for m_year in sorted(affected_master_years):
+        m_wb = paths.master_workbook(m_year)
+        if not m_wb.exists():
+            _collect_new_dirs([m_wb.parent], cycle_provision_new_dirs)
     if start_new_income_cycle:
         skip_ids = {tx.account_id}
         if counterparty_tx is not None:
@@ -970,8 +1205,15 @@ def _plan_and_start_commit_session(
         for other_acc in registry.list_accounts(include_closed=False):
             if other_acc.account_id not in skip_ids:
                 o_wb = paths.account_workbook(other_acc.relative_folder, tx.year)
-                if o_wb.exists():
-                    cycle_provision_workbooks.append(o_wb)
+                cycle_provision_workbooks.append(o_wb)
+                if not o_wb.exists():
+                    _collect_new_dirs(
+                        [
+                            paths.account_evidence_dir(other_acc.relative_folder, tx.year),
+                            paths.account_statements_dir(other_acc.relative_folder, tx.year),
+                        ],
+                        cycle_provision_new_dirs,
+                    )
 
     planned_html_path: Optional[Path] = html_proof_path(ev_dir, tx) if source_evidence_files else None
     planned_primary_json = transaction_json_path(ev_dir, tx)
@@ -994,6 +1236,8 @@ def _plan_and_start_commit_session(
             "raw_files_rel": [paths.to_relative_posix(p) for _, p in source_evidence_files],
         }
     )
+    for new_d in cycle_provision_new_dirs:
+        session.register_planned_created_dir(new_d)
     return (
         session,
         affected_master_years,
@@ -1093,6 +1337,8 @@ def commit_transaction(
             paths,
             registry,
             validate_semantics_for_year=tx.year if sync_master else None,
+            use_derived_cache=True,
+            active_year=tx.year,
         )
         if pre_scan["errors"]:
             raise CanonicalIntegrityError(
@@ -1230,8 +1476,7 @@ def commit_transaction(
                     raise RuntimeError(f"HTML proof verification failed: {verify_res['errors']}")
 
                 _emit_step("BEFORE_HTML_PUBLISH")
-                ev_dir.mkdir(parents=True, exist_ok=True)
-                os.replace(str(staged_html), str(final_html_path))
+                atomic_replace_file(staged_html, final_html_path)
                 _emit_step("AFTER_HTML_PUBLISH_BEFORE_STAGE")
 
                 tx.evidence = updated_ev
@@ -1266,10 +1511,16 @@ def commit_transaction(
                 counterparty_tx.owner_approval = dict(tx.owner_approval)
 
             # 3. Update canonical primary account Excel workbook atomically
+            if not wb_path.exists():
+                paths.account_evidence_dir(acc.relative_folder, tx.year).mkdir(parents=True, exist_ok=True)
+                paths.account_statements_dir(acc.relative_folder, tx.year).mkdir(parents=True, exist_ok=True)
+            if cp_acc is not None and counterparty_tx is not None and cp_wb_path is not None and not cp_wb_path.exists():
+                paths.account_evidence_dir(cp_acc.relative_folder, counterparty_tx.year).mkdir(parents=True, exist_ok=True)
+                paths.account_statements_dir(cp_acc.relative_folder, counterparty_tx.year).mkdir(parents=True, exist_ok=True)
             verified_lo_shas: set[Tuple[Path, str]] = set()
             eff_prev_cycle = previous_income_cycle or registry.get_state("Current Active Income Cycle") or None
             carry_sheet = (
-                sanitize_sheet_title(eff_prev_cycle)
+                eff_prev_cycle
                 if (start_new_income_cycle and eff_prev_cycle)
                 else None
             )
@@ -1457,6 +1708,12 @@ def commit_transaction(
 
             session.update_stage("COMPLETED")
             session.cleanup()
+
+            # Maintain bounded active reservation rows after commit cleanup finishes cleanly
+            if tx.is_canonical:
+                active_res_rows = registry.list_reservations(include_archives=False)
+                if len(active_res_rows) > registry._effective_max_active_reservation_rows():
+                    registry.archive_finalized_reservations()
 
             return {
                 "ok": True,

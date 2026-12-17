@@ -25,6 +25,7 @@ Audit Round 2 upgrades (Section 6 — Correct Delayed Evidence Deletion Recovery
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -43,8 +44,8 @@ from .numbering import normalize_tx_id, tx_ids_equivalent
 from .paths import (
     ProjectPaths,
     atomic_write_json,
+    discover_account_workbooks,
     is_symlink_or_junction,
-    iter_account_workbooks,
 )
 from .recovery import (
     TemporaryRollbackSession,
@@ -65,6 +66,115 @@ class CleanupRecoveryAnomalyError(RuntimeError):
     def __init__(self, message: str, classification: Dict[str, Any]):
         super().__init__(message)
         self.classification = classification
+
+
+class ExternalBackupPrerequisiteError(PermissionError):
+    """Raised when irreversible raw evidence deletion lacks a verified external backup copy."""
+
+
+def resolve_external_backup_root(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    explicit_backup_root: Optional[str | Path] = None,
+) -> Optional[Path]:
+    """Resolve the configured external backup root (CLI arg > env var > Account Registry state)."""
+    raw: Optional[str] = None
+    if explicit_backup_root is not None and str(explicit_backup_root).strip():
+        raw = str(explicit_backup_root).strip()
+    elif os.environ.get("MONEY_ACCOUNTING_EXTERNAL_BACKUP_ROOT", "").strip():
+        raw = os.environ["MONEY_ACCOUNTING_EXTERNAL_BACKUP_ROOT"].strip()
+    else:
+        reg_val = registry.get_state("External Backup Root", "").strip()
+        if reg_val:
+            raw = reg_val
+    if not raw:
+        return None
+    if "\x00" in raw:
+        raise ExternalBackupPrerequisiteError("Invalid NUL byte in external backup root path.")
+    return Path(raw).expanduser()
+
+
+def verify_external_backup_copy(
+    paths: ProjectPaths,
+    html_rel: str,
+    expected_html_sha256: str,
+    backup_root: Path,
+    *,
+    expected_tx_id: Optional[str] = None,
+    expected_account_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Verify an independent, readable, hash-matched copy of the finalized HTML proof exists
+    outside the project directory before irreversible raw-evidence deletion is permitted.
+    """
+    if not backup_root.exists() or not backup_root.is_dir():
+        raise ExternalBackupPrerequisiteError(
+            f"EXTERNAL BACKUP UNAVAILABLE: Configured backup root '{backup_root}' does not exist "
+            "or is disconnected. Reconnect external backup media and sync before deleting raw evidence."
+        )
+    if is_symlink_or_junction(backup_root):
+        raise ExternalBackupPrerequisiteError(
+            f"EXTERNAL BACKUP INVALID: Backup root '{backup_root}' must be a real directory, not a symlink/junction."
+        )
+
+    root_res = paths.root.resolve()
+    backup_res = backup_root.resolve()
+    if backup_res == root_res or backup_res.is_relative_to(root_res) or root_res.is_relative_to(backup_res):
+        raise ExternalBackupPrerequisiteError(
+            f"EXTERNAL BACKUP INVALID: Backup root '{backup_res}' overlaps project root '{root_res}'. "
+            "Backup copy must live outside the project directory."
+        )
+
+    rel_norm = Path(str(html_rel).replace("\\", "/"))
+    candidates = [backup_res / rel_norm, backup_res / root_res.name / rel_norm]
+    backup_html: Optional[Path] = None
+    for cand in candidates:
+        if cand.exists() or is_symlink_or_junction(cand):
+            backup_html = cand
+            break
+
+    if backup_html is None:
+        raise ExternalBackupPrerequisiteError(
+            f"EXTERNAL BACKUP MISSING PROOF: Finalized HTML proof '{html_rel}' was not found inside "
+            f"external backup root '{backup_res}'. Synchronize external backup before deleting raw evidence."
+        )
+    if is_symlink_or_junction(backup_html):
+        raise ExternalBackupPrerequisiteError(
+            f"EXTERNAL BACKUP INVALID: Mirrored proof '{backup_html}' is a symlink/junction rather than an independent copy."
+        )
+    backup_html_res = backup_html.resolve()
+    if not backup_html_res.is_relative_to(backup_res) or backup_html_res.is_relative_to(root_res):
+        raise ExternalBackupPrerequisiteError(
+            f"EXTERNAL BACKUP INVALID: Mirrored proof '{backup_html}' escapes external backup root '{backup_res}'."
+        )
+
+    verify_res = verify_html_proof(
+        backup_html_res,
+        expected_html_sha256=expected_html_sha256,
+        expected_tx_id=expected_tx_id,
+        expected_account_ids=expected_account_ids,
+    )
+    if not verify_res["ok"]:
+        raise ExternalBackupPrerequisiteError(
+            f"EXTERNAL BACKUP VERIFICATION FAILED for '{backup_html_res}': {verify_res['errors']}"
+        )
+
+    same_device_warning: Optional[str] = None
+    try:
+        if os.stat(backup_res).st_dev == os.stat(root_res).st_dev:
+            same_device_warning = (
+                "External backup root resides on the same filesystem device as the project root; "
+                "an independent external drive or off-device mirror is recommended against local disk failure."
+            )
+    except OSError:
+        pass
+
+    return {
+        "ok": True,
+        "backup_root": str(backup_res),
+        "backup_html_path": str(backup_html_res),
+        "backup_html_sha256": verify_res["html_sha256"],
+        "same_device_warning": same_device_warning,
+    }
 
 
 def assert_safe_z_raw_target(
@@ -244,7 +354,14 @@ def _locate_canonical_tx_for_cleanup(
     if not acc_dir.exists():
         raise FileNotFoundError(f"Account folder not found for {account_id}: {acc_dir}")
 
-    for _, year_num, y_dir, wb_path in iter_account_workbooks(paths, [acc]):
+    discovered_wbs, missing_errs = discover_account_workbooks(paths, [acc])
+    if missing_errs:
+        raise CanonicalIntegrityError(
+            f"Cannot locate canonical transaction '{transaction_id}' for '{account_id}': "
+            + "; ".join(missing_errs),
+            errors=missing_errs,
+        )
+    for _, year_num, y_dir, wb_path in discovered_wbs:
         txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
         for tx in txs:
             if tx_ids_equivalent(tx.transaction_id, transaction_id):
@@ -628,6 +745,7 @@ def _execute_journaled_unlinks(
     active_session: Optional[TemporaryRollbackSession],
     simulate_interrupt_after_count: Optional[int],
     on_before_unlink: Optional[Callable[[str, Path], None]],
+    backup_html_path: Optional[Path] = None,
 ) -> None:
     deleted_this_run = 0
     for f_entry in journal["files"]:
@@ -647,6 +765,15 @@ def _execute_journaled_unlinks(
             raise CleanupRecoveryAnomalyError(
                 "ABORTED DELETION: Finalized HTML proof changed during cleanup!",
                 classification=inspect_cleanup_journal_state(paths, registry, j_path),
+            )
+        if backup_html_path is not None and (
+            not backup_html_path.exists() or sha256_file(backup_html_path) != expected_html_sha
+        ):
+            journal["stage"] = "HALTED_ANOMALY"
+            f_entry["error"] = "External backup HTML proof copy changed or became unavailable mid-cleanup."
+            _save_journal(j_path, journal)
+            raise ExternalBackupPrerequisiteError(
+                "ABORTED DELETION: External backup copy of finalized HTML proof disappeared or changed mid-cleanup!"
             )
 
         if on_before_unlink is not None:
@@ -707,6 +834,8 @@ def delete_approved_raw_evidence(
     check_master: bool = True,
     simulate_interrupt_after_count: Optional[int] = None,
     on_before_unlink: Optional[Callable[[str, Path], None]] = None,
+    external_backup_root: Optional[str | Path] = None,
+    require_external_backup: bool = True,
 ) -> Dict[str, Any]:
     """Execute the single centralized, journaled, concurrency-locked 13-step raw evidence deletion.
 
@@ -777,6 +906,33 @@ def delete_approved_raw_evidence(
             expected_html_sha256=expected_html_sha,
         )
 
+        allowed_backup_accounts = [acc_up]
+        if canonical_tx.canonical_evidence_account_id:
+            allowed_backup_accounts.append(canonical_tx.canonical_evidence_account_id)
+        if canonical_tx.counterparty_account_id:
+            allowed_backup_accounts.append(canonical_tx.counterparty_account_id)
+
+        backup_verification: Optional[Dict[str, Any]] = None
+        backup_html_path: Optional[Path] = None
+        if require_external_backup:
+            resolved_backup_root = resolve_external_backup_root(paths, registry, external_backup_root)
+            if resolved_backup_root is None:
+                raise ExternalBackupPrerequisiteError(
+                    "EXTERNAL BACKUP REQUIRED: Refusing irreversible raw evidence deletion because no "
+                    "external backup root is configured. Configure '--external-backup-root', "
+                    "'MONEY_ACCOUNTING_EXTERNAL_BACKUP_ROOT', or Account Registry 'External Backup Root' "
+                    "and sync the finalized HTML proof to external storage before deleting raw files."
+                )
+            backup_verification = verify_external_backup_copy(
+                paths,
+                html_rel,
+                expected_html_sha,
+                resolved_backup_root,
+                expected_tx_id=canonical_tx.transaction_id,
+                expected_account_ids=allowed_backup_accounts,
+            )
+            backup_html_path = Path(backup_verification["backup_html_path"])
+
         existing_jp = find_json_for_tx_id(ev_dir, canonical_tx.transaction_id)
         json_reconciled_before_cleanup = False
         needs_json_recon = existing_jp is None or not existing_jp.exists()
@@ -833,6 +989,7 @@ def delete_approved_raw_evidence(
             active_session=active_session,
             simulate_interrupt_after_count=simulate_interrupt_after_count,
             on_before_unlink=on_before_unlink,
+            backup_html_path=backup_html_path,
         )
 
         journal["stage"] = "RECORDING_JSON"
@@ -866,6 +1023,11 @@ def delete_approved_raw_evidence(
         merged_tx.owner_approval["raw_deleted_at"] = completed_iso
         merged_tx.owner_approval["deleted_raw_files"] = all_deleted_paths
         merged_tx.owner_approval["deleted_raw_audit"] = per_file_audit
+        if backup_verification is not None:
+            merged_tx.owner_approval["external_backup_verified_path"] = backup_verification["backup_html_path"]
+            merged_tx.owner_approval["external_backup_sha256"] = backup_verification["backup_html_sha256"]
+            if backup_verification.get("same_device_warning"):
+                merged_tx.owner_approval["external_backup_warning"] = backup_verification["same_device_warning"]
         write_transaction_json(ev_dir, merged_tx)
 
         journal["stage"] = "VERIFYING"
@@ -903,6 +1065,7 @@ def delete_approved_raw_evidence(
             "deleted_raw_audit": per_file_audit,
             "html_proof_verified": html_rel,
             "html_proof_sha256": expected_html_sha,
+            "external_backup_verified": backup_verification,
             "deleted_at": completed_iso,
         }
 
@@ -915,6 +1078,8 @@ def resume_evidence_cleanup(
     check_master: bool = True,
     simulate_interrupt_after_count: Optional[int] = None,
     on_before_unlink: Optional[Callable[[str, Path], None]] = None,
+    external_backup_root: Optional[str | Path] = None,
+    require_external_backup: bool = True,
 ) -> Dict[str, Any]:
     """Safely resume an interrupted raw-evidence cleanup from its persisted cleanup journal."""
     if not journal_path.exists():
@@ -929,4 +1094,6 @@ def resume_evidence_cleanup(
         check_master=check_master,
         simulate_interrupt_after_count=simulate_interrupt_after_count,
         on_before_unlink=on_before_unlink,
+        external_backup_root=external_backup_root,
+        require_external_backup=require_external_backup,
     )

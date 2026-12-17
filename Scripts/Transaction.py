@@ -48,7 +48,7 @@ from accounting_core.paths import (  # noqa: E402
     ProjectPaths,
     atomic_write_json,
     detect_os_family,
-    iter_account_workbooks,
+    discover_account_workbooks,
     reexec_in_local_venv,
 )
 
@@ -85,6 +85,7 @@ from accounting_core.evidence_cleanup import (  # noqa: E402
     discover_retained_raw_evidence_detailed,
     inspect_cleanup_journal_state,
     list_pending_cleanup_journals,
+    resolve_external_backup_root,
     resume_evidence_cleanup,
 )
 from accounting_core.excel_engine import (  # noqa: E402
@@ -147,11 +148,15 @@ from accounting_core.sync_master import (  # noqa: E402
     discover_available_years,
     synchronize_master_workbook,
 )
-from accounting_core.travel import lookup_travel_location_verified  # noqa: E402
+from accounting_core.travel import (  # noqa: E402
+    lookup_travel_location_verified,
+    validate_utc_offset,
+)
 from accounting_core.workflow_engine import (  # noqa: E402
     build_accounting_preview,
     collect_existing_evidence_hashes,
     commit_transaction,
+    get_account_prior_year_closing_balance,
     reconcile_evidence_filenames,
     stage_pending_out_of_order_resolution,
 )
@@ -210,6 +215,99 @@ def _prompt_time_required(text: str, extracted_default: Optional[time] = None) -
             print("Invalid time format. Use HH:MM:SS or HH:MM (24-hour local time).")
 
 
+def _prompt_money(
+    text: str,
+    default: Optional[str] = None,
+    *,
+    required: bool = False,
+    min_value: Optional[Decimal] = None,
+    max_value: Optional[Decimal] = None,
+) -> Optional[Decimal]:
+    """Prompt for a valid finite monetary amount, re-prompting cleanly on invalid input."""
+    while True:
+        val = _prompt(text, default=default, required=required)
+        if not val and not required:
+            return None
+        try:
+            amt = quantize_money(val)
+        except (ValueError, TypeError) as exc:
+            print(f"Invalid monetary amount: {exc}. Use digits with a dot decimal (e.g. 12.50).")
+            continue
+        if min_value is not None and amt < min_value:
+            print(f"Amount must be at least {quantize_money(min_value):.2f}.")
+            continue
+        if max_value is not None and amt > max_value:
+            print(f"Amount must be at most {quantize_money(max_value):.2f}.")
+            continue
+        return amt
+
+
+def _prompt_decimal(
+    text: str,
+    default: Optional[str] = None,
+    *,
+    required: bool = False,
+    min_value: Optional[Decimal] = None,
+) -> Optional[Decimal]:
+    """Prompt for a valid finite Decimal (e.g. tax rate or FX rate), re-prompting on bad input."""
+    while True:
+        val = _prompt(text, default=default, required=required)
+        if not val and not required:
+            return None
+        try:
+            dec = to_decimal(val)
+        except (ValueError, TypeError) as exc:
+            print(f"Invalid number: {exc}. Enter a finite decimal number.")
+            continue
+        if min_value is not None and dec < min_value:
+            print(f"Value must be at least {min_value}.")
+            continue
+        return dec
+
+
+def _prompt_int(
+    text: str,
+    default: Optional[str] = None,
+    *,
+    required: bool = False,
+    min_value: Optional[int] = None,
+    max_value: Optional[int] = None,
+    allowed_values: Optional[List[int]] = None,
+) -> Optional[int]:
+    """Prompt for a valid integer within optional bounds, re-prompting on bad input."""
+    while True:
+        val = _prompt(text, default=default, required=required)
+        if not val and not required:
+            return None
+        try:
+            n = int(val)
+        except ValueError:
+            print("Invalid integer. Please enter whole digits only.")
+            continue
+        if allowed_values is not None and n not in allowed_values:
+            print(f"Please choose one of: {', '.join(str(x) for x in allowed_values)}.")
+            continue
+        if min_value is not None and n < min_value:
+            print(f"Number must be at least {min_value}.")
+            continue
+        if max_value is not None and n > max_value:
+            print(f"Number must be at most {max_value}.")
+            continue
+        return n
+
+
+def _prompt_utc_offset(text: str, default: Optional[str] = None) -> Optional[str]:
+    """Prompt for an optional UTC offset validated to [-12:00, +14:00]."""
+    while True:
+        val = _prompt(text, default=default or "") or None
+        if val is None:
+            return None
+        try:
+            return validate_utc_offset(val)
+        except ValueError as exc:
+            print(f"Invalid UTC offset: {exc}")
+
+
 def _prompt_tax_status(
     item_desc: str, default_amount: Optional[Decimal] = None, default_mode: str = "unknown"
 ) -> Tuple[Optional[Decimal], str]:
@@ -221,13 +319,13 @@ def _prompt_tax_status(
     print("  [4] Not applicable (N/A)")
     choice = _prompt_menu_choice(4, allow_zero=False)
     if choice == 1:
-        amt = quantize_money(
-            _prompt(
-                "Enter verified tax amount",
-                default=str(default_amount) if default_amount is not None else None,
-                required=True,
-            )
+        amt = _prompt_money(
+            "Enter verified tax amount",
+            default=str(default_amount) if default_amount is not None else None,
+            required=True,
+            min_value=ZERO,
         )
+        assert amt is not None
         return amt, ("inclusive" if default_mode == "inclusive" else "exclusive")
     if choice == 2:
         return ZERO, "exempt"
@@ -393,14 +491,20 @@ def _build_counterparty_tx_from_payload(
         )
         if cp_latest is not None:
             cp_bal_before = cp_latest
-        elif payload.get("counterparty_opening_balance") is not None:
-            cp_bal_before = quantize_money(payload["counterparty_opening_balance"])
-            cp_opening = cp_bal_before
         else:
-            raise ValueError(
-                f"Counterparty account {cp_acc.display_name} ({cp_acc.account_id}) opening balance "
-                "is uninitialized. Provide explicit 'counterparty_opening_balance' (never defaulted to 0.00)."
+            cp_prior_bal, _ = get_account_prior_year_closing_balance(
+                paths, cp_acc, tx.local_date.year, _pre_scanned_workbooks=_pre_scanned_workbooks
             )
+            if cp_prior_bal is not None:
+                cp_bal_before = cp_prior_bal
+            elif payload.get("counterparty_opening_balance") is not None:
+                cp_bal_before = quantize_money(payload["counterparty_opening_balance"])
+                cp_opening = cp_bal_before
+            else:
+                raise ValueError(
+                    f"Counterparty account {cp_acc.display_name} ({cp_acc.account_id}) opening balance "
+                    "is uninitialized. Provide explicit 'counterparty_opening_balance' (never defaulted to 0.00)."
+                )
 
     cp_flow = str(
         payload.get("counterparty_flow_direction")
@@ -644,13 +748,19 @@ def build_transaction_from_payload(
         )
         if latest_bal is not None:
             bal_before = latest_bal
-        elif payload.get("opening_balance") is not None:
-            bal_before = quantize_money(payload["opening_balance"])
         else:
-            raise ValueError(
-                f"Account {acc.display_name} ({acc.account_id}) opening balance is uninitialized. "
-                "Provide explicit 'balance_before' or 'opening_balance' (never defaulted to 0.00)."
+            prior_bal, _ = get_account_prior_year_closing_balance(
+                paths, acc, local_dt.year, _pre_scanned_workbooks=_pre_scanned_workbooks
             )
+            if prior_bal is not None:
+                bal_before = prior_bal
+            elif payload.get("opening_balance") is not None:
+                bal_before = quantize_money(payload["opening_balance"])
+            else:
+                raise ValueError(
+                    f"Account {acc.display_name} ({acc.account_id}) opening balance is uninitialized. "
+                    "Provide explicit 'balance_before' or 'opening_balance' (never defaulted to 0.00)."
+                )
 
     if flow == "outgoing":
         bal_after = quantize_money(bal_before - verified_total)
@@ -677,9 +787,7 @@ def build_transaction_from_payload(
     evidence_pairs: List[Tuple[EvidenceItem, Path]] = []
     meta_cache: Dict[Path, Dict[str, Any]] = {}
     for seq_idx, ev_raw in enumerate(payload.get("evidence_files") or [], start=1):
-        src_p = Path(str(ev_raw["path"]))
-        if not src_p.is_absolute():
-            src_p = paths.resolve_relative(src_p)
+        src_p = paths.resolve_relative(str(ev_raw["path"]))
         ev_type = str(ev_raw.get("evidence_type") or "Receipt")
         if ev_type not in EVIDENCE_TYPES:
             raise ValueError(f"Unsupported evidence_type: {ev_type}")
@@ -721,7 +829,11 @@ def build_transaction_from_payload(
         balance_before=bal_before,
         balance_after=bal_after,
         local_timezone=payload.get("local_timezone") or None,
-        utc_offset=payload.get("utc_offset") or None,
+        utc_offset=(
+            validate_utc_offset(str(payload["utc_offset"]))
+            if payload.get("utc_offset")
+            else None
+        ),
         bank_timestamp=payload.get("bank_timestamp") or None,
         bank_timezone=payload.get("bank_timezone") or None,
         gps_coordinates=payload.get("gps_coordinates") or None,
@@ -970,13 +1082,14 @@ def _prompt_open_obligations_settlement_interactive(
         item = filtered[idx]
         ob = item["obligation"]
         action_word = "forfeiture" if is_forfeiture else "settlement"
-        amt = quantize_money(
-            _prompt(
-                f"Verified {action_word} amount for {ob.obligation_id} ({ob.counterparty}, max {ob.remaining_amount:.2f} {ob.currency})",
-                default=f"{ob.remaining_amount:.2f}",
-                required=True,
-            )
+        amt = _prompt_money(
+            f"Verified {action_word} amount for {ob.obligation_id} ({ob.counterparty}, max {ob.remaining_amount:.2f} {ob.currency})",
+            default=f"{ob.remaining_amount:.2f}",
+            required=True,
+            min_value=Decimal("0.01"),
+            max_value=ob.remaining_amount,
         )
+        assert amt is not None
         note = _prompt(f"Note for {ob.obligation_id} (optional)", "")
         targets.append(
             {
@@ -1002,7 +1115,13 @@ def _prompt_select_original_purchase_for_refund(
     individual item(s) where relevant for full or partial refunds.
     """
     prior_txs: List[TransactionRecord] = []
-    for _, _, _, wb_path in iter_account_workbooks(paths, [account]):
+    discovered_wbs, missing_wbs = discover_account_workbooks(paths, [account])
+    if missing_wbs:
+        raise CanonicalIntegrityError(
+            f"Cannot load prior purchases for refund on {account.display_name}: " + "; ".join(missing_wbs),
+            errors=missing_wbs,
+        )
+    for _, _, _, wb_path in discovered_wbs:
         wb_rel = paths.to_relative_posix(wb_path)
         try:
             txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
@@ -1187,25 +1306,23 @@ def _interactive_corrections_stage7(
         tx.local_time = _prompt_time_required("Local Time (HH:MM:SS)", tx.local_time)
         tx.local_timezone = _prompt("Local Timezone (e.g. Asia/Kuala_Lumpur)", tx.local_timezone or "") or None
         auto_off = _derive_utc_offset_from_tz(tx.local_timezone, tx.local_date, tx.local_time) or tx.utc_offset
-        tx.utc_offset = _prompt("Local UTC Offset (e.g. +08:00)", auto_off or "") or None
+        tx.utc_offset = _prompt_utc_offset("Local UTC Offset (e.g. +08:00)", auto_off or "")
         tx.bank_timestamp = _prompt("Original Bank Timestamp (optional)", tx.bank_timestamp or "") or None
         tx.bank_timezone = _prompt("Original Bank Timezone (optional)", tx.bank_timezone or "") or None
         tx.country = _prompt("Physical Country", tx.country, required=True)
         tx.gps_coordinates = _prompt("GPS Coordinates (optional)", tx.gps_coordinates or "") or None
         tx.location_name = _prompt("Location Name (optional)", tx.location_name or "") or None
-        rf = _prompt(
+        tx.receipt_final_total = _prompt_money(
             "Independent Receipt Final Total (leave blank if N/A)",
             str(tx.receipt_final_total) if tx.receipt_final_total is not None else "",
         )
-        tx.receipt_final_total = quantize_money(rf) if rf else None
-        bd = _prompt(
+        tx.bank_deduction = _prompt_money(
             "Independent Bank Deduction (leave blank if N/A)",
             str(tx.bank_deduction) if tx.bank_deduction is not None else "",
         )
-        tx.bank_deduction = quantize_money(bd) if bd else None
-        tx.verified_total = quantize_money(
-            _prompt("Verified Account Movement Total", str(tx.verified_total), required=True)
-        )
+        vt = _prompt_money("Verified Account Movement Total", str(tx.verified_total), required=True)
+        assert vt is not None
+        tx.verified_total = vt
         if tx.flow_direction == "outgoing":
             tx.balance_after = quantize_money(tx.balance_before - tx.verified_total)
         elif tx.flow_direction == "incoming":
@@ -1259,12 +1376,14 @@ def _interactive_corrections_stage7(
             tx.items[i].category = cat
             tx.items[i].subcategory = sub
     elif field_choice == 4:
-        new_p = quantize_money(_prompt("New Pre-Tax Item Price", required=True))
+        new_p = _prompt_money("New Pre-Tax Item Price", required=True)
+        assert new_p is not None
         for i in indices:
             tx.items[i].pre_tax_price = new_p
             tx.items[i].final_price = quantize_money(new_p + (tx.items[i].tax_amount or ZERO))
     elif field_choice == 5:
-        rate = to_decimal(_prompt("Tax Rate % (e.g. 6 or 15)", required=True))
+        rate = _prompt_decimal("Tax Rate % (e.g. 6 or 15)", required=True, min_value=ZERO)
+        assert rate is not None
         for i in indices:
             base = tx.items[i].pre_tax_price or tx.items[i].final_price
             tax_amt, final_p = compute_tax_exclusive(base, rate)
@@ -1280,7 +1399,8 @@ def _interactive_corrections_stage7(
             base = tx.items[i].pre_tax_price or ZERO
             tx.items[i].final_price = quantize_money(base + (new_t or ZERO))
     elif field_choice == 7:
-        qty = int(_prompt("Total identical units for selected item", "1"))
+        qty = _prompt_int("Total identical units for selected item", "1", required=True, min_value=1)
+        assert qty is not None
         target = tx.items[indices[0]]
         if qty > 1:
             for _ in range(qty - 1):
@@ -1292,7 +1412,8 @@ def _interactive_corrections_stage7(
     elif field_choice == 9:
         desc = _prompt("Product Description", required=True)
         cat, sub = _select_category_interactive(catalog)
-        pre = quantize_money(_prompt("Pre-tax Item Price", required=True))
+        pre = _prompt_money("Pre-tax Item Price", required=True)
+        assert pre is not None
         tax_v, tax_m = _prompt_tax_status(desc)
         tx.items.append(
             TransactionItem(
@@ -1757,59 +1878,62 @@ def _collect_transfer_branch_interactive(
     if cp_acc is None:
         return None
 
-    amt_deducted = quantize_money(
-        _prompt(f"Amount Deducted from {acc.display_name} ({acc.currency})", required=True)
+    amt_deducted = _prompt_money(
+        f"Amount Deducted from {acc.display_name} ({acc.currency})",
+        required=True,
+        min_value=Decimal("0.01"),
     )
+    assert amt_deducted is not None
     exchange_rate: Optional[Decimal] = None
     if tx_type == "currency_exchange":
-        amt_received = quantize_money(
-            _prompt(f"Amount Received in {cp_acc.display_name} ({cp_acc.currency})", required=True)
+        amt_received = _prompt_money(
+            f"Amount Received in {cp_acc.display_name} ({cp_acc.currency})",
+            required=True,
+            min_value=Decimal("0.01"),
         )
+        assert amt_received is not None
         inferred_rate = (amt_received / amt_deducted).quantize(Decimal("0.000001")) if amt_deducted > ZERO else Decimal("1")
-        exchange_rate = to_decimal(
-            _prompt(
-                f"Verified Exchange Rate ({cp_acc.currency} per 1 {acc.currency})",
-                default=str(inferred_rate),
-                required=True,
-            )
+        exchange_rate = _prompt_decimal(
+            f"Verified Exchange Rate ({cp_acc.currency} per 1 {acc.currency})",
+            default=str(inferred_rate),
+            required=True,
+            min_value=Decimal("0.000001"),
         )
     else:
-        amt_received = quantize_money(
-            _prompt(
-                f"Amount Received in {cp_acc.display_name} ({cp_acc.currency})",
-                default=f"{amt_deducted:.2f}",
-                required=True,
-            )
+        amt_received = _prompt_money(
+            f"Amount Received in {cp_acc.display_name} ({cp_acc.currency})",
+            default=f"{amt_deducted:.2f}",
+            required=True,
+            min_value=Decimal("0.01"),
         )
+        assert amt_received is not None
 
     separate_fee_amount = ZERO
     separate_fee_desc = ""
-    fee_in = _prompt(fee_prompt_label, "0.00")
-    if fee_in:
-        fee_val = quantize_money(fee_in)
-        if fee_val > ZERO:
-            separate_fee_amount = fee_val
-            default_fee_desc = (
-                f"ATM Fee for withdrawal from {acc.display_name}"
-                if tx_type == "cash_withdrawal"
-                else (
-                    f"Conversion Fee ({acc.currency} -> {cp_acc.currency})"
-                    if tx_type == "currency_exchange"
-                    else f"Transfer Fee ({acc.display_name} -> {cp_acc.display_name})"
-                )
+    fee_val = _prompt_money(fee_prompt_label, "0.00", min_value=ZERO)
+    if fee_val is not None and fee_val > ZERO:
+        separate_fee_amount = fee_val
+        default_fee_desc = (
+            f"ATM Fee for withdrawal from {acc.display_name}"
+            if tx_type == "cash_withdrawal"
+            else (
+                f"Conversion Fee ({acc.currency} -> {cp_acc.currency})"
+                if tx_type == "currency_exchange"
+                else f"Transfer Fee ({acc.display_name} -> {cp_acc.display_name})"
             )
-            separate_fee_desc = _prompt("Fee Description", default=default_fee_desc, required=True)
+        )
+        separate_fee_desc = _prompt("Fee Description", default=default_fee_desc, required=True)
 
     cp_opening: Optional[Decimal] = None
     cp_wb = paths.account_workbook(cp_acc.relative_folder, local_dt.year)
     cp_latest, _, _ = get_latest_account_balance(cp_wb, cycle_title)
     if cp_latest is None:
-        cp_opening = quantize_money(
-            _prompt(
+        cp_prior, _ = get_account_prior_year_closing_balance(paths, cp_acc, local_dt.year)
+        if cp_prior is None:
+            cp_opening = _prompt_money(
                 f"Destination account {cp_acc.display_name} is uninitialized — enter Verified Opening Balance ({cp_acc.currency})",
                 required=True,
             )
-        )
 
     desc_line = (
         f"Convert {amt_deducted:.2f} {acc.currency} to {amt_received:.2f} {cp_acc.currency} @ {exchange_rate}"
@@ -1840,7 +1964,8 @@ def _collect_shared_subscription_interactive(
 ) -> Dict[str, Any]:
     svc_name = _prompt("Shared Subscription Service & Billing Period", default=title, required=True)
     cat, sub = _select_category_interactive(catalog)
-    my_share = quantize_money(_prompt(f"My Personal Share ({acc.currency})", required=True))
+    my_share = _prompt_money(f"My Personal Share ({acc.currency})", required=True, min_value=ZERO)
+    assert my_share is not None
     items_payload = [_make_simple_item(f"{svc_name} (My Share)", cat, sub, my_share, tax_mode="exempt")]
     obligations_payload: List[Dict[str, Any]] = []
     settlement_targets: List[Dict[str, Any]] = []
@@ -1850,7 +1975,8 @@ def _collect_shared_subscription_interactive(
     print("\nAdd Shared Subscription Participants:")
     while True:
         p_name = _prompt("Participant Name", required=True)
-        p_share = quantize_money(_prompt(f"{p_name}'s Share ({acc.currency})", required=True))
+        p_share = _prompt_money(f"{p_name}'s Share ({acc.currency})", required=True, min_value=ZERO)
+        assert p_share is not None
         total_others = quantize_money(total_others + p_share)
         print(f"Payment status for {p_name}:")
         print("  [1] Unpaid — expecting full reimbursement later")
@@ -1874,9 +2000,13 @@ def _collect_shared_subscription_interactive(
             adv_used = sum((quantize_money(t["amount"]) for t in adv_targets), ZERO)
             rem_owed = quantize_money(p_share - adv_used)
         else:
-            contrib_paid = quantize_money(
-                _prompt(f"Contribution already received from {p_name} ({acc.currency})", "0.00", required=True)
+            contrib_paid = _prompt_money(
+                f"Contribution already received from {p_name} ({acc.currency})",
+                "0.00",
+                required=True,
+                min_value=ZERO,
             )
+            assert contrib_paid is not None
             rem_owed = max(ZERO, quantize_money(p_share - contrib_paid))
         if rem_owed > ZERO:
             obligations_payload.append(
@@ -1910,13 +2040,13 @@ def _collect_refund_branch_interactive(
     items_payload: List[Dict[str, Any]] = []
     if refunded_items:
         for it in refunded_items:
-            r_amt = quantize_money(
-                _prompt(
-                    f"Verified refund amount for {it.item_id} '{it.description}' ({acc.currency})",
-                    default=f"{it.final_price:.2f}",
-                    required=True,
-                )
+            r_amt = _prompt_money(
+                f"Verified refund amount for {it.item_id} '{it.description}' ({acc.currency})",
+                default=f"{it.final_price:.2f}",
+                required=True,
+                min_value=Decimal("0.01"),
             )
+            assert r_amt is not None
             items_payload.append(
                 _make_simple_item(
                     f"Refund for {it.item_id}: {it.description}",
@@ -1928,7 +2058,8 @@ def _collect_refund_branch_interactive(
             )
         verified_total = sum((quantize_money(x["final_price"]) for x in items_payload), ZERO)
     else:
-        r_amt = quantize_money(_prompt(f"Refund Amount ({acc.currency})", required=True))
+        r_amt = _prompt_money(f"Refund Amount ({acc.currency})", required=True, min_value=Decimal("0.01"))
+        assert r_amt is not None
         items_payload = [_make_simple_item(summary_desc, "Refunds", subcat, r_amt)]
         verified_total = r_amt
     return {
@@ -1968,10 +2099,11 @@ def _collect_purchase_branch_interactive(
             required=True,
         ).upper()
         item_currency = purchase_currency
-        rate_in = _prompt(
-            f"Verified Exchange Rate ({acc.currency} per 1 {purchase_currency}, leave blank if unknown)", ""
+        exchange_rate = _prompt_decimal(
+            f"Verified Exchange Rate ({acc.currency} per 1 {purchase_currency}, leave blank if unknown)",
+            "",
+            min_value=Decimal("0.000001"),
         )
-        exchange_rate = to_decimal(rate_in) if rate_in else None
         allocate_fx = True
 
     items_payload: List[Dict[str, Any]] = []
@@ -2018,9 +2150,11 @@ def _collect_purchase_branch_interactive(
         while True:
             desc = _prompt("Product / Item Description (brand & size if known)", required=True)
             cat, sub = _select_category_interactive(catalog)
-            pre = quantize_money(_prompt(f"Pre-tax Item Price ({item_currency})", required=True))
+            pre = _prompt_money(f"Pre-tax Item Price ({item_currency})", required=True)
+            assert pre is not None
             tax_amt, tax_mode = _prompt_tax_status(desc)
-            qty = int(_prompt("Quantity of identical units", "1"))
+            qty = _prompt_int("Quantity of identical units", "1", required=True, min_value=1)
+            assert qty is not None
             final_p = quantize_money(pre + (tax_amt or ZERO))
             item_dict = {
                 "description": desc,
@@ -2042,19 +2176,14 @@ def _collect_purchase_branch_interactive(
     def _ocr_def(key: str) -> str:
         return str(ocr_proposal[key]) if (ocr_proposal and ocr_proposal.get(key) is not None) else ""
 
-    rec_sub_in = _prompt(f"Independent Receipt Subtotal ({item_currency}, leave blank if N/A)", default=_ocr_def("receipt_subtotal"))
-    rec_tax_in = _prompt(f"Independent Receipt Tax Total ({item_currency}, leave blank if N/A)", default=_ocr_def("receipt_tax_total"))
-    rec_tot_in = _prompt(f"Independent Receipt Final Total ({item_currency}, leave blank if N/A)", default=_ocr_def("receipt_final_total"))
-    bank_in = _prompt(
+    rec_sub = _prompt_money(f"Independent Receipt Subtotal ({item_currency}, leave blank if N/A)", default=_ocr_def("receipt_subtotal"))
+    rec_tax = _prompt_money(f"Independent Receipt Tax Total ({item_currency}, leave blank if N/A)", default=_ocr_def("receipt_tax_total"))
+    rec_tot = _prompt_money(f"Independent Receipt Final Total ({item_currency}, leave blank if N/A)", default=_ocr_def("receipt_final_total"))
+    bank_ded = _prompt_money(
         f"Independent Bank Deduction ({acc.currency}, required for FX purchase; blank if N/A/Non-Monetary)",
         default=_ocr_def("bank_deduction"),
         required=is_fx,
     )
-
-    rec_sub = quantize_money(rec_sub_in) if rec_sub_in else None
-    rec_tax = quantize_money(rec_tax_in) if rec_tax_in else None
-    rec_tot = quantize_money(rec_tot_in) if rec_tot_in else None
-    bank_ded = quantize_money(bank_in) if bank_in else None
 
     if is_fx:
         fx_item_sum = sum(
@@ -2064,26 +2193,30 @@ def _collect_purchase_branch_interactive(
         purchase_amount = rec_tot if rec_tot is not None else fx_item_sum
         if rec_tot is None:
             rec_tot = purchase_amount
-        verified_total = bank_ded if bank_ded is not None else quantize_money(
-            _prompt(f"Verified Account Movement ({acc.currency})", required=True)
+        verified_total = bank_ded if bank_ded is not None else _prompt_money(
+            f"Verified Account Movement ({acc.currency})", required=True
         )
+        assert verified_total is not None
     else:
         verified_def = str(bank_ded) if bank_ded is not None else (str(rec_tot) if rec_tot is not None else None)
-        verified_total = quantize_money(
-            _prompt(f"Verified Account Movement ({acc.currency})", default=verified_def, required=True)
+        verified_total = _prompt_money(
+            f"Verified Account Movement ({acc.currency})", default=verified_def, required=True
         )
+        assert verified_total is not None
 
     obligations_payload: List[Dict[str, Any]] = []
     if tx_type == "shared_payment_treat":
         friend = _prompt("Friend's Name (whom you treated)", required=True)
-        t_amt = quantize_money(_prompt(f"Treated Amount ({acc.currency})", default=f"{verified_total:.2f}", required=True))
+        t_amt = _prompt_money(f"Treated Amount ({acc.currency})", default=f"{verified_total:.2f}", required=True, min_value=ZERO)
+        assert t_amt is not None
         obligations_payload.append(
             {"obligation_type": "treat", "counterparty": friend, "currency": acc.currency, "original_amount": str(t_amt), "status": "TREAT"}
         )
     elif tx_type == "shared_payment_i_paid":
         while True:
             friend = _prompt("Friend's Name (who owes reimbursement)", required=True)
-            f_amt = quantize_money(_prompt(f"Verified Amount {friend} Owes ({acc.currency})", required=True))
+            f_amt = _prompt_money(f"Verified Amount {friend} Owes ({acc.currency})", required=True, min_value=Decimal("0.01"))
+            assert f_amt is not None
             obligations_payload.append(
                 {"obligation_type": "receivable_shared", "counterparty": friend, "currency": acc.currency, "original_amount": str(f_amt)}
             )
@@ -2091,7 +2224,8 @@ def _collect_purchase_branch_interactive(
                 break
     elif tx_type == "shared_payment_friend_paid":
         friend = _prompt("Friend's Name (who paid on your behalf)", required=True)
-        f_amt = quantize_money(_prompt(f"Verified Amount You Owe {friend} ({acc.currency})", default=f"{verified_total:.2f}", required=True))
+        f_amt = _prompt_money(f"Verified Amount You Owe {friend} ({acc.currency})", default=f"{verified_total:.2f}", required=True, min_value=Decimal("0.01"))
+        assert f_amt is not None
         obligations_payload.append(
             {"obligation_type": "payable_shared", "counterparty": friend, "currency": acc.currency, "original_amount": str(f_amt)}
         )
@@ -2250,7 +2384,7 @@ def _interactive_record_transaction(
     country = _prompt("Physical Country at Transaction Time", default=country_default, required=True)
     local_tz = _prompt("Local Timezone (e.g. Asia/Kuala_Lumpur, leave blank if unknown)", default=tz_default or "") or None
     derived_off = _derive_utc_offset_from_tz(local_tz, local_dt, local_tm) or off_default
-    utc_off = _prompt("Local UTC Offset (e.g. +08:00, leave blank if unknown)", default=derived_off or "") or None
+    utc_off = _prompt_utc_offset("Local UTC Offset (e.g. +08:00, leave blank if unknown)", default=derived_off or "")
     bank_ts = _prompt("Original Bank Timestamp (leave blank if N/A)", default=ocr_bank_ts or "") or None
     bank_tz = _prompt("Original Bank Timezone (leave blank if N/A)", default=ocr_bank_tz or "") or None
     gps_coords = _prompt("GPS Coordinates (e.g. 3.1390, 101.6869 — leave blank if N/A)", "") or None
@@ -2271,13 +2405,17 @@ def _interactive_record_transaction(
     if latest_bal is not None:
         bal_before = latest_bal
     else:
-        bal_before = quantize_money(
-            _prompt(
+        prior_bal, _ = get_account_prior_year_closing_balance(paths, acc, local_dt.year)
+        if prior_bal is not None:
+            bal_before = prior_bal
+        else:
+            bal_in = _prompt_money(
                 f"Account {acc.display_name} is uninitialized — enter Verified Opening Balance ({acc.currency})",
                 required=True,
             )
-        )
-        opening_bal = bal_before
+            assert bal_in is not None
+            bal_before = bal_in
+            opening_bal = bal_before
 
     cp_acc: Optional[AccountRecord] = None
     cp_amount_val: Optional[Decimal] = None
@@ -2324,19 +2462,20 @@ def _interactive_record_transaction(
             prompt_heading=spec["heading"],
         )
         default_amt = sum((quantize_money(s["amount"]) for s in settlement_targets), ZERO)
-        amt_in = quantize_money(
-            _prompt(
-                f"{spec['amt_label']} ({acc.currency})",
-                default=f"{default_amt:.2f}" if default_amt > ZERO else None,
-                required=True,
-            )
+        amt_in = _prompt_money(
+            f"{spec['amt_label']} ({acc.currency})",
+            default=f"{default_amt:.2f}" if default_amt > ZERO else None,
+            required=True,
+            min_value=Decimal("0.01"),
         )
+        assert amt_in is not None
         items_payload = [_make_simple_item(summary_desc, spec["category"], spec["subcategory"], amt_in)]
         verified_total = amt_in
     elif tx_type in _OBLIGATION_BRANCH_SPECS:
         spec = _OBLIGATION_BRANCH_SPECS[tx_type]
         party = _prompt(spec["party_prompt"], required=True)
-        amt_in = quantize_money(_prompt(f"{spec['amt_label']} ({acc.currency})", required=True))
+        amt_in = _prompt_money(f"{spec['amt_label']} ({acc.currency})", required=True, min_value=Decimal("0.01"))
+        assert amt_in is not None
         items_payload = [
             _make_simple_item(spec["desc_fmt"].format(party=party), spec["category"], spec["subcategory"], amt_in)
         ]
@@ -2617,14 +2756,27 @@ def _interactive_process_raw(
             if g_act == 0:
                 break
             if g_act == 2 and len(plan.groups) >= 2:
-                a = int(_prompt("First group number", required=True)) - 1
-                b = int(_prompt("Second group number to merge into first", required=True)) - 1
-                merge_evidence_groups(plan, a, b)
+                a_in = _prompt_int("First group number", required=True, min_value=1, max_value=len(plan.groups))
+                b_in = _prompt_int("Second group number to merge into first", required=True, min_value=1, max_value=len(plan.groups))
+                assert a_in is not None and b_in is not None
+                if a_in == b_in:
+                    print("Select two distinct group numbers to merge.")
+                    continue
+                merge_evidence_groups(plan, a_in - 1, b_in - 1)
                 continue
             if g_act == 3:
-                gi = int(_prompt("Group number to split", required=True)) - 1
+                gi_in = _prompt_int("Group number to split", required=True, min_value=1, max_value=len(plan.groups))
+                assert gi_in is not None
+                gi = gi_in - 1
+                grp_len = len(plan.groups[gi].candidates)
+                if grp_len < 2:
+                    print("Selected group has fewer than 2 files and cannot be split.")
+                    continue
                 raw_fi = _prompt("File numbers inside group to move to new group (e.g. 2 or 2,3)", required=True)
-                idxs = [int(x.strip()) - 1 for x in raw_fi.split(",") if x.strip().isdigit()]
+                idxs = sorted({int(x.strip()) - 1 for x in raw_fi.split(",") if x.strip().isdigit() and 1 <= int(x.strip()) <= grp_len})
+                if not idxs or len(idxs) >= grp_len:
+                    print(f"Select at least 1 and at most {grp_len - 1} valid file number(s) to split.")
+                    continue
                 new_grp = split_evidence_group(plan, gi, idxs)
                 # Audit Round 2 Section 11: Revert any stale final-looking filenames on split-out files!
                 for c in new_grp.candidates:
@@ -2634,9 +2786,12 @@ def _interactive_process_raw(
                     c.reserved_tx_id = None
                 continue
             if g_act == 4:
-                gi = int(_prompt("Group number", required=True)) - 1
-                fi = int(_prompt("File number to mark unrelated", required=True)) - 1
-                removed = plan.groups[gi].candidates.pop(fi)
+                gi_in = _prompt_int("Group number", required=True, min_value=1, max_value=len(plan.groups))
+                assert gi_in is not None
+                gi = gi_in - 1
+                fi_in = _prompt_int("File number to mark unrelated", required=True, min_value=1, max_value=len(plan.groups[gi].candidates))
+                assert fi_in is not None
+                removed = plan.groups[gi].candidates.pop(fi_in - 1)
                 reverted = _revert_stale_standardized_filename_in_zraw(
                     raw_dir, removed.file_path, removed.original_filename
                 )
@@ -2714,7 +2869,9 @@ def _interactive_process_single_bank_statement(
     chosen_year = insp.covered_years[0]
     if insp.spans_multiple_years:
         print(f"Statement spans multiple years: {insp.covered_years}. Select primary storage year:")
-        chosen_year = int(_prompt("Primary Year", required=True))
+        cy = _prompt_int("Primary Year", required=True, allowed_values=list(insp.covered_years))
+        assert cy is not None
+        chosen_year = cy
 
     if _prompt_yes_no(f"Approve immutable filing into {acc.display_name}/{chosen_year}/Bank Statements/?", default=False):
         res = finalize_bank_statement(paths, registry, insp, primary_year=chosen_year, approved=True)
@@ -2770,6 +2927,13 @@ def _interactive_delayed_evidence_cleanup(paths: ProjectPaths, registry: Account
     print(f"To approve deleting these verified raw file(s) WITHOUT recommitting Tx {tid}, type: DELETE {del_code}")
     conf = input("> ").strip()
     raw_hashes = {f["raw_relative_path"]: f["sha256"] for f in files}
+    ext_backup_override: Optional[str] = None
+    if resolve_external_backup_root(paths, registry) is None:
+        print("\nNOTE: No External Backup Root is configured in Account Registry or environment.")
+        ext_backup_override = _prompt(
+            "Path to mounted external backup copy of Money and Accounting (leave blank to abort deletion)",
+            "",
+        ) or None
     appr = record_owner_deletion_approval(
         paths,
         transaction_id=tid,
@@ -2781,7 +2945,12 @@ def _interactive_delayed_evidence_cleanup(paths: ProjectPaths, registry: Account
         interactive_confirmed=True,
     )
     res = delete_approved_raw_evidence(
-        paths, registry, transaction_id=tid, account_id=aid, approval_id=appr["approval_id"]
+        paths,
+        registry,
+        transaction_id=tid,
+        account_id=aid,
+        approval_id=appr["approval_id"],
+        external_backup_root=ext_backup_override,
     )
     cleanup_proposal_and_approval(paths, approval_id=appr["approval_id"])
     print(f"Deleted verified raw evidence: {res['deleted_raw_files']}")
@@ -3030,12 +3199,13 @@ def prepare_commit_proposal_from_payload(
         working_payload = json.loads(json.dumps(payload))
         explicit_id = bool(str(working_payload.get("transaction_id") or "").strip())
 
-        scan = scan_canonical_workbooks(paths, registry)
-        if scan["errors"] and not explicit_id:
+        scan = scan_canonical_workbooks(paths, registry, use_derived_cache=True)
+        scan_issues = list(scan.get("errors") or []) + list(scan.get("missing_workbooks") or [])
+        if scan_issues and not explicit_id:
             raise CanonicalIntegrityError(
-                f"Incomplete canonical transaction scan ({len(scan['errors'])} unreadable workbook(s)): "
-                + "; ".join(scan["errors"]),
-                errors=scan["errors"],
+                f"Incomplete canonical transaction scan ({len(scan_issues)} missing/unreadable workbook(s)): "
+                + "; ".join(scan_issues),
+                errors=scan_issues,
             )
 
         tx, ev_pairs, cp_tx, settlements, opts = build_transaction_from_payload(
@@ -3283,6 +3453,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             transaction_id=args.tx_id,
             account_id=args.account_id,
             approval_id=args.approval_id,
+            external_backup_root=args.external_backup_root,
         )
         cleanup_proposal_and_approval(paths, approval_id=args.approval_id)
         return res
@@ -3294,7 +3465,11 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         results = []
         for pj in journals:
             jp = paths.resolve_relative(pj["_journal_rel"])
-            results.append(resume_evidence_cleanup(paths, registry, jp))
+            results.append(
+                resume_evidence_cleanup(
+                    paths, registry, jp, external_backup_root=args.external_backup_root
+                )
+            )
         return {"ok": True, "resumed": results}
 
     if cmd == "owner-approve-master-overwrite":
@@ -3320,9 +3495,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         return {"ok": True, "approval": appr}
 
     if cmd == "inspect-statement":
-        src = Path(args.statement_file)
-        if not src.is_absolute():
-            src = paths.resolve_relative(src)
+        src = paths.resolve_relative(args.statement_file)
         insp = inspect_bank_statement(
             paths,
             registry,
@@ -3470,6 +3643,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-retained-raw", action="store_true")
     p.add_argument("--confirm-close-physical-cash", action="store_true")
     p.add_argument("--approve", action="store_true", help="Explicit approval for account management.")
+    p.add_argument(
+        "--external-backup-root",
+        default=None,
+        help="Path to mounted external backup copy required before irreversible raw evidence deletion.",
+    )
     p.add_argument("--json-output", action="store_true")
     return p
 

@@ -5,12 +5,176 @@
     {
       "name": "PP-OCRv5_mobile_det",
       "relative_dir": "PP-OCRv5_mobile_det",
-      "size_mb": 4.72
+      "size_mb": 4.72,
+      "file_count": 15,
+      "total_size_bytes": 4946019,
+      "files": [
+        {
+          "relative_path": ".cache/huggingface/.gitignore",
+          "size_bytes": 1,
+          "sha256": "684888c0ebb17f374298b65ee2807526c066094c701bcc7ebbe1c1095f494fc1"
+        },
+        {
+          "relative_path": ".cache/huggingface/CACHEDIR.TAG",
+          "size_bytes": 195,
+          "sha256": "e8893e2dcb3f4545ef67a0a5b7b769113d38eef1aa61c7c7ba14659b02af955f"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/.gitattributes.metadata",
+          "size_bytes": 104,
+          "sha256": "f21eb002a23a00ffdec9afaf5141cfd83043448f27258cbd53b050f3dd44b434"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/config.json.metadata",
+          "size_bytes": 104,
+          "sha256": "c965388770e7d343948d780c5dfb7f6599028d78b781b8c836a1cb6b306df9cf"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/inference.json.metadata",
+          "size_bytes": 104,
+          "sha256": "265267bafa5648fe245eda6f7c9eaeeeeafb478e912d7697996ea61d07cd080c"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/inference.pdiparams.metadata",
+          "size_bytes": 128,
+          "sha256": "de002644dea20c587d4b2ac5b3133cee4e4a513cdeffd20cafc3cdb4a85e8188"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/inference.yml.metadata",
+          "size_bytes": 104,
+          "sha256": "ea6a1235ba1b4353eb71cc1d011566d4dd5a96887d777777aa17522241e4e9a6"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/README.md.metadata",
+          "size_bytes": 104,
+          "sha256": "2aa62e693d75deb2c052886bfaada8d635dd05a478a19e8c3664637789a01d24"
+        },
+        {
+          "relative_path": ".cache/huggingface/trees/0d63e78e2b680928f6b1747d76a08db6e645efb7.json",
+          "size_bytes": 869,
+          "sha256": "52f183ab0177d44d00b03b1978572d9d4991b13fc7cc9854f3807acfab7d903b"
+        },
+        {
+          "relative_path": ".gitattributes",
+          "size_bytes": 1575,
+          "sha256": "a3a43406012ee8c7b9b38dfab1b11610f33e8245cd864a9a9302d042616a859e"
+        },
+        {
+          "relative_path": "config.json",
+          "size_bytes": 2871,
+          "sha256": "7ac1c33f377ba58561f4b89d3180b6add2b7c5c60a4edac90fa4e0ceccdc6665"
+        },
+        {
+          "relative_path": "inference.json",
+          "size_bytes": 229777,
+          "sha256": "05feef1acb00aa4cd7362b15f7f501fc4f99d7b1fa73c1c871e0c7b1504b0f5c"
+        },
+        {
+          "relative_path": "inference.pdiparams",
+          "size_bytes": 4692937,
+          "sha256": "afa1820cb16c1fd0dad589d0f8b389139061c1ef6d68019685fd07be997dda5b"
+        },
+        {
+          "relative_path": "inference.yml",
+          "size_bytes": 903,
+          "sha256": "98069072e1b6b37d727fd9d9f11725faa46d6ea0de012f2ed26caea011c37699"
+        },
+        {
+          "relative_path": "README.md",
+          "size_bytes": 16243,
+          "sha256": "4cc20ad6d41af86b3ce9885ffb0956e152574a2eb14179aeb07fd2d3956161ca"
+        }
+      ]
     },
     {
       "name": "PP-OCRv5_mobile_rec",
       "relative_dir": "PP-OCRv5_mobile_rec",
-      "size_mb": 16.4
+      "size_mb": 16.4,
+      "file_count": 15,
+      "total_size_bytes": 17196357,
+      "files": [
+        {
+          "relative_path": ".cache/huggingface/.gitignore",
+          "size_bytes": 1,
+          "sha256": "684888c0ebb17f374298b65ee2807526c066094c701bcc7ebbe1c1095f494fc1"
+        },
+        {
+          "relative_path": ".cache/huggingface/CACHEDIR.TAG",
+          "size_bytes": 195,
+          "sha256": "e8893e2dcb3f4545ef67a0a5b7b769113d38eef1aa61c7c7ba14659b02af955f"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/.gitattributes.metadata",
+          "size_bytes": 104,
+          "sha256": "bfc7c32d73f459750c5e41f081659b6793f66b34bef371bd017a69c64d64897f"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/config.json.metadata",
+          "size_bytes": 104,
+          "sha256": "3f73e8dca2789c1ac1ec350c6eb74d2cee9aac0afc0006d0c222bfc43d77c27b"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/inference.json.metadata",
+          "size_bytes": 104,
+          "sha256": "ce021cc75a66dce955adad4840cc8a68658fab6accb5c34e757765ebd822c3ae"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/inference.pdiparams.metadata",
+          "size_bytes": 128,
+          "sha256": "fd21512c4d01af8c237130fc87fe7bdc616e28b69b80edb44e141c399220842c"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/inference.yml.metadata",
+          "size_bytes": 104,
+          "sha256": "29177f6f5669b6355950853e285300d22443ba957816caa80cb9407a82196992"
+        },
+        {
+          "relative_path": ".cache/huggingface/download/README.md.metadata",
+          "size_bytes": 104,
+          "sha256": "e9dcd86ea7e7d1731df0e084dbfd456cd5782619c2dcfffc390de98a9f9f32ad"
+        },
+        {
+          "relative_path": ".cache/huggingface/trees/682f20538d8c086cb2128e5cfac775e6c4904e85.json",
+          "size_bytes": 876,
+          "sha256": "c825c360ed25df063c7b771a78a1253873771ec4d7d878d84b4d1d7614a1f976"
+        },
+        {
+          "relative_path": ".gitattributes",
+          "size_bytes": 1575,
+          "sha256": "a3a43406012ee8c7b9b38dfab1b11610f33e8245cd864a9a9302d042616a859e"
+        },
+        {
+          "relative_path": "config.json",
+          "size_bytes": 352253,
+          "sha256": "6df1587ae056f0b987125fc894b17f62ae3a12644fa2488d108f19377da9c1a8"
+        },
+        {
+          "relative_path": "inference.json",
+          "size_bytes": 217724,
+          "sha256": "24587345250c7332d0fc6f9a44e794d078cdaeb64c302fef906f325619de2569"
+        },
+        {
+          "relative_path": "inference.pdiparams",
+          "size_bytes": 16458665,
+          "sha256": "2460da90875937c94db97eba74ae3d9e5d4c4c57c42f1f41531c09a26bcc771a"
+        },
+        {
+          "relative_path": "inference.yml",
+          "size_bytes": 148345,
+          "sha256": "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e"
+        },
+        {
+          "relative_path": "README.md",
+          "size_bytes": 16075,
+          "sha256": "b02727443cef4904a9ee12accdfaf66fcbada7b93a1a05c40dde7582291ba28c"
+        }
+      ]
     }
-  ]
+  ],
+  "source_provenance": {
+    "upstream_repo": "https://github.com/PaddlePaddle/PaddleOCR",
+    "paddleocr_version": "3.8.0",
+    "upstream_commit": "5cf92330404ea5860077b488557bdce2268e980e",
+    "external_source_archive": "E:\\Source Codes\\PaddleOCR\\PP-OCR"
+  }
 }

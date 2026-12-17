@@ -18,6 +18,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .constants import validate_supported_schema_version
 from .models import EvidenceItem, TransactionRecord
 from .money import quantize_money
 from .numbering import build_transaction_artifact_stem, evidence_sort_key, tx_ids_equivalent
@@ -344,7 +345,13 @@ def _parse_manifest_from_html(content: str, html_path: Path) -> Dict[str, Any]:
     m = MANIFEST_SCRIPT_RE.search(content)
     if not m:
         raise ValueError(f"Evidence manifest missing in HTML proof: {html_path}")
-    return json.loads(m.group(1))
+    manifest = json.loads(m.group(1))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Evidence manifest in HTML proof '{html_path}' must be a JSON object.")
+    validate_supported_schema_version(
+        manifest.get("schema_version"), context=f"HTML proof '{html_path.name}'"
+    )
+    return manifest
 
 
 def _extract_files_from_manifest(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:

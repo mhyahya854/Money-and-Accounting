@@ -94,6 +94,7 @@ cd "Scripts\PaddleOCR Dependencies\Windows Dependencies"
   ```powershell
   .\setup_windows.ps1 -Offline
   ```
+  Offline mode verifies every wheel against `wheels-windows.sha256` and installs exact pinned versions from `requirements-windows.lock.txt` with `--no-index --no-deps`. Pretrained model weights in `Scripts/PaddleOCR Dependencies/Models/` include per-file SHA-256 manifests (`manifest.json`) and provenance pointing to the external PaddleOCR v3.8.0 source archive.
 
 ### CachyOS (Arch Linux) Setup
 
@@ -193,11 +194,11 @@ python Scripts\Transaction.py --command commit --proposal-id <PROPOSAL_ID> --app
 python Scripts\Transaction.py --command retained-evidence
 python Scripts\Transaction.py --command owner-approve-delete --tx-id 01 --account-id A006 --year 2026
 
-# Step 6 (AI or Script): Execute centralized journaled 13-step verified raw-file deletion (rechecks SHA-256 right before unlink)
-python Scripts\Transaction.py --command cleanup-evidence --tx-id 01 --account-id A006 --approval-id <DELETION_APPROVAL_ID>
+# Step 6 (AI or Script): Execute centralized journaled 13-step verified raw-file deletion (verifies external backup copy & rechecks SHA-256 right before unlink)
+python Scripts\Transaction.py --command cleanup-evidence --tx-id 01 --account-id A006 --approval-id <DELETION_APPROVAL_ID> --external-backup-root "E:\Backups\Money and Accounting"
 
 # Resume an interrupted delayed evidence cleanup journal safely and idempotently
-python Scripts\Transaction.py --command resume-cleanup
+python Scripts\Transaction.py --command resume-cleanup --external-backup-root "E:\Backups\Money and Accounting"
 
 # Read-only verification of all canonical Excel records, formulas, JSON consistency, HTML proofs & bank statements
 python Scripts\Transaction.py --command verify
@@ -278,6 +279,19 @@ All tests execute in isolated temporary fixtures and never touch the live uninit
 ```powershell
 "Scripts\PaddleOCR Dependencies\Windows Dependencies\.venv\Scripts\python.exe" -m pytest Scripts\Tests -v
 ```
+
+---
+
+## GitHub Safety & Personal Data Separation
+
+Live financial records (`Account Registry.xlsx`, `Accounts/**` except `.gitkeep`, and `Master Records/**` except `.gitkeep`) are excluded from Git tracking via `.gitignore` and guarded by `.githooks/pre-commit`. Blank templates remain tracked under `Scripts/Templates/` and folder skeletons stay intact via `.gitkeep`. On any fresh clone, enable the tracked pre-commit guard once:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+- **External Backup Recovery Prerequisite**: Before deleting verified raw files from `Z-Raw/`, `cleanup-evidence` requires an independent, hash-verified, extractable copy of the finalized HTML proof outside the local workspace (configured via `External Backup Root` in `Account Registry.xlsx`, `MONEY_ACCOUNTING_EXTERNAL_BACKUP_ROOT`, or `--external-backup-root`).
+- **Long-Term Reservation Partitioning**: Finalized transaction-number reservations in `Account Registry.xlsx` can be archived cleanly by year into `Master Records/<YYYY>/Number Reservations <YYYY>.xlsx` so active worksheet row counts remain bounded over 100+ years without sacrificing global numbering or retired-ID preservation.
 
 ---
 

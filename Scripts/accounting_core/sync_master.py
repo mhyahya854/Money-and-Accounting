@@ -53,8 +53,18 @@ from .json_records import (
 from .locking import ExecutionLock
 from .models import TransactionRecord
 from .numbering import normalize_tx_id, parse_canonical_tx_number
-from .paths import ProjectPaths, format_unreadable_wb_error, iter_account_workbooks
-from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
+from .paths import (
+    ProjectPaths,
+    atomic_replace_file,
+    discover_account_workbooks,
+    format_unreadable_wb_error,
+)
+from .recovery import (
+    TemporaryRollbackSession,
+    assert_no_unresolved_recovery_state,
+    load_derived_index_cache,
+    save_derived_index_cache,
+)
 from .registry import AccountRegistry, CanonicalIntegrityError
 from .transfers import validate_and_consolidate_same_id_legs
 from .travel import _resolve_verified_utc
@@ -69,10 +79,10 @@ _MONTH_NUM = {
     "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
 }
 _CYCLE_DMONY_RE = re.compile(
-    r"\b(0?[1-9]|[12]\d|3[01])\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(20\d{2})\b",
+    r"\b(0?[1-9]|[12]\d|3[01])\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(2[01]\d{2})\b",
     re.IGNORECASE,
 )
-_CYCLE_ISO_RE = re.compile(r"\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b")
+_CYCLE_ISO_RE = re.compile(r"\b(2[01]\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b")
 
 
 def _parse_cycle_start_date(cycle_title: str) -> Optional[date]:
@@ -228,7 +238,8 @@ def synchronize_master_workbook(
         cycle_tx_map: Dict[str, List[TransactionRecord]] = {}
 
         all_occurrences: List[Dict[str, Any]] = []
-        scan_errors: List[str] = []
+        found_wbs, missing_wb_errors = discover_account_workbooks(paths, accounts)
+        scan_errors: List[str] = list(missing_wb_errors)
         year_validation_errors: List[str] = []
         year_parsed: List[Tuple[Any, Path, List[TransactionRecord]]] = []
 
@@ -236,6 +247,8 @@ def synchronize_master_workbook(
         pre_empty = (_pre_scan or {}).get("empty_wb_shas") or {}
         pre_by_path = (_pre_scan or {}).get("wb_by_path") or {}
         pre_occs_by_wb = (_pre_scan or {}).get("occurrences_by_wb") or {}
+        derived_cache = load_derived_index_cache(paths)
+        cache_dirty = False
 
         def _record_year_wb(acc_obj, ev_dir_path: Path, wb_p: Path, txs_list, f_validation, s_validation) -> None:
             if not f_validation.ok:
@@ -248,7 +261,7 @@ def synchronize_master_workbook(
                 )
             year_parsed.append((acc_obj, ev_dir_path, txs_list))
 
-        for acc, wb_year, y_dir, wb_path in iter_account_workbooks(paths, accounts):
+        for acc, wb_year, y_dir, wb_path in found_wbs:
             wb_rel = paths.to_relative_posix(wb_path)
             wb_key = wb_path.resolve()
 
@@ -280,7 +293,19 @@ def synchronize_master_workbook(
 
             if wb_year != year:
                 try:
-                    all_occurrences.extend(registry.scan_workbook_occurrences(acc, wb_year, wb_path))
+                    wb_sha = sha256_file(wb_path)
+                    c_entry = (derived_cache.get("workbooks") or {}).get(wb_rel)
+                    if isinstance(c_entry, dict) and c_entry.get("sha256") == wb_sha and "occurrences" in c_entry:
+                        all_occurrences.extend(c_entry["occurrences"])
+                    else:
+                        occs_yr = registry.scan_workbook_occurrences(acc, wb_year, wb_path)
+                        all_occurrences.extend(occs_yr)
+                        derived_cache.setdefault("workbooks", {})[wb_rel] = {
+                            **(c_entry if isinstance(c_entry, dict) else {}),
+                            "sha256": wb_sha,
+                            "occurrences": occs_yr,
+                        }
+                        cache_dirty = True
                 except Exception as exc:
                     scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
                 continue
@@ -315,6 +340,9 @@ def synchronize_master_workbook(
             for tx in excel_txs:
                 all_occurrences.append(tx_record_to_canonical_occurrence(tx, acc, wb_year, wb_rel))
             _record_year_wb(acc, y_dir / "Transaction Evidence", wb_path, excel_txs, f_res, sem_res)
+
+        if cache_dirty:
+            save_derived_index_cache(paths, derived_cache)
 
         if scan_errors:
             raise CanonicalIntegrityError(
@@ -485,9 +513,8 @@ def synchronize_master_workbook(
                 if on_sync_step is not None:
                     on_sync_step("BEFORE_MASTER_PUBLISH")
 
-                # 2. Publish validated staged Master atomically
-                master_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(str(staged_master), str(master_path))
+                # 2. Publish validated staged Master atomically (with POSIX dir fsync)
+                atomic_replace_file(staged_master, master_path)
                 new_hash = sha256_file(master_path)
                 if on_sync_step is not None:
                     on_sync_step("AFTER_MASTER_PUBLISH")

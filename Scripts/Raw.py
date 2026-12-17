@@ -543,11 +543,6 @@ def process_raw_folders(
 
     from accounting_core.recovery import scan_canonical_workbooks
 
-    canonical_scan = scan_canonical_workbooks(paths, registry)
-    committed_hashes = collect_existing_evidence_hashes(
-        paths, registry, _pre_scanned_workbooks=canonical_scan
-    )
-
     summary: Dict[str, Any] = {
         "ok": True,
         "os_detected": detect_os_family(),
@@ -572,6 +567,18 @@ def process_raw_folders(
             assert_no_unresolved_recovery_state(
                 paths, operation="Raw.py evidence triage and transaction number reservation"
             )
+        canonical_scan = scan_canonical_workbooks(paths, registry, use_derived_cache=True)
+        scan_issues = list(canonical_scan.get("errors") or []) + list(
+            canonical_scan.get("missing_workbooks") or []
+        )
+        if scan_issues:
+            for issue in scan_issues:
+                summary["errors"].append({"account_id": None, "filename": None, "error": issue})
+            summary["ok"] = False
+            return summary
+        committed_hashes = collect_existing_evidence_hashes(
+            paths, registry, _pre_scanned_workbooks=canonical_scan
+        )
         for acc in accounts:
             raw_dir = paths.account_raw_dir(acc.relative_folder)
             if not raw_dir.exists():

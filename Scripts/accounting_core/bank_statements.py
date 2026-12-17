@@ -15,17 +15,17 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .constants import SUPPORTED_RAW_EXTENSIONS
+from .excel_engine import create_blank_account_workbook
 from .html_proof import sha256_file
 from .locking import ExecutionLock
 from .ocr_engine import OCRRawResult, parse_evidence_text
-from .paths import ProjectPaths, atomic_write_json
+from .paths import ProjectPaths, atomic_copy_file, atomic_write_json
 from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
 from .registry import AccountRegistry, CanonicalIntegrityError
 
@@ -327,6 +327,9 @@ def finalize_bank_statement(
         acc_dir = paths.account_folder(acc.relative_folder)
         reg_path = acc_dir / STATEMENT_REGISTRY_FILENAME
         stmt_reg = _load_statement_registry(acc_dir)
+        year_wb_path = paths.account_workbook(acc.relative_folder, chosen_year)
+        year_ev_dir = paths.account_evidence_dir(acc.relative_folder, chosen_year)
+        needs_year_wb = not year_wb_path.exists()
 
         session = TemporaryRollbackSession(
             paths,
@@ -344,12 +347,24 @@ def finalize_bank_statement(
             }
         )
         try:
+            session.snapshot_existing_file(paths.account_registry)
             session.snapshot_existing_file(reg_path)
             session.register_planned_created_file(dest_path)
+            if needs_year_wb:
+                session.register_planned_created_file(year_wb_path)
             session.update_stage("STAGED")
 
-            # Copy first -> verify SHA-256 -> register -> remove raw source cleanly
-            shutil.copy2(inspection.source_path, dest_path)
+            if needs_year_wb:
+                year_ev_dir.mkdir(parents=True, exist_ok=True)
+                create_blank_account_workbook(
+                    year_wb_path,
+                    year=chosen_year,
+                    account_display=acc.display_name,
+                    currency=acc.currency,
+                )
+
+            # Atomic copy -> verify SHA-256 -> register -> record registry SHA baseline -> remove raw source
+            atomic_copy_file(inspection.source_path, dest_path)
             final_sha = sha256_file(dest_path)
             if final_sha != inspection.sha256:
                 raise RuntimeError("SHA-256 verification failed after copying bank statement.")
@@ -372,6 +387,7 @@ def finalize_bank_statement(
             }
             stmt_reg["statements"].append(entry)
             _save_statement_registry(acc_dir, stmt_reg)
+            registry.set_statement_registry_hash(acc.account_id, sha256_file(reg_path))
             session.update_stage("DELETING_RAW")
 
             # Delete source from Z-Raw only after immutable destination + registry verified
@@ -390,23 +406,81 @@ def finalize_bank_statement(
 def verify_finalized_bank_statements(
     paths: ProjectPaths, registry: AccountRegistry
 ) -> Dict[str, Any]:
-    """Read-only immutability verification of all finalized bank statements across all accounts."""
+    """Read-only immutability and completeness verification of finalized bank statements across all accounts.
+
+    Detects missing statement registries (when previously recorded in Account Registry OR when
+    unregistered statement files exist on disk), tampered registries, missing finalized files,
+    modified finalized files, and unexpected files in `Bank Statements/`.
+    """
     errors: List[str] = []
     checked = 0
+    try:
+        recorded_reg_hashes = registry.get_statement_registry_hashes()
+    except CanonicalIntegrityError as exc:
+        errors.append(str(exc))
+        recorded_reg_hashes = {}
+
     for acc in registry.list_accounts(include_closed=True):
-        acc_dir = paths.account_folder(acc.relative_folder)
+        try:
+            acc_dir = paths.account_folder(acc.relative_folder)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+
+        reg_path = acc_dir / STATEMENT_REGISTRY_FILENAME
+        expected_reg_sha = recorded_reg_hashes.get(acc.account_id)
+
+        # Discover all non-hidden statement files currently on disk under <Account>/<YYYY>/Bank Statements/
+        disk_files: Dict[Path, str] = {}
+        if acc_dir.exists():
+            for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
+                bs_dir = y_dir / "Bank Statements"
+                if bs_dir.exists():
+                    for fp in sorted(bs_dir.iterdir()):
+                        if fp.is_file() and not fp.name.startswith("."):
+                            disk_files[fp.resolve()] = paths.to_relative_posix(fp)
+
+        if not reg_path.exists():
+            if expected_reg_sha:
+                errors.append(
+                    f"Missing bank statement registry '{paths.to_relative_posix(reg_path)}' for "
+                    f"{acc.account_id} ({acc.display_name}): previously recorded baseline SHA-256 "
+                    f"{expected_reg_sha[:12]}... exists in Account Registry."
+                )
+            for disk_rel in sorted(disk_files.values()):
+                errors.append(
+                    f"Unregistered bank statement file '{disk_rel}' found on disk while "
+                    f"'{STATEMENT_REGISTRY_FILENAME}' is missing for {acc.account_id} ({acc.display_name})."
+                )
+            continue
+
+        actual_reg_sha = sha256_file(reg_path)
+        if expected_reg_sha and actual_reg_sha != expected_reg_sha:
+            errors.append(
+                f"IMMUTABILITY VIOLATION: Bank statement registry '{paths.to_relative_posix(reg_path)}' "
+                f"for {acc.account_id} ({acc.display_name}) does not match Account Registry baseline "
+                f"(expected {expected_reg_sha[:12]}..., actual {actual_reg_sha[:12]}...)."
+            )
+
         try:
             stmt_reg = _load_statement_registry(acc_dir)
         except CanonicalIntegrityError as exc:
             errors.append(str(exc))
             continue
+
+        accounted_disk_paths: set[Path] = set()
         for rec in stmt_reg["statements"]:
             checked += 1
             rel = rec.get("relative_path")
             if not rel:
                 errors.append(f"Bank statement entry missing relative_path for {acc.account_id}")
                 continue
-            abs_p = paths.resolve_relative(rel)
+            try:
+                abs_p = paths.resolve_relative(rel)
+            except ValueError as exc:
+                errors.append(f"Invalid bank statement path '{rel}' for {acc.account_id}: {exc}")
+                continue
+            accounted_disk_paths.add(abs_p.resolve())
             if not abs_p.exists():
                 errors.append(f"Finalized bank statement missing: {rel}")
                 continue
@@ -416,4 +490,12 @@ def verify_finalized_bank_statements(
                     f"IMMUTABILITY VIOLATION: Finalized bank statement '{rel}' was modified! "
                     f"(expected {rec.get('sha256', '')[:12]}..., actual {actual_sha[:12]}...)"
                 )
+
+        for abs_disk, disk_rel in sorted(disk_files.items(), key=lambda item: item[1]):
+            if abs_disk not in accounted_disk_paths:
+                errors.append(
+                    f"Unregistered/unexpected file '{disk_rel}' found in Bank Statements directory "
+                    f"for {acc.account_id} ({acc.display_name})."
+                )
+
     return {"ok": len(errors) == 0, "statements_verified": checked, "errors": errors}

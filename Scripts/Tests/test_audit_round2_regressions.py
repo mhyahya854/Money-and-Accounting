@@ -1572,6 +1572,11 @@ def test_r2_s06_journaled_delayed_cleanup_power_loss_tamper_and_missing_json(san
     html_rel = res["html_proof"]
     html_path = paths.resolve_relative(html_rel)
     html_sha_before = sha256_file(html_path)
+    ext_backup = paths.root.parent / f"{paths.root.name}_ext_backup"
+    ext_html = ext_backup / html_rel
+    ext_html.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(html_path, ext_html)
+    reg.set_state("External Backup Root", str(ext_backup))
     wb_sha_before = sha256_file(paths.account_workbook("Accounts/Maybank", 2026))
     raw_hashes = {paths.to_relative_posix(p): sha256_file(p) for p in (f1, f2, f3)}
 

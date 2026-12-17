@@ -36,17 +36,49 @@ class TravelLocationHint:
 
 
 def _parse_offset(offset_str: str) -> Optional[timezone]:
+    """Parse an explicit UTC offset in valid real-world range [-12:00, +14:00], or return None."""
     text = offset_str.strip().upper()
     if text in ("Z", "UTC", "GMT"):
         return timezone.utc
     if len(text) in (5, 6) and text[0] in ("+", "-"):
         sign = 1 if text[0] == "+" else -1
-        digits = text[1:].replace(":", "")
-        if len(digits) == 4 and digits.isdigit():
-            hh = int(digits[:2])
-            mm = int(digits[2:])
-            return timezone(sign * timedelta(hours=hh, minutes=mm))
+        body = text[1:]
+        if len(body) == 5:
+            if body[2] != ":":
+                return None
+            hh_s, mm_s = body[:2], body[3:]
+        elif len(body) == 4:
+            hh_s, mm_s = body[:2], body[2:]
+        else:
+            return None
+        if not (hh_s.isdigit() and mm_s.isdigit()):
+            return None
+        hh = int(hh_s)
+        mm = int(mm_s)
+        if mm > 59:
+            return None
+        total_minutes = sign * (hh * 60 + mm)
+        if total_minutes < -12 * 60 or total_minutes > 14 * 60:
+            return None
+        return timezone(timedelta(minutes=total_minutes))
     return None
+
+
+def validate_utc_offset(offset_str: Optional[str]) -> Optional[str]:
+    """Validate and normalize an optional UTC offset string (`+HH:MM`/`-HH:MM`), raising ValueError if invalid."""
+    if offset_str is None or not str(offset_str).strip():
+        return None
+    tz = _parse_offset(str(offset_str))
+    if tz is None:
+        raise ValueError(
+            f"Invalid UTC offset {offset_str!r}. Expected format '+HH:MM' or '-HH:MM' within [-12:00, +14:00]."
+        )
+    off = tz.utcoffset(None)
+    assert off is not None
+    total_mins = int(off.total_seconds() // 60)
+    sign = "+" if total_mins >= 0 else "-"
+    abs_mins = abs(total_mins)
+    return f"{sign}{abs_mins // 60:02d}:{abs_mins % 60:02d}"
 
 
 def _parse_iso_aware_to_utc(ts: Optional[str]) -> Optional[datetime]:

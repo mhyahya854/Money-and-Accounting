@@ -24,17 +24,19 @@ import shutil
 import tempfile
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import openpyxl
 
 from .approvals import mark_approval_consumed
-from .constants import TRANSFER_TRANSACTION_TYPES
+from .constants import CLOSED_OBLIGATION_STATUSES, TRANSFER_TRANSACTION_TYPES
 from .excel_engine import (
     collect_workbook_proof_hyperlinks,
     parse_canonical_workbook,
     parse_master_workbook,
+    resolve_cycle_sheet_name,
     sanitize_sheet_title,
     tx_record_to_canonical_occurrence,
     verify_transaction_math,
@@ -55,12 +57,18 @@ from .json_records import (
 from .locking import ConcurrencyLockError, ExecutionLock
 from .models import AccountRecord, TransactionRecord
 from .money import quantize_money
-from .numbering import normalize_tx_id, parse_canonical_tx_number, tx_ids_equivalent
+from .numbering import (
+    is_retired_reservation_status,
+    normalize_tx_id,
+    parse_canonical_tx_number,
+    tx_ids_equivalent,
+)
 from .paths import (
     ProjectPaths,
+    atomic_copy_file,
     atomic_write_json,
+    discover_account_workbooks,
     format_unreadable_wb_error,
-    iter_account_workbooks,
 )
 from .registry import AccountRegistry, CanonicalIntegrityError
 from .transfers import validate_and_consolidate_same_id_legs
@@ -93,22 +101,42 @@ CHECKPOINT_STAGES = [
 ]
 
 
-def _atomic_copy_file(src: Path, dst: Path) -> None:
-    """Copy `src` to `dst` atomically via sibling temp file + fsync + `os.replace()`."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".restore_{dst.name}_", suffix=".tmp", dir=str(dst.parent)
-    )
-    tmp_path = Path(tmp_name)
+_atomic_copy_file = atomic_copy_file
+
+_DERIVED_CACHE_FILENAME = ".canonical_index_cache.json"
+_DERIVED_CACHE_VERSION = 1
+
+
+def load_derived_index_cache(paths: ProjectPaths) -> Dict[str, Any]:
+    """Load rebuildable, non-authoritative derived scan cache from `Scripts/Z-Temporary/`.
+
+    Never relied upon by read-only integrity audits or recovery; silently ignored if missing/corrupt.
+    """
+    cache_path = paths.temporary_dir / _DERIVED_CACHE_FILENAME
+    if not cache_path.exists():
+        return {"version": _DERIVED_CACHE_VERSION, "workbooks": {}, "html_proofs": {}}
     try:
-        with src.open("rb") as f_in, os.fdopen(fd, "wb") as f_out:
-            shutil.copyfileobj(f_in, f_out, length=65536)
-            f_out.flush()
-            os.fsync(f_out.fileno())
-        os.replace(str(tmp_path), str(dst))
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if (
+            isinstance(data, dict)
+            and data.get("version") == _DERIVED_CACHE_VERSION
+            and isinstance(data.get("workbooks"), dict)
+            and isinstance(data.get("html_proofs"), dict)
+        ):
+            return data
     except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        pass
+    return {"version": _DERIVED_CACHE_VERSION, "workbooks": {}, "html_proofs": {}}
+
+
+def save_derived_index_cache(paths: ProjectPaths, cache: Dict[str, Any]) -> None:
+    """Persist rebuildable derived index cache atomically (best-effort; never fatal if read-only)."""
+    try:
+        paths.temporary_dir.mkdir(parents=True, exist_ok=True)
+        cache["version"] = _DERIVED_CACHE_VERSION
+        atomic_write_json(paths.temporary_dir / _DERIVED_CACHE_FILENAME, cache)
+    except OSError:
+        pass
 
 
 class TemporaryRollbackSession:
@@ -250,8 +278,7 @@ class TemporaryRollbackSession:
 
 
 def _resolve_checkpoint_path(paths: ProjectPaths, entry_rel_or_abs: str) -> Path:
-    p = Path(entry_rel_or_abs)
-    return p if p.is_absolute() else paths.resolve_relative(entry_rel_or_abs)
+    return paths.resolve_relative(entry_rel_or_abs)
 
 
 def _has_any_deleted_raw_evidence(paths: ProjectPaths, data: Dict[str, Any]) -> bool:
@@ -303,7 +330,11 @@ def _verify_post_rollback_state(
     errors: List[str] = []
     for entry in snapshots:
         t_key = entry.get("target_rel") or entry.get("target")
-        target = _resolve_checkpoint_path(paths, t_key)
+        try:
+            target = _resolve_checkpoint_path(paths, t_key)
+        except Exception as exc:
+            errors.append(f"Post-rollback verification failed: unsafe path ({t_key}): {exc}")
+            continue
         if entry.get("existed"):
             if not target.exists():
                 errors.append(f"Post-rollback verification failed: restored file missing ({t_key})")
@@ -318,12 +349,23 @@ def _verify_post_rollback_state(
                 f"Post-rollback verification failed: newly created file still exists ({t_key})"
             )
     for cp_rel in all_created:
-        if cp_rel not in existed_targets and _resolve_checkpoint_path(paths, cp_rel).exists():
-            errors.append(
-                f"Post-rollback verification failed: created artifact still exists ({cp_rel})"
-            )
+        if cp_rel not in existed_targets:
+            try:
+                p_chk = _resolve_checkpoint_path(paths, cp_rel)
+            except Exception as exc:
+                errors.append(f"Post-rollback verification failed: unsafe created path ({cp_rel}): {exc}")
+                continue
+            if p_chk.exists():
+                errors.append(
+                    f"Post-rollback verification failed: created artifact still exists ({cp_rel})"
+                )
     for dir_rel in planned_created_dirs:
-        if _resolve_checkpoint_path(paths, dir_rel).exists():
+        try:
+            d_chk = _resolve_checkpoint_path(paths, dir_rel)
+        except Exception as exc:
+            errors.append(f"Post-rollback verification failed: unsafe dir path ({dir_rel}): {exc}")
+            continue
+        if d_chk.exists():
             errors.append(
                 f"Post-rollback verification failed: created directory still exists ({dir_rel})"
             )
@@ -391,8 +433,8 @@ def rollback_from_checkpoint(
     for entry in reversed(snapshots):
         t_key = entry.get("target_rel") or entry.get("target")
         b_key = entry.get("backup_rel") or entry.get("backup")
-        target = _resolve_checkpoint_path(paths, t_key)
         try:
+            target = _resolve_checkpoint_path(paths, t_key)
             if on_restore_step is not None:
                 on_restore_step(f"BEFORE_RESTORE:{t_key}")
             if entry.get("existed"):
@@ -430,8 +472,8 @@ def rollback_from_checkpoint(
         for cp_rel in reversed(all_created):
             if cp_rel in existed_targets:
                 continue
-            p = _resolve_checkpoint_path(paths, cp_rel)
             try:
+                p = _resolve_checkpoint_path(paths, cp_rel)
                 if on_restore_step is not None:
                     on_restore_step(f"BEFORE_REMOVE_CREATED:{cp_rel}")
                 if p.exists():
@@ -448,8 +490,8 @@ def rollback_from_checkpoint(
     planned_created_dirs = list(dict.fromkeys(list(data.get("planned_created_dirs") or [])))
     if not errors and planned_created_dirs:
         for dir_rel in sorted(planned_created_dirs, key=lambda s: len(Path(s).parts), reverse=True):
-            d_path = _resolve_checkpoint_path(paths, dir_rel)
             try:
+                d_path = _resolve_checkpoint_path(paths, dir_rel)
                 if on_restore_step is not None:
                     on_restore_step(f"BEFORE_REMOVE_DIR:{dir_rel}")
                 if d_path.exists():
@@ -516,14 +558,16 @@ def scan_canonical_workbooks(
     unchanged_scan: Optional[Dict[str, Any]] = None,
     verify_tx_id: Optional[str] = None,
     skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
+    use_derived_cache: bool = False,
+    active_year: Optional[int] = None,
+    ignore_missing_year_dirs: Optional[set[Path]] = None,
 ) -> Dict[str, Any]:
     """Single-pass read-only scan of ALL canonical account workbooks across all accounts and years.
 
-    Shared across preview, commit pre-checks, obligations, duplicate checks, Master sync, and
-    verification so one locked operation parses each unchanged canonical workbook at most ONCE.
-    When `unchanged_scan` is supplied, workbooks whose disk SHA-256 still matches (and which do
-    not hold `verify_tx_id`) are reused without re-opening. When `verify_tx_id` is supplied, any
-    workbook containing that ID runs full formula/semantic/hyperlink verification in the same open.
+    When `use_derived_cache=True` (used strictly for routine transaction processing, NEVER for
+    read-only audits or recovery), unchanged historical workbooks from unaffected prior years
+    that carry no open obligations reuse their SHA-256-verified derived summary without re-opening
+    via OpenPyXL.
     """
     accounts = registry.list_accounts(include_closed=True)
     workbooks: List[Dict[str, Any]] = []
@@ -535,7 +579,10 @@ def scan_canonical_workbooks(
     empty_wb_shas: Dict[Path, str] = {}
     latest_balances: Dict[Path, Dict[str, Any]] = {}
     wb_verified: Dict[Path, Dict[str, Any]] = {}
-    unreadable_errors: List[str] = []
+    found_wbs, missing_wb_errors = discover_account_workbooks(
+        paths, accounts, ignore_missing_year_dirs=ignore_missing_year_dirs
+    )
+    unreadable_errors: List[str] = list(missing_wb_errors)
     formula_errors: List[str] = []
 
     unch_shas = (unchanged_scan or {}).get("wb_shas") or {}
@@ -544,11 +591,16 @@ def scan_canonical_workbooks(
     unch_occs = (unchanged_scan or {}).get("occurrences_by_wb") or {}
     unch_lbs = (unchanged_scan or {}).get("latest_balances") or {}
 
-    for acc, year_num, y_dir, wb_path in iter_account_workbooks(paths, accounts):
+    derived_cache: Optional[Dict[str, Any]] = load_derived_index_cache(paths) if use_derived_cache else None
+    cache_dirty = False
+    cache_hits = 0
+
+    for acc, year_num, y_dir, wb_path in found_wbs:
         ev_dir = y_dir / "Transaction Evidence"
         wb_rel = paths.to_relative_posix(wb_path)
         wb_key = wb_path.resolve()
         sem_res: Optional[Dict[str, Any]] = None
+        cached_summary: Optional[Dict[str, Any]] = None
         try:
             wb_sha = sha256_file(wb_path)
         except Exception as exc:
@@ -568,6 +620,24 @@ def scan_canonical_workbooks(
                 ):
                     reused_entry = cand
 
+        # Optional rebuildable cache hit ONLY for unaffected historical years with no open obligations
+        if (
+            reused_entry is None
+            and derived_cache is not None
+            and verify_tx_id is None
+            and validate_semantics_for_year != year_num
+            and (active_year is None or year_num < active_year)
+        ):
+            c_rec = (derived_cache.get("workbooks") or {}).get(wb_rel)
+            if (
+                isinstance(c_rec, dict)
+                and c_rec.get("sha256") == wb_sha
+                and c_rec.get("formula_ok") is True
+                and not c_rec.get("has_open_obligations", True)
+            ):
+                cached_summary = c_rec
+                cache_hits += 1
+
         if reused_entry is not None:
             txs = reused_entry["txs"]
             formula_res = reused_entry["formula_res"]
@@ -575,6 +645,24 @@ def scan_canonical_workbooks(
             if wb_key in unch_lbs:
                 latest_balances[wb_key] = unch_lbs[wb_key]
             wb_occs = unch_occs.get(wb_key, [])
+        elif cached_summary is not None:
+            txs = []
+            formula_res = FormulaValidationResult(
+                ok=True, formula_count=int(cached_summary.get("formula_count") or 0)
+            )
+            if cached_summary.get("is_empty"):
+                empty_wb_shas[wb_key] = wb_sha
+            lb_raw = cached_summary.get("latest_balances")
+            if isinstance(lb_raw, dict):
+                latest_balances[wb_key] = {
+                    "sheets": list(lb_raw.get("sheets") or []),
+                    "by_cycle": dict(lb_raw.get("by_cycle") or {}),
+                    "by_sheet": {
+                        sn: (quantize_money(pair[0]) if pair[0] is not None else None, int(pair[1]))
+                        for sn, pair in (lb_raw.get("by_sheet") or {}).items()
+                    },
+                }
+            wb_occs = list(cached_summary.get("occurrences") or [])
         else:
             try:
                 has_content = workbook_has_content_or_formulas(wb_path)
@@ -582,13 +670,14 @@ def scan_canonical_workbooks(
                     txs = []
                     formula_res = FormulaValidationResult(ok=True, formula_count=0)
                     empty_wb_shas[wb_key] = wb_sha
+                    lb_info: Dict[str, Any] = {}
                 else:
                     wb = openpyxl.load_workbook(wb_path, data_only=False)
                     try:
                         ev = WorkbookFormulaEvaluator(wb)
                         formula_res = ev.evaluate_all()
                         preloaded = (wb, ev, formula_res)
-                        lb_info: Dict[str, Any] = {}
+                        lb_info = {}
                         txs, _ = parse_canonical_workbook(
                             wb_path,
                             acc,
@@ -607,6 +696,11 @@ def scan_canonical_workbooks(
                             skip_lo = bool(
                                 skip_libreoffice_shas and (wb_key, wb_sha) in skip_libreoffice_shas
                             )
+                            cycle_to_sheet = {
+                                str(wb[sn]["B2"].value or "").strip(): sn
+                                for sn in wb.sheetnames
+                                if str(wb[sn]["B2"].value or "").strip()
+                            }
                             wb_verified[wb_key] = {
                                 "eval_res": formula_res,
                                 "formula_res": validate_workbook_formulas(
@@ -620,6 +714,7 @@ def scan_canonical_workbooks(
                                     wb_path, is_master=False, _preloaded=preloaded
                                 ),
                                 "proof_links": collect_workbook_proof_hyperlinks(wb),
+                                "cycle_to_sheet": cycle_to_sheet,
                                 "txs": txs,
                             }
                     finally:
@@ -628,6 +723,52 @@ def scan_canonical_workbooks(
                 unreadable_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
                 continue
             wb_occs = [tx_record_to_canonical_occurrence(tx, acc, year_num, wb_rel) for tx in txs]
+
+            if derived_cache is not None and formula_res.ok:
+                has_open_ob = any(
+                    ob.status not in CLOSED_OBLIGATION_STATUSES
+                    for t in txs
+                    for ob in t.obligations
+                )
+                ser_lb = None
+                if lb_info:
+                    ser_lb = {
+                        "sheets": list(lb_info.get("sheets") or []),
+                        "by_cycle": dict(lb_info.get("by_cycle") or {}),
+                        "by_sheet": {
+                            sn: [str(pair[0]) if pair[0] is not None else None, int(pair[1])]
+                            for sn, pair in (lb_info.get("by_sheet") or {}).items()
+                        },
+                    }
+                latest_tx_meta = None
+                if txs:
+                    lt = txs[-1]
+                    latest_tx_meta = {
+                        "transaction_id": lt.transaction_id,
+                        "local_date": lt.local_date.isoformat(),
+                        "local_time": lt.local_time.strftime("%H:%M:%S"),
+                        "local_timezone": lt.local_timezone,
+                        "utc_offset": lt.utc_offset,
+                        "income_cycle": lt.income_cycle,
+                        "balance_before": str(quantize_money(lt.balance_before)),
+                        "balance_after": str(quantize_money(lt.balance_after)),
+                    }
+                derived_cache.setdefault("workbooks", {})[wb_rel] = {
+                    "sha256": wb_sha,
+                    "is_empty": not has_content,
+                    "formula_ok": True,
+                    "formula_count": formula_res.formula_count,
+                    "has_open_obligations": has_open_ob,
+                    "occurrences": wb_occs,
+                    "latest_balances": ser_lb,
+                    "latest_tx": latest_tx_meta,
+                    "html_proof_refs": [
+                        [t.transaction_id, t.html_proof_relative_path]
+                        for t in txs
+                        if t.html_proof_relative_path
+                    ],
+                }
+                cache_dirty = True
 
         wb_shas[wb_key] = wb_sha
         if not formula_res.ok:
@@ -642,6 +783,7 @@ def scan_canonical_workbooks(
             "workbook_rel": wb_rel,
             "evidence_dir": ev_dir,
             "txs": txs,
+            "cached_summary": cached_summary,
             "formula_res": formula_res,
             "sem_res": sem_res,
             "wb_sha": wb_sha,
@@ -651,6 +793,9 @@ def scan_canonical_workbooks(
         by_account.setdefault(acc.account_id, []).append(entry)
         occurrences_by_wb[wb_key] = wb_occs
         occurrences.extend(wb_occs)
+
+    if derived_cache is not None and cache_dirty:
+        save_derived_index_cache(paths, derived_cache)
 
     return {
         "accounts": accounts,
@@ -664,17 +809,24 @@ def scan_canonical_workbooks(
         "latest_balances": latest_balances,
         "wb_verified": wb_verified,
         "errors": unreadable_errors,
+        "missing_workbooks": missing_wb_errors,
         "formula_errors": formula_errors,
+        "cache_hits": cache_hits,
     }
 
 
 def scan_all_committed_transactions_detailed(
-    paths: ProjectPaths, registry: AccountRegistry
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    *,
+    ignore_missing_year_dirs: Optional[set[Path]] = None,
 ) -> Tuple[Dict[str, List[Dict[str, Any]]], List[str]]:
     """Discover ALL committed transactions DIRECTLY from canonical account Excel workbooks (read-only),
     recording EVERY unreadable/corrupted canonical workbook instead of silently skipping it.
     """
-    scan = scan_canonical_workbooks(paths, registry)
+    scan = scan_canonical_workbooks(
+        paths, registry, ignore_missing_year_dirs=ignore_missing_year_dirs
+    )
     found: Dict[str, List[Dict[str, Any]]] = {}
     scan_errors: List[str] = list(scan["errors"]) + list(scan["formula_errors"])
     for wb_entry in scan["workbooks"]:
@@ -724,7 +876,7 @@ def _compare_expected_vs_master_record(
     diffs: List[str] = []
     exp_bal_after = f"{quantize_money(expected.balance_after):.2f}"
     header_checks = [
-        ("sheet", sanitize_sheet_title(expected.income_cycle), master_rec["sheet_name"]),
+        ("income_cycle", expected.income_cycle.strip(), (master_rec.get("income_cycle") or master_rec["sheet_name"]).strip()),
         ("account_display", expected.account_display_name, master_rec["account_display_name"]),
         ("currency", expected.currency.upper(), (master_rec["currency"] or "").upper()),
         ("flow_direction", expected.flow_direction, master_rec["flow_direction"]),
@@ -822,6 +974,29 @@ def _verify_single_account_wb(
             wb_path, is_master=False, _preloaded=preloaded
         )
         proof_links = collect_workbook_proof_hyperlinks(wb)
+        cycle_to_sheet = {
+            str(wb[sn]["B2"].value or "").strip(): sn
+            for sn in wb.sheetnames
+            if str(wb[sn]["B2"].value or "").strip()
+        }
+        opening_closing: Tuple[Optional[Decimal], Optional[Decimal]] = (None, None)
+        first_open: Optional[Decimal] = None
+        last_close: Optional[Decimal] = None
+        for sn in wb.sheetnames:
+            ws = wb[sn]
+            h4_v = ev.get_cell_value(sn, "H4")
+            if first_open is None and h4_v is not None:
+                first_open = quantize_money(h4_v)
+            blks = []
+            from .excel_engine import find_transaction_blocks
+            blks = find_transaction_blocks(ws)
+            if blks:
+                v_last = ev.get_cell_value(sn, f"H{blks[-1]['bal_after_row']}")
+                if v_last is not None:
+                    last_close = quantize_money(v_last)
+            elif h4_v is not None:
+                last_close = quantize_money(h4_v)
+        opening_closing = (first_open, last_close)
         txs: List[TransactionRecord] = []
         if parse_txs and account is not None:
             txs, _ = parse_canonical_workbook(
@@ -834,6 +1009,9 @@ def _verify_single_account_wb(
         "formula_res": formula_res,
         "sem_res": sem_res,
         "proof_links": proof_links,
+        "cycle_to_sheet": cycle_to_sheet,
+        "opening_balance": opening_closing[0],
+        "closing_balance": opening_closing[1],
         "txs": txs,
     }
 
@@ -886,6 +1064,7 @@ def verify_transaction_integrity(
     _preloaded_context: Optional[Dict[str, Any]] = None,
     _skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
     _unchanged_scan: Optional[Dict[str, Any]] = None,
+    _ignore_missing_year_dirs: Optional[set[Path]] = None,
 ) -> Dict[str, Any]:
     """Complete read-only record-level verification anchored to canonical Excel (Audit Round 2 Section 7)."""
     errors: List[str] = []
@@ -904,6 +1083,7 @@ def verify_transaction_integrity(
             unchanged_scan=_unchanged_scan,
             verify_tx_id=norm_id,
             skip_libreoffice_shas=_skip_libreoffice_shas,
+            ignore_missing_year_dirs=_ignore_missing_year_dirs,
         )
         accounts_by_id = {a.account_id: a for a in scan["accounts"]}
         scan_errors = list(scan["errors"]) + list(scan["formula_errors"])
@@ -1026,7 +1206,10 @@ def verify_transaction_integrity(
             )
 
         # 5. Verify ALL Excel proof hyperlinks (total row AND every item row) & HTML proof ownership/hashes
-        sheet_key = sanitize_sheet_title(tx.income_cycle)
+        sheet_key = (
+            (wb_info.get("cycle_to_sheet") or {}).get(tx.income_cycle.strip())
+            or sanitize_sheet_title(tx.income_cycle)
+        )
         excel_links = wb_info["proof_links"].get((sheet_key, norm_id), [])
 
         html_rel = tx.html_proof_relative_path or (json_tx.html_proof_relative_path if json_tx else None)
@@ -1038,7 +1221,11 @@ def verify_transaction_integrity(
                 f"Tx {norm_id} ({acc.display_name}) records evidence but is missing its finalized HTML proof path/hyperlink."
             )
         if html_rel:
-            proof_path = paths.resolve_relative(html_rel)
+            try:
+                proof_path = paths.resolve_relative(html_rel)
+            except ValueError as exc:
+                errors.append(f"Tx {norm_id} ({acc.display_name}) invalid HTML proof path '{html_rel}': {exc}")
+                continue
             resolved_proof = proof_path.resolve()
             if not any(resolved_proof.parent == d for d in allowed_evidence_dirs):
                 errors.append(
@@ -1046,20 +1233,27 @@ def verify_transaction_integrity(
                     f"Transaction Evidence directory: '{html_rel}'."
                 )
 
-            expected_html_sha = json_tx.html_proof_sha256 if json_tx else None
+            json_html_sha = json_tx.html_proof_sha256 if json_tx else None
+            excel_html_sha = tx.html_proof_sha256
+            if json_html_sha and excel_html_sha and json_html_sha != excel_html_sha:
+                errors.append(
+                    f"Tx {norm_id} ({acc.display_name}) HTML proof SHA-256 mismatch between canonical Excel META "
+                    f"({excel_html_sha[:12]}...) and JSON sidecar ({json_html_sha[:12]}...)."
+                )
+            expected_html_sha = excel_html_sha or json_html_sha
             expected_hashes = (
                 {ev.standardized_filename: ev.sha256 for ev in json_tx.evidence if ev.sha256}
                 if json_tx
                 else None
             )
-            if json_tx is not None and not expected_html_sha:
+            if json_tx is not None and not json_html_sha:
                 prov = json_tx.metadata_provenance or {}
                 if prov.get("evidence_metadata_available") is not False:
                     errors.append(
                         f"Tx {norm_id} ({acc.display_name}) JSON is missing required evidence metadata "
                         "(evidence.html_proof_sha256 is empty/missing despite finalized HTML proof)."
                     )
-                else:
+                elif not excel_html_sha:
                     warnings.append(
                         f"Tx {norm_id} ({acc.display_name}) HTML proof SHA-256 baseline metadata missing in JSON "
                         "(reconstructed from canonical Excel; hash baseline unavailable)."
@@ -1099,10 +1293,21 @@ def verify_transaction_integrity(
                 continue
             m_info = master_verified_map.get(year)
             if m_info is None:
-                m_info = _verify_single_master_wb(
-                    master_path, paths.root, skip_libreoffice_shas=_skip_libreoffice_shas
-                )
+                try:
+                    m_info = _verify_single_master_wb(
+                        master_path, paths.root, skip_libreoffice_shas=_skip_libreoffice_shas
+                    )
+                except Exception as exc:
+                    m_info = {
+                        "load_error": (
+                            f"Unreadable/corrupted Master workbook '{paths.to_relative_posix(master_path)}' "
+                            f"(year {year}): {type(exc).__name__}: {exc}"
+                        )
+                    }
                 master_verified_map[year] = m_info
+            if m_info.get("load_error"):
+                errors.append(m_info["load_error"])
+                continue
 
             m_formula = m_info["formula_res"]
             if not m_formula.ok:
@@ -1149,13 +1354,12 @@ def verify_transaction_integrity(
 
 
 def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry) -> Dict[str, Any]:
-    """Single-pass O(N) read-only verification of ALL canonical account workbooks,
-    Master consolidation, JSON sidecars, HTML proofs, and finalized bank statements.
-
-    Opens each populated/formula-bearing canonical workbook and each Master workbook ONCE,
-    never skipping unreadable workbooks or formula errors on empty/zero-transaction workbooks.
+    """Single-pass read-only complete reconciliation of ALL canonical account workbooks,
+    reservations (active + archived), Master workbooks, JSON sidecars, HTML proofs,
+    Transaction Evidence directories, cross-year balance continuity, and finalized bank statements.
     """
     from .bank_statements import verify_finalized_bank_statements
+    from .html_proof import extract_embedded_files
 
     accounts = registry.list_accounts(include_closed=True)
     accounts_by_id = {a.account_id: a for a in accounts}
@@ -1163,13 +1367,18 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
     ordered_unique_ids: List[str] = []
     seen_ids: set[str] = set()
     canonical_occurrences: List[Dict[str, Any]] = []
-    workbook_errors: List[str] = []
-    scan_errors: List[str] = []
+    found_wbs, missing_wb_errors = discover_account_workbooks(paths, accounts)
+    workbook_errors: List[str] = list(missing_wb_errors)
+    scan_errors: List[str] = list(missing_wb_errors)
     wb_verified: Dict[Path, Dict[str, Any]] = {}
     years_needed: set[int] = set()
-    all_ok = True
+    expected_ids_by_year: Dict[int, set[str]] = {}
+    account_year_balances: Dict[str, List[Tuple[int, Optional[Decimal], Optional[Decimal], str]]] = {}
+    expected_json_paths: set[Path] = set()
+    expected_html_paths: set[Path] = set()
+    all_ok = len(missing_wb_errors) == 0
 
-    for acc, year_num, y_dir, wb_path in iter_account_workbooks(paths, accounts):
+    for acc, year_num, y_dir, wb_path in found_wbs:
         wb_rel = paths.to_relative_posix(wb_path)
         ev_dir = y_dir / "Transaction Evidence"
         try:
@@ -1181,6 +1390,25 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
             all_ok = False
             continue
         if not has_content:
+            # Still inspect H4 opening balance on empty sheets for cross-year continuity
+            try:
+                wb_empty = openpyxl.load_workbook(wb_path, data_only=False)
+                try:
+                    ev_e = WorkbookFormulaEvaluator(wb_empty)
+                    h4_first = ev_e.get_cell_value(wb_empty.sheetnames[0], "H4") if wb_empty.sheetnames else None
+                    h4_last = ev_e.get_cell_value(wb_empty.sheetnames[-1], "H4") if wb_empty.sheetnames else None
+                    open_b = quantize_money(h4_first) if h4_first is not None else None
+                    close_b = quantize_money(h4_last) if h4_last is not None else None
+                    account_year_balances.setdefault(acc.account_id, []).append(
+                        (year_num, open_b, close_b, acc.display_name)
+                    )
+                finally:
+                    wb_empty.close()
+            except Exception as exc:
+                err_msg = format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc)
+                workbook_errors.append(err_msg)
+                scan_errors.append(err_msg)
+                all_ok = False
             continue
 
         try:
@@ -1195,6 +1423,9 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
             continue
 
         wb_verified[wb_path.resolve()] = wb_info
+        account_year_balances.setdefault(acc.account_id, []).append(
+            (year_num, wb_info.get("opening_balance"), wb_info.get("closing_balance"), acc.display_name)
+        )
         if not wb_info["eval_res"].ok:
             f_err = (
                 f"Formula error(s) in canonical workbook '{wb_rel}' "
@@ -1209,37 +1440,235 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
                 f"({acc.account_id} {acc.display_name}): {wb_info['formula_res'].errors}"
             )
             all_ok = False
+        for sem_err in wb_info["sem_res"]["errors"]:
+            if "Balance continuity broken across sheets" in sem_err:
+                workbook_errors.append(f"[{acc.display_name}] {sem_err}")
+                all_ok = False
 
         txs = wb_info["txs"]
         if not txs:
             continue
-        json_idx = index_transaction_jsons_in_dir(ev_dir)
+
+        # Detect duplicate JSON sidecars for the same tx_id in this evidence directory
+        json_idx: Dict[str, Path] = {}
+        if ev_dir.exists():
+            by_tid_jsons: Dict[str, List[Path]] = {}
+            for jp in sorted(ev_dir.glob("*.json")):
+                if jp.name.startswith(".") or "_Transaction" not in jp.name:
+                    continue
+                tid_tok = jp.name.split("_Transaction", 1)[1][:-5]
+                if tid_tok and jp.name.startswith(f"{tid_tok}_"):
+                    by_tid_jsons.setdefault(normalize_tx_id(tid_tok), []).append(jp)
+                    json_idx.setdefault(tid_tok, jp)
+            for tid_k, jp_list in by_tid_jsons.items():
+                if len(jp_list) > 1:
+                    workbook_errors.append(
+                        f"Duplicate JSON sidecars for Tx '{tid_k}' in '{paths.to_relative_posix(ev_dir)}': "
+                        f"{[p.name for p in jp_list]}."
+                    )
+                    all_ok = False
+
         for tx in txs:
             norm_id = normalize_tx_id(tx.transaction_id)
             canonical_occurrences.append(tx_record_to_canonical_occurrence(tx, acc, year_num, wb_rel))
+            jp = json_idx.get(tx.transaction_id) or json_idx.get(norm_id)
+            if jp is not None:
+                expected_json_paths.add(jp.resolve())
+            if tx.html_proof_relative_path:
+                try:
+                    expected_html_paths.add(paths.resolve_relative(tx.html_proof_relative_path).resolve())
+                except ValueError:
+                    pass
             all_txs.setdefault(norm_id, []).append(
                 {
                     "tx": tx,
                     "account": acc,
                     "year": year_num,
-                    "json_path": json_idx.get(tx.transaction_id),
+                    "json_path": jp,
                     "workbook_path": wb_path,
                 }
             )
             years_needed.add(year_num)
+            expected_ids_by_year.setdefault(year_num, set()).add(norm_id)
             if norm_id not in seen_ids:
                 seen_ids.add(norm_id)
                 ordered_unique_ids.append(norm_id)
+
+    # Cross-year balance continuity reconciliation per account
+    cross_year_errors: List[str] = []
+    for acc_id, yr_list in sorted(account_year_balances.items()):
+        yr_list.sort(key=lambda item: item[0])
+        prev_yr: Optional[int] = None
+        prev_close: Optional[Decimal] = None
+        for yr, open_b, close_b, disp in yr_list:
+            if prev_close is not None and open_b is not None and open_b != prev_close:
+                msg = (
+                    f"Cross-year balance continuity broken for {acc_id} ({disp}): "
+                    f"year {prev_yr} closed at {prev_close:.2f}, but year {yr} opens at {open_b:.2f}."
+                )
+                cross_year_errors.append(msg)
+                workbook_errors.append(msg)
+                all_ok = False
+            if close_b is not None:
+                prev_yr, prev_close = yr, close_b
+
+    # Reservation reconciliation (active + archived): detect vanished COMMITTED txs & retired ID reuse!
+    reservation_errors: List[str] = []
+    try:
+        active_reservations = registry.list_reservations(include_archives=False)
+        archived_reservations, archive_errors = registry.list_archived_reservations_detailed()
+        reservation_errors.extend(archive_errors)
+        all_reservations = archived_reservations + active_reservations
+    except Exception as exc:
+        all_reservations = []
+        reservation_errors.append(f"Failed to read Account Registry reservations: {type(exc).__name__}: {exc}")
+
+    retired_norm_ids: Dict[str, str] = {}
+    for res in all_reservations:
+        r_norm = res["normalized_tx_id"]
+        r_status = res["status"].upper()
+        if is_retired_reservation_status(r_status):
+            retired_norm_ids[r_norm] = res["status"]
+        elif r_status == "COMMITTED":
+            found_legs = all_txs.get(r_norm)
+            if not found_legs:
+                reservation_errors.append(
+                    f"Missing committed transaction '{r_norm}' (registered COMMITTED for account "
+                    f"'{res['account_id']}' on {res['local_date'] or '?'}) — absent from all canonical Excel workbooks!"
+                )
+            elif res["account_id"] and not any(
+                leg["account"].account_id.upper() == res["account_id"].upper() for leg in found_legs
+            ):
+                reservation_errors.append(
+                    f"Committed transaction '{r_norm}' is registered for account '{res['account_id']}', "
+                    f"but canonical Excel only contains account(s) {[l['account'].account_id for l in found_legs]}."
+                )
+
+    for norm_id, legs in all_txs.items():
+        if norm_id in retired_norm_ids:
+            reservation_errors.append(
+                f"RETIRED ID VIOLATION: Canonical Excel contains transaction '{norm_id}' "
+                f"in {[l['account'].account_id for l in legs]}, but Account Registry marks it '{retired_norm_ids[norm_id]}'."
+            )
+
+    if reservation_errors:
+        workbook_errors.extend(reservation_errors)
+        all_ok = False
 
     dup_conflicts = registry.find_canonical_duplicate_id_conflicts(occurrences=canonical_occurrences)
     if dup_conflicts:
         all_ok = False
 
+    # Discover ALL Master workbooks on disk (not only years_needed!) to catch extra/phantom Master txs & corrupted files
+    master_years_to_check: set[int] = set(years_needed)
+    if paths.master_records_dir.exists():
+        for y_dir in sorted(p for p in paths.master_records_dir.iterdir() if p.is_dir() and p.name.isdigit() and len(p.name) == 4):
+            mp = y_dir / f"{y_dir.name}.xlsx"
+            if mp.exists():
+                master_years_to_check.add(int(y_dir.name))
+
     master_verified: Dict[int, Dict[str, Any]] = {}
-    for year in sorted(years_needed):
+    extra_master_transactions: List[str] = []
+    for year in sorted(master_years_to_check):
         master_path = paths.master_workbook(year)
-        if master_path.exists():
-            master_verified[year] = _verify_single_master_wb(master_path, paths.root)
+        if not master_path.exists():
+            continue
+        try:
+            m_info = _verify_single_master_wb(master_path, paths.root)
+        except Exception as exc:
+            err_msg = (
+                f"Unreadable/corrupted Master workbook '{paths.to_relative_posix(master_path)}' "
+                f"(year {year}): {type(exc).__name__}: {exc}"
+            )
+            m_info = {"load_error": err_msg}
+            workbook_errors.append(err_msg)
+            all_ok = False
+        else:
+            if not m_info["formula_res"].ok:
+                workbook_errors.append(
+                    f"Formula error in Master workbook {master_path.name}: {m_info['formula_res'].errors}"
+                )
+                all_ok = False
+            if not m_info["sem_res"]["ok"]:
+                for m_err in m_info["sem_res"]["errors"]:
+                    workbook_errors.append(f"[Master {year}] {m_err}")
+                all_ok = False
+            exp_ids = expected_ids_by_year.get(year, set())
+            for m_norm_id in sorted(m_info["by_norm_id"].keys()):
+                if m_norm_id not in exp_ids:
+                    msg = (
+                        f"Extra/phantom transaction '{m_norm_id}' exists in Master workbook "
+                        f"'{paths.to_relative_posix(master_path)}' but does NOT exist in canonical account workbooks for {year}."
+                    )
+                    extra_master_transactions.append(msg)
+                    workbook_errors.append(msg)
+                    all_ok = False
+        master_verified[year] = m_info
+
+    # Evidence directory reconciliation: detect orphaned JSONs, orphaned HTML proofs, unexpected files,
+    # and duplicate embedded raw evidence across distinct transactions.
+    evidence_errors: List[str] = []
+    seen_embedded_sha: Dict[str, str] = {}
+    for acc in accounts:
+        try:
+            acc_dir = paths.account_folder(acc.relative_folder)
+        except ValueError:
+            continue
+        if not acc_dir.exists():
+            continue
+        for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit() and len(p.name) == 4):
+            ev_dir = y_dir / "Transaction Evidence"
+            if not ev_dir.exists():
+                continue
+            for fp in sorted(ev_dir.iterdir()):
+                if fp.name.startswith("."):
+                    continue
+                if not fp.is_file():
+                    evidence_errors.append(
+                        f"Unexpected subdirectory '{paths.to_relative_posix(fp)}' inside Transaction Evidence."
+                    )
+                    continue
+                fp_res = fp.resolve()
+                fp_rel = paths.to_relative_posix(fp)
+                if fp.suffix.lower() == ".json":
+                    if fp_res not in expected_json_paths:
+                        evidence_errors.append(
+                            f"Orphaned/unreferenced JSON transaction record '{fp_rel}' has no matching canonical Excel transaction."
+                        )
+                elif fp.name.endswith("_Proof.html"):
+                    if fp_res not in expected_html_paths:
+                        evidence_errors.append(
+                            f"Orphaned/unreferenced HTML proof '{fp_rel}' is not linked by any canonical Excel transaction."
+                        )
+                else:
+                    evidence_errors.append(
+                        f"Unexpected non-evidence file '{fp_rel}' found inside Transaction Evidence directory."
+                    )
+
+    for html_res in sorted(expected_html_paths):
+        if not html_res.exists():
+            continue
+        try:
+            from .html_proof import read_html_proof_manifest
+
+            man = read_html_proof_manifest(html_res)
+            owner_tid = normalize_tx_id(str(man.get("transaction_id") or ""))
+            for item in extract_embedded_files(html_res):
+                emb_sha = item["actual_sha256"]
+                prev_owner = seen_embedded_sha.get(emb_sha)
+                if prev_owner is not None and prev_owner != owner_tid:
+                    evidence_errors.append(
+                        f"Duplicate embedded raw evidence (SHA-256 {emb_sha[:12]}...) appears in distinct "
+                        f"transactions Tx '{prev_owner}' and Tx '{owner_tid}' ('{html_res.name}')."
+                    )
+                else:
+                    seen_embedded_sha[emb_sha] = owner_tid
+        except Exception:
+            pass  # Per-transaction HTML verification reports corrupt HTML errors cleanly
+
+    if evidence_errors:
+        workbook_errors.extend(evidence_errors)
+        all_ok = False
 
     preloaded_ctx = {
         "all_txs": all_txs,
@@ -1266,6 +1695,10 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
         "ok": all_ok,
         "transactions_verified": len(results),
         "workbook_errors": workbook_errors,
+        "reservation_errors": reservation_errors,
+        "extra_master_transactions": extra_master_transactions,
+        "evidence_errors": evidence_errors,
+        "cross_year_errors": cross_year_errors,
         "global_duplicate_id_conflicts": dup_conflicts,
         "results": results,
         "bank_statements_verification": stmt_res,
@@ -1433,6 +1866,7 @@ def _recover_transaction_checkpoint(
     auto_rollback_incomplete: bool,
     allow_forward_recovery: bool,
     resume_cleanup_fn: Callable[..., Any],
+    ignore_missing_year_dirs: Optional[set[Path]] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Recover an interrupted transaction-commit checkpoint. Returns `(report, halted)`."""
     op_type = str(cp.get("operation_type") or "transaction_commit")
@@ -1447,7 +1881,13 @@ def _recover_transaction_checkpoint(
     if interrupted_num is not None:
         earlier = [tid for num, tid in committed_nums if num is not None and num < interrupted_num]
         for prev_tid in reversed(earlier):
-            res = verify_transaction_integrity(paths, registry, prev_tid, check_master=True)
+            res = verify_transaction_integrity(
+                paths,
+                registry,
+                prev_tid,
+                check_master=True,
+                _ignore_missing_year_dirs=ignore_missing_year_dirs,
+            )
             prior_checks.append(res)
             if res["ok"]:
                 verified_anchor = prev_tid
@@ -1455,7 +1895,13 @@ def _recover_transaction_checkpoint(
             corrupted_prior.append(prev_tid)
 
     tx_check = (
-        verify_transaction_integrity(paths, registry, tx_id, check_master=True)
+        verify_transaction_integrity(
+            paths,
+            registry,
+            tx_id,
+            check_master=True,
+            _ignore_missing_year_dirs=ignore_missing_year_dirs,
+        )
         if tx_id
         else {"ok": False, "errors": ["Missing transaction_id in checkpoint."]}
     )
@@ -1628,7 +2074,19 @@ def inspect_and_recover_interruption(
         if not pending and not pending_journals and not orphaned_rollbacks:
             return {"ok": True, "interrupted_found": False, "halt_required": False, "reports": []}
 
-        all_committed, scan_errors = scan_all_committed_transactions_detailed(paths, registry)
+        planned_in_flight_dirs: set[Path] = set()
+        for cp in pending:
+            if cp.get("stage") == "CORRUPTED":
+                continue
+            for d_rel in cp.get("planned_created_dirs") or []:
+                try:
+                    planned_in_flight_dirs.add(_resolve_checkpoint_path(paths, d_rel).resolve())
+                except Exception:
+                    pass
+
+        all_committed, scan_errors = scan_all_committed_transactions_detailed(
+            paths, registry, ignore_missing_year_dirs=planned_in_flight_dirs
+        )
         committed_nums = sorted(
             (parse_canonical_tx_number(tid), tid)
             for tid in all_committed
@@ -1751,6 +2209,7 @@ def inspect_and_recover_interruption(
                 auto_rollback_incomplete=auto_rollback_incomplete,
                 allow_forward_recovery=allow_forward_recovery,
                 resume_cleanup_fn=resume_evidence_cleanup,
+                ignore_missing_year_dirs=planned_in_flight_dirs,
             )
             if halted:
                 overall_ok = False

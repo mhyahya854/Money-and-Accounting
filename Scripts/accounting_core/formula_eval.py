@@ -28,6 +28,8 @@ import openpyxl
 from openpyxl.utils import column_index_from_string, get_column_letter
 
 EXCEL_ERROR_TOKENS = {"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"}
+MAX_RANGE_CELLS = 100_000
+MAX_ROUND_DIGITS = 28
 
 TOKEN_SPEC = [
     ("SHEET_CELL", r"(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?"),
@@ -73,6 +75,11 @@ def _expand_range(range_ref: str) -> List[str]:
         c1, c2 = c2, c1
     if r1 > r2:
         r1, r2 = r2, r1
+    cell_count = (r2 - r1 + 1) * (c2 - c1 + 1)
+    if cell_count > MAX_RANGE_CELLS:
+        raise ValueError(
+            f"#REF! range {range_ref!r} expands to {cell_count:,} cells (limit {MAX_RANGE_CELLS:,})"
+        )
     coords: List[str] = []
     for r in range(r1, r2 + 1):
         for c in range(c1, c2 + 1):
@@ -91,15 +98,23 @@ def _to_dec(val: Any) -> Decimal:
     if val is None or val == "":
         return Decimal("0")
     if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise ValueError(f"#NUM! non-finite value {val!r}")
         return val
     if isinstance(val, bool):
         return Decimal("1") if val else Decimal("0")
     if isinstance(val, (int, float)):
-        return Decimal(str(val))
+        dec = Decimal(str(val))
+        if not dec.is_finite():
+            raise ValueError(f"#NUM! non-finite value {val!r}")
+        return dec
     try:
-        return Decimal(str(val).strip())
+        dec = Decimal(str(val).strip())
     except InvalidOperation as exc:
         raise ValueError(f"#VALUE! cannot convert {val!r} to number") from exc
+    if not dec.is_finite():
+        raise ValueError(f"#NUM! non-finite value {val!r}")
+    return dec
 
 
 class WorkbookFormulaEvaluator:
@@ -121,8 +136,9 @@ class WorkbookFormulaEvaluator:
             raise ValueError(f"Circular formula reference detected at {sheet_name}!{norm_coord}")
 
         ws = self.wb[sheet_name]
-        raw = ws[norm_coord].value
-        if isinstance(raw, str) and raw.startswith("="):
+        cell = ws[norm_coord]
+        raw = cell.value
+        if cell.data_type == "f" and isinstance(raw, str) and raw.startswith("="):
             self.visiting.add(key)
             try:
                 val = self.evaluate_formula(sheet_name, raw[1:])
@@ -133,6 +149,8 @@ class WorkbookFormulaEvaluator:
 
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             val = Decimal(str(raw))
+            if not val.is_finite():
+                raise ValueError(f"#NUM! non-finite numeric literal {raw!r} at {sheet_name}!{norm_coord}")
         elif isinstance(raw, str) and raw.strip().upper() in EXCEL_ERROR_TOKENS:
             raise ValueError(f"Excel error literal {raw} at {sheet_name}!{norm_coord}")
         else:
@@ -170,7 +188,7 @@ class WorkbookFormulaEvaluator:
             ws = self.wb[sheet_name]
             for row in ws.iter_rows():
                 for cell in row:
-                    if isinstance(cell.value, str) and cell.value.startswith("="):
+                    if cell.data_type == "f" and isinstance(cell.value, str) and cell.value.startswith("="):
                         res.formula_count += 1
                         coord = cell.coordinate
                         try:
@@ -333,31 +351,53 @@ class _FormulaParser:
                     out.append(item)
             return out
 
+        def require_arity(min_args: int, max_args: Optional[int] = None) -> None:
+            if len(args) < min_args or (max_args is not None and len(args) > max_args):
+                bound = f"{min_args}" if max_args == min_args else (f"{min_args}..{max_args}" if max_args is not None else f">={min_args}")
+                raise ValueError(
+                    f"#VALUE! {func_name}() expects {bound} argument(s), got {len(args)}"
+                )
+
         if func_name == "SUM":
+            require_arity(1)
             total = Decimal("0")
             for v in flatten(args):
                 if v is not None and v != "":
                     total += _to_dec(v)
             return total
         if func_name == "ABS":
+            require_arity(1, 1)
             return abs(_to_dec(args[0]))
         if func_name == "MIN":
+            require_arity(1)
             nums = [_to_dec(v) for v in flatten(args) if v is not None and v != ""]
             return min(nums) if nums else Decimal("0")
         if func_name == "MAX":
+            require_arity(1)
             nums = [_to_dec(v) for v in flatten(args) if v is not None and v != ""]
             return max(nums) if nums else Decimal("0")
         if func_name == "ROUND":
+            require_arity(2, 2)
             val = _to_dec(args[0])
-            digits = int(_to_dec(args[1])) if len(args) > 1 else 0
-            q = Decimal("1").scaleb(-digits)
-            return val.quantize(q, rounding=ROUND_HALF_UP)
+            digits_dec = _to_dec(args[1])
+            if digits_dec != digits_dec.to_integral_value() or abs(digits_dec) > MAX_ROUND_DIGITS:
+                raise ValueError(
+                    f"#NUM! invalid ROUND() digits argument {digits_dec} (must be integer within ±{MAX_ROUND_DIGITS})"
+                )
+            digits = int(digits_dec)
+            try:
+                q = Decimal("1").scaleb(-digits)
+                return val.quantize(q, rounding=ROUND_HALF_UP)
+            except InvalidOperation as exc:
+                raise ValueError(f"#NUM! ROUND({val}, {digits}) overflow/invalid operation") from exc
         if func_name == "IF":
+            require_arity(2, 3)
             cond = bool(args[0])
             if cond:
-                return args[1] if len(args) > 1 else True
+                return args[1]
             return args[2] if len(args) > 2 else False
         if func_name == "SUMIF":
+            require_arity(2, 3)
             crit_range = args[0] if isinstance(args[0], list) else [args[0]]
             criteria = args[1]
             sum_range = (
@@ -370,6 +410,7 @@ class _FormulaParser:
                         total += _to_dec(s_val)
             return total
         if func_name == "COUNTIF":
+            require_arity(2, 2)
             crit_range = args[0] if isinstance(args[0], list) else [args[0]]
             criteria = args[1]
             return Decimal(sum(1 for v in crit_range if str(v or "") == str(criteria or "")))
@@ -453,38 +494,71 @@ def validate_workbook_formulas(
                 tmpdir,
                 str(workbook_path),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                result.ok = False
+                result.errors.append(
+                    f"LibreOffice recalculation failed to execute for '{workbook_path.name}': "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                return result
+
             recalc_path = Path(tmpdir) / workbook_path.name
-            if proc.returncode == 0 and recalc_path.exists():
-                result.libreoffice_checked = True
-                wb_calc = openpyxl.load_workbook(recalc_path, data_only=True)
-                try:
-                    for (sheet_name, coord), expected in result.evaluated_values.items():
-                        cached = wb_calc[sheet_name][coord].value
-                        if isinstance(cached, str) and (
-                            cached.strip().upper() in EXCEL_ERROR_TOKENS
-                            or cached.strip().upper().startswith("ERR:")
-                        ):
+            if proc.returncode != 0 or not recalc_path.exists():
+                stderr_excerpt = (proc.stderr or proc.stdout or "").strip()[:300]
+                result.ok = False
+                result.errors.append(
+                    f"LibreOffice recalculation failed for '{workbook_path.name}' "
+                    f"(exit code {proc.returncode}, output_exists={recalc_path.exists()})"
+                    + (f": {stderr_excerpt}" if stderr_excerpt else ".")
+                )
+                return result
+
+            result.libreoffice_checked = True
+            wb_calc = openpyxl.load_workbook(recalc_path, data_only=True)
+            try:
+                for (sheet_name, coord), expected in result.evaluated_values.items():
+                    if sheet_name not in wb_calc.sheetnames:
+                        result.ok = False
+                        result.errors.append(
+                            f"LibreOffice recalculated workbook missing sheet {sheet_name!r}."
+                        )
+                        continue
+                    cached = wb_calc[sheet_name][coord].value
+                    if isinstance(cached, str) and (
+                        cached.strip().upper() in EXCEL_ERROR_TOKENS
+                        or cached.strip().upper().startswith("ERR:")
+                    ):
+                        result.ok = False
+                        result.errors.append(
+                            f"LibreOffice evaluated {sheet_name}!{coord} to error {cached}"
+                        )
+                    elif isinstance(expected, Decimal):
+                        if cached is None:
                             result.ok = False
                             result.errors.append(
-                                f"LibreOffice evaluated {sheet_name}!{coord} to error {cached}"
+                                f"LibreOffice returned empty/None cached value at "
+                                f"{sheet_name}!{coord} (expected Decimal {expected})."
                             )
-                        elif isinstance(expected, Decimal) and cached is not None:
-                            try:
-                                cached_dec = Decimal(str(cached))
-                            except InvalidOperation:
+                            continue
+                        try:
+                            cached_dec = Decimal(str(cached))
+                            if not cached_dec.is_finite():
+                                raise InvalidOperation("non-finite")
+                        except InvalidOperation:
+                            result.ok = False
+                            result.errors.append(
+                                f"LibreOffice produced non-numeric value {cached!r} at "
+                                f"{sheet_name}!{coord} (expected Decimal {expected})"
+                            )
+                        else:
+                            if abs(cached_dec - expected) > Decimal("0.005"):
                                 result.ok = False
                                 result.errors.append(
-                                    f"LibreOffice produced non-numeric value {cached!r} at "
-                                    f"{sheet_name}!{coord} (expected Decimal {expected})"
+                                    f"LibreOffice mismatch at {sheet_name}!{coord}: "
+                                    f"LibreOffice={cached_dec}, Python={expected}"
                                 )
-                            else:
-                                if abs(cached_dec - expected) > Decimal("0.005"):
-                                    result.ok = False
-                                    result.errors.append(
-                                        f"LibreOffice mismatch at {sheet_name}!{coord}: "
-                                        f"LibreOffice={cached_dec}, Python={expected}"
-                                    )
-                finally:
-                    wb_calc.close()
+            finally:
+                wb_calc.close()
     return result

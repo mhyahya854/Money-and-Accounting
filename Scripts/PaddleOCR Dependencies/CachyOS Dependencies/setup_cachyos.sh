@@ -38,8 +38,16 @@ VENV_PY="${VENV_DIR}/bin/python"
 
 if [ "${OFFLINE_INSTALL:-0}" = "1" ]; then
     echo "Running 100% offline installation from ${WHEELS_DIR} ..."
-    "${VENV_PY}" -m pip install --no-index --find-links "${WHEELS_DIR}" paddlepaddle
-    "${VENV_PY}" -m pip install --no-index --find-links "${WHEELS_DIR}" -r "${SCRIPT_DIR}/requirements-cachyos.txt"
+    if [ -f "${SCRIPT_DIR}/wheels-cachyos.sha256" ]; then
+        echo "Verifying wheel SHA-256 checksums against wheels-cachyos.sha256..."
+        (cd "${WHEELS_DIR}" && sha256sum -c "${SCRIPT_DIR}/wheels-cachyos.sha256")
+    fi
+    if [ -f "${SCRIPT_DIR}/requirements-cachyos.lock.txt" ]; then
+        "${VENV_PY}" -m pip install --no-index --no-deps --find-links "${WHEELS_DIR}" -r "${SCRIPT_DIR}/requirements-cachyos.lock.txt"
+    else
+        "${VENV_PY}" -m pip install --no-index --find-links "${WHEELS_DIR}" paddlepaddle
+        "${VENV_PY}" -m pip install --no-index --find-links "${WHEELS_DIR}" -r "${SCRIPT_DIR}/requirements-cachyos.txt"
+    fi
 else
     "${VENV_PY}" -m pip install --upgrade pip wheel setuptools
     echo "Installing PaddlePaddle CPU..."
@@ -48,6 +56,12 @@ else
     "${VENV_PY}" -m pip install -r "${SCRIPT_DIR}/requirements-cachyos.txt"
     echo "Writing frozen lockfile..."
     "${VENV_PY}" -m pip freeze > "${SCRIPT_DIR}/requirements-cachyos.lock.txt"
+    if [ "${DOWNLOAD_WHEELS:-0}" = "1" ]; then
+        echo "Archiving offline wheels and SHA-256 manifest..."
+        "${VENV_PY}" -m pip download -d "${WHEELS_DIR}" -r "${SCRIPT_DIR}/requirements-cachyos.lock.txt" \
+            --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cpu/
+        (cd "${WHEELS_DIR}" && sha256sum *.whl > "${SCRIPT_DIR}/wheels-cachyos.sha256")
+    fi
 fi
 
 echo "Verifying imports..."

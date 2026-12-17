@@ -28,6 +28,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from .constants import (
     CANONICAL_START_DATE,
+    CLOSED_OBLIGATION_STATUSES,
     CONNECTOR_BORDER_COLOR,
     COUNTRY_TEXT_COLOR,
     EVIDENCE_TYPES,
@@ -36,7 +37,7 @@ from .constants import (
     TABLE_THEMES,
     TRANSACTION_TYPES,
 )
-from .formula_eval import FormulaValidationResult, WorkbookFormulaEvaluator
+from .formula_eval import TOKEN_RE, FormulaValidationResult, WorkbookFormulaEvaluator
 from .models import (
     AccountRecord,
     EvidenceItem,
@@ -46,8 +47,9 @@ from .models import (
     TransactionRecord,
     ValidationReport,
 )
-from .money import ZERO, currency_number_format, quantize_money, to_decimal
+from .money import ZERO, currency_number_format, decimal_to_excel_number, quantize_money, to_decimal
 from .numbering import assign_item_ids, normalize_tx_id, parse_canonical_tx_number
+from .paths import atomic_replace_file
 
 COLUMN_HEADERS = [
     "Transaction ID",          # B (2)
@@ -112,6 +114,45 @@ _FILL_META = PatternFill("solid", fgColor="F1F5F9")
 _FILL_TRANSFER_IN = PatternFill("solid", fgColor="E6F4EA")
 _FILL_TRANSFER_OUT = PatternFill("solid", fgColor="FBE9E7")
 _SIDE_NONE = Side(style=None)
+_FORMULA_INJECTION_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_OB_FORFEITED_RE = re.compile(r"forfeited:\s*([0-9]+\.\d{2})", re.IGNORECASE)
+_OB_WRITTEN_OFF_RE = re.compile(r"written off:\s*([0-9]+\.\d{2})", re.IGNORECASE)
+
+
+def set_text_cell(ws, row: int, col: int, value: Optional[str]) -> Any:
+    """Write a text value safely so spreadsheet apps never evaluate untrusted text as a formula."""
+    cell = ws.cell(row=row, column=col)
+    if value is None:
+        cell.value = None
+        return cell
+    text = str(value)
+    cell.value = text
+    if text and text[0] in _FORMULA_INJECTION_PREFIXES:
+        cell.data_type = "s"
+        cell.quotePrefix = True
+    return cell
+
+
+def _check_external_spreadsheet_locks(target_path: Path) -> None:
+    """Fail fast if Excel (`~$<name>`) or LibreOffice (`.~lock.<name>#`) holds a live lock file."""
+    parent = target_path.parent
+    if not parent.exists():
+        return
+    excel_lock = parent / f"~${target_path.name}"
+    lo_lock = parent / f".~lock.{target_path.name}#"
+    for lock_file, app_name in ((excel_lock, "Microsoft Excel"), (lo_lock, "LibreOffice Calc")):
+        if lock_file.exists():
+            raise PermissionError(
+                f"Cannot modify workbook '{target_path.name}': external lock file '{lock_file.name}' "
+                f"indicates the workbook is open in {app_name}. Close it before saving."
+            )
+
+
+def _fsync_file(file_path: Path) -> None:
+    """Explicitly flush file contents to durable storage before atomic replacement."""
+    with file_path.open("rb+") as fh:
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _normalize_xlsx_zip_deterministically(src_xlsx: Path, dst_xlsx: Path) -> None:
@@ -140,9 +181,26 @@ def _normalize_xlsx_zip_deterministically(src_xlsx: Path, dst_xlsx: Path) -> Non
                 zout.writestr(zi, raw)
 
 
-def atomic_save_workbook(wb: openpyxl.Workbook, target_path: Path) -> None:
-    """Save an OpenPyXL workbook deterministically & atomically via sibling temp file + `os.replace()`."""
+def atomic_save_workbook(
+    wb: openpyxl.Workbook,
+    target_path: Path,
+    *,
+    expected_sha256: Optional[str] = None,
+) -> None:
+    """Save an OpenPyXL workbook deterministically & durably via sibling temp + fsync + replace."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
+    _check_external_spreadsheet_locks(target_path)
+    if expected_sha256 is not None and target_path.exists():
+        h = hashlib.sha256()
+        with target_path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        actual_sha = h.hexdigest()
+        if actual_sha != expected_sha256:
+            raise RuntimeError(
+                f"Concurrent external modification detected on workbook '{target_path.name}' "
+                f"(expected SHA-256 {expected_sha256[:12]}..., found {actual_sha[:12]}...)."
+            )
     # Normalize volatile workbook timestamps so regenerated workbooks stay deterministic
     try:
         wb.properties.creator = "Money and Accounting"
@@ -165,8 +223,9 @@ def atomic_save_workbook(wb: openpyxl.Workbook, target_path: Path) -> None:
     try:
         wb.save(raw_path)
         _normalize_xlsx_zip_deterministically(raw_path, tmp_path)
+        _fsync_file(tmp_path)
         raw_path.unlink(missing_ok=True)
-        os.replace(str(tmp_path), str(target_path))
+        atomic_replace_file(tmp_path, target_path)
     except PermissionError as exc:
         raw_path.unlink(missing_ok=True)
         tmp_path.unlink(missing_ok=True)
@@ -179,11 +238,46 @@ def atomic_save_workbook(wb: openpyxl.Workbook, target_path: Path) -> None:
         raise
 
 
-def sanitize_sheet_title(name: str) -> str:
-    cleaned = re.sub(r"[:\\/?*\[\]]", "-", name.strip())
+def sanitize_sheet_title(
+    name: str, *, existing_sheet_map: Optional[Dict[str, str]] = None
+) -> str:
+    """Convert an income-cycle heading into a valid <=31-char Excel worksheet title without collisions."""
+    raw = str(name or "").strip()
+    cleaned = re.sub(r"[:\\/?*\[\]]", "-", raw).strip("'")
     if not cleaned:
         cleaned = "Cycle"
-    return cleaned[:31]
+    needs_suffix = (len(cleaned) > 31) or (cleaned != raw)
+    if not needs_suffix and existing_sheet_map:
+        existing_heading = existing_sheet_map.get(cleaned.lower())
+        if existing_heading is not None and existing_heading.strip() != raw:
+            needs_suffix = True
+    if not needs_suffix:
+        return cleaned
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6]
+    prefix = cleaned[:24].rstrip("'") or "Cycle"
+    return f"{prefix}~{digest}"
+
+
+def _workbook_sheet_heading_map(wb: openpyxl.Workbook) -> Dict[str, str]:
+    return {sn.lower(): str(wb[sn]["B2"].value or "").strip() for sn in wb.sheetnames}
+
+
+def resolve_cycle_sheet_name(wb: openpyxl.Workbook, cycle_title: str) -> Optional[str]:
+    """Find the existing worksheet matching `cycle_title` by full `B2` heading or sanitized title."""
+    target_raw = str(cycle_title or "").strip()
+    if not target_raw:
+        return None
+    for sn in wb.sheetnames:
+        b2 = str(wb[sn]["B2"].value or "").strip()
+        if b2 and b2 == target_raw:
+            return sn
+    sanitized = sanitize_sheet_title(target_raw)
+    for sn in wb.sheetnames:
+        if sn == sanitized or sn.lower() == sanitized.lower():
+            b2 = str(wb[sn]["B2"].value or "").strip()
+            if not b2 or "Uninitialized" in b2 or b2 == target_raw:
+                return sn
+    return None
 
 
 def quote_sheet_name(sheet_name: str) -> str:
@@ -222,8 +316,7 @@ def _setup_sheet_layout(
     ws.row_dimensions[1].height = 30
 
     ws.merge_cells("B2:J2")
-    c2 = ws["B2"]
-    c2.value = cycle_title
+    c2 = set_text_cell(ws, 2, 2, cycle_title)
     c2.font = Font(name="Calibri", size=13, bold=True, color="243B53")
     c2.alignment = Alignment(horizontal="center", vertical="center")
     c2.fill = PatternFill("solid", fgColor="EDF2F7")
@@ -250,7 +343,7 @@ def _setup_sheet_layout(
         if opening_balance_formula:
             bal_cell.value = opening_balance_formula
         elif opening_balance is not None:
-            bal_cell.value = float(quantize_money(opening_balance))
+            bal_cell.value = decimal_to_excel_number(opening_balance)
         else:
             bal_cell.value = None
         bal_cell.number_format = currency_number_format(currency)
@@ -396,13 +489,15 @@ def ensure_cycle_worksheet(
     carry_from_sheet: Optional[str] = None,
     is_master: bool = False,
 ) -> Any:
-    sheet_name = sanitize_sheet_title(cycle_title)
-    if sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
+    existing_sn = resolve_cycle_sheet_name(wb, cycle_title)
+    if existing_sn is not None:
+        ws = wb[existing_sn]
         if not is_master and opening_balance is not None and ws["H4"].value is None:
-            ws["H4"].value = float(quantize_money(opening_balance))
+            ws["H4"].value = decimal_to_excel_number(opening_balance)
             ws["H4"].number_format = currency_number_format(currency)
         return ws
+
+    sheet_name = sanitize_sheet_title(cycle_title, existing_sheet_map=_workbook_sheet_heading_map(wb))
 
     if (
         len(wb.sheetnames) == 1
@@ -424,7 +519,12 @@ def ensure_cycle_worksheet(
         )
         return ws
 
-    carry_formula = _build_carry_formula(wb, carry_from_sheet, is_master)
+    resolved_carry = (
+        carry_from_sheet
+        if (carry_from_sheet and carry_from_sheet in wb.sheetnames)
+        else (resolve_cycle_sheet_name(wb, carry_from_sheet) if carry_from_sheet else None)
+    )
+    carry_formula = _build_carry_formula(wb, resolved_carry, is_master)
 
     ws = wb.create_sheet(title=sheet_name)
     _setup_sheet_layout(
@@ -454,11 +554,14 @@ def get_latest_account_balance(
         if cached is not None:
             sheets = cached["sheets"]
             by_sheet = cached["by_sheet"]
+            by_cycle = cached.get("by_cycle") or {}
             target_sheet = None
             if cycle_title:
-                s_name = sanitize_sheet_title(cycle_title)
-                if s_name in by_sheet:
-                    target_sheet = s_name
+                target_sheet = by_cycle.get(cycle_title.strip())
+                if target_sheet is None:
+                    s_name = sanitize_sheet_title(cycle_title)
+                    if s_name in by_sheet:
+                        target_sheet = s_name
             if target_sheet is None and sheets:
                 target_sheet = sheets[-1]
             if target_sheet is not None and target_sheet in by_sheet:
@@ -470,9 +573,7 @@ def get_latest_account_balance(
 
         target_sheet = None
         if cycle_title:
-            s_name = sanitize_sheet_title(cycle_title)
-            if s_name in wb.sheetnames:
-                target_sheet = s_name
+            target_sheet = resolve_cycle_sheet_name(wb, cycle_title)
         if target_sheet is None:
             target_sheet = wb.sheetnames[-1]
 
@@ -723,11 +824,11 @@ def _write_tx_heading_rows(
     r_title, r_before, r_after, r_hdr = start_row, start_row + 1, start_row + 2, start_row + 3
 
     ws.merge_cells(start_row=r_title, start_column=2, end_row=r_title, end_column=6)
-    t_cell = ws.cell(r_title, 2, f"TRANSACTION {tx.transaction_id} — {tx.title.upper()}")
+    t_cell = set_text_cell(ws, r_title, 2, f"TRANSACTION {tx.transaction_id} — {tx.title.upper()}")
     t_cell.font = styles["title_font"]
     t_cell.alignment = _AL_LEFT
 
-    amt_cell = ws.cell(r_title, 7, float(quantize_money(tx.verified_total)))
+    amt_cell = ws.cell(r_title, 7, decimal_to_excel_number(tx.verified_total))
     amt_cell.number_format = curr_fmt
     amt_cell.font = styles["title_font"]
     amt_cell.alignment = _AL_RIGHT
@@ -748,7 +849,7 @@ def _write_tx_heading_rows(
         meta_parts.append("Non-Monetary (No Account Balance Change)")
     if tx.merchant:
         meta_parts.append(f"Merchant: {tx.merchant}")
-    meta_cell = ws.cell(r_title, 8, " | ".join(meta_parts))
+    meta_cell = set_text_cell(ws, r_title, 8, " | ".join(meta_parts))
     meta_cell.font = styles["title_meta_font"]
     meta_cell.alignment = _AL_RIGHT
 
@@ -768,7 +869,7 @@ def _write_tx_heading_rows(
         b_cell.value = balance_before_formula_override
     elif is_master:
         bal_val = prev_balance_override if prev_balance_override is not None else tx.balance_before
-        b_cell.value = float(quantize_money(bal_val))
+        b_cell.value = decimal_to_excel_number(bal_val)
     else:
         b_cell.value = prev_bal_ref
     b_cell.number_format = curr_fmt
@@ -776,7 +877,7 @@ def _write_tx_heading_rows(
     b_cell.alignment = _AL_RIGHT
 
     ws.merge_cells(start_row=r_before, start_column=9, end_row=r_before, end_column=10)
-    b_acc = ws.cell(r_before, 9, tx.account_display_name)
+    b_acc = set_text_cell(ws, r_before, 9, tx.account_display_name)
     b_acc.font = _F_9_MUTED
     b_acc.alignment = _AL_RIGHT
 
@@ -808,7 +909,7 @@ def _write_tx_heading_rows(
         if tx.bank_reference
         else (f"Receipt: {tx.receipt_number}" if tx.receipt_number else "")
     )
-    a_ref = ws.cell(r_after, 9, ref_note)
+    a_ref = set_text_cell(ws, r_after, 9, ref_note)
     a_ref.font = _F_9_MUTED
     a_ref.alignment = _AL_RIGHT
 
@@ -868,21 +969,21 @@ def _write_tx_item_rows(
         d_cell = ws.cell(r1, 3, tx.local_date)
         d_cell.number_format, d_cell.alignment, d_cell.font = DATE_FMT, _AL_CENTER, _F_10_DARK
 
-        c_acc = ws.cell(r1, 4, tx.account_display_name)
+        c_acc = set_text_cell(ws, r1, 4, tx.account_display_name)
         c_acc.alignment, c_acc.font = _AL_LEFT, _F_10_DARK
 
-        c_cat = ws.cell(r1, 5, item.category)
+        c_cat = set_text_cell(ws, r1, 5, item.category)
         c_cat.alignment, c_cat.font = _AL_LEFT, _F_10_DARK
 
-        c_desc = ws.cell(r1, 6, item.description)
+        c_desc = set_text_cell(ws, r1, 6, item.description)
         c_desc.alignment, c_desc.font = _AL_LEFT_WRAP, _F_10_DARK
 
         p_final, p_pre, p_tax = ws.cell(r1, 7), ws.cell(r2, 7), ws.cell(r3, 7)
         if item.pre_tax_price is not None:
-            p_pre.value = float(quantize_money(item.pre_tax_price))
+            p_pre.value = decimal_to_excel_number(item.pre_tax_price)
             p_pre.number_format = curr_fmt
             if item.tax_amount is not None:
-                p_tax.value = float(quantize_money(item.tax_amount))
+                p_tax.value = decimal_to_excel_number(item.tax_amount)
                 p_tax.number_format = curr_fmt
                 expr = f"=G{r2}+G{r3}"
             else:
@@ -894,7 +995,7 @@ def _write_tx_item_rows(
                 expr += f"+{quantize_money(item.service_charge_amount):.2f}"
             p_final.value = expr
         else:
-            p_final.value = float(quantize_money(item.final_price))
+            p_final.value = decimal_to_excel_number(item.final_price)
 
         p_final.number_format, p_final.font, p_final.alignment = curr_fmt, _F_10_DARK, _AL_RIGHT
         p_pre.font, p_pre.alignment = _F_9_MUTED, _AL_RIGHT
@@ -910,12 +1011,12 @@ def _write_tx_item_rows(
             bal_c.value = f"={prev_h}"
         bal_c.number_format, bal_c.font, bal_c.alignment = curr_fmt, _F_10_DARK, _AL_RIGHT
 
-        c_gps = ws.cell(r1, 9, tx.gps_coordinates or "")
+        c_gps = set_text_cell(ws, r1, 9, tx.gps_coordinates or "")
         c_gps.alignment, c_gps.font = _AL_LEFT, _F_9_SLATE
-        c_loc = ws.cell(r2, 9, tx.location_name or "")
+        c_loc = set_text_cell(ws, r2, 9, tx.location_name or "")
         c_loc.alignment, c_loc.font = _AL_LEFT, _F_9_MUTED
 
-        proof_c = ws.cell(r1, 10, proof_text)
+        proof_c = set_text_cell(ws, r1, 10, proof_text)
         proof_c.alignment = _AL_LEFT_WRAP
         if proof_hyperlink and proof_text:
             proof_c.hyperlink = proof_hyperlink
@@ -926,15 +1027,15 @@ def _write_tx_item_rows(
         t_c = ws.cell(r2, 3, tx.local_time)
         t_c.number_format, t_c.alignment, t_c.font = TIME_FMT, _AL_CENTER, _F_9_SLATE
 
-        c_sub = ws.cell(r2, 5, item.subcategory)
+        c_sub = set_text_cell(ws, r2, 5, item.subcategory)
         c_sub.alignment, c_sub.font = _AL_LEFT, _F_9_MUTED
 
         sec_note = _item_secondary_note(tx, item)
         if sec_note:
-            c_note = ws.cell(r2, 6, sec_note)
+            c_note = set_text_cell(ws, r2, 6, sec_note)
             c_note.font, c_note.alignment = _F_8_ITALIC_MUTED, _AL_LEFT
 
-        country_c = ws.cell(r3, 3, tx.country)
+        country_c = set_text_cell(ws, r3, 3, tx.country)
         country_c.font, country_c.alignment = _F_10_BOLD_COUNTRY, _AL_CENTER
 
         for idx_r, rr in enumerate((r1, r2, r3)):
@@ -978,16 +1079,16 @@ def _write_tx_total_rows(
     tt = ws.cell(tr2, 3, tx.local_time)
     tt.number_format, tt.font, tt.alignment = TIME_FMT, _F_9_BOLD_SLATE, _AL_CENTER
 
-    tc = ws.cell(tr3, 3, tx.country)
+    tc = set_text_cell(ws, tr3, 3, tx.country)
     tc.font, tc.alignment = _F_10_BOLD_COUNTRY, _AL_CENTER
 
-    c_tacc = ws.cell(tr1, 4, tx.account_display_name)
+    c_tacc = set_text_cell(ws, tr1, 4, tx.account_display_name)
     c_tacc.font, c_tacc.alignment = _F_10_BOLD_DARK, _AL_LEFT
 
-    ws.cell(tr1, 5, tx.primary_category).font = _F_10_BOLD_DARK
-    ws.cell(tr2, 5, tx.primary_subcategory).font = _F_9_BOLD_MUTED
+    set_text_cell(ws, tr1, 5, tx.primary_category).font = _F_10_BOLD_DARK
+    set_text_cell(ws, tr2, 5, tx.primary_subcategory).font = _F_9_BOLD_MUTED
 
-    c_sum = ws.cell(tr1, 6, tx.summary_description)
+    c_sum = set_text_cell(ws, tr1, 6, tx.summary_description)
     c_sum.font, c_sum.alignment = t_bold10, _AL_LEFT_WRAP
     if tx.receipt_rounding_adjustment != ZERO:
         ws.cell(
@@ -1016,10 +1117,10 @@ def _write_tx_total_rows(
     tb.value = f"=H{item_first_rows[-1]}" if tx.receipt_rounding_adjustment == ZERO else f"=H{r_after}"
     tb.number_format, tb.font, tb.alignment = curr_fmt, t_bold10, _AL_RIGHT
 
-    ws.cell(tr1, 9, tx.gps_coordinates or "").font = _F_9_SLATE
-    ws.cell(tr2, 9, tx.location_name or "").font = _F_9_MUTED
+    set_text_cell(ws, tr1, 9, tx.gps_coordinates or "").font = _F_9_SLATE
+    set_text_cell(ws, tr2, 9, tx.location_name or "").font = _F_9_MUTED
 
-    tp_cell = ws.cell(tr1, 10, proof_text)
+    tp_cell = set_text_cell(ws, tr1, 10, proof_text)
     tp_cell.alignment = _AL_LEFT_WRAP
     if proof_hyperlink and proof_text:
         tp_cell.hyperlink = proof_hyperlink
@@ -1057,14 +1158,14 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
     if tx.purchase_currency and tx.purchase_amount is not None:
         rate_s = f"@{tx.exchange_rate}" if tx.exchange_rate else ""
         f_meta_parts.append(f"fx={quantize_money(tx.purchase_amount):.2f} {tx.purchase_currency}{rate_s}")
-    ws.cell(mr, 6, " | ".join(f_meta_parts))
+    set_text_cell(ws, mr, 6, " | ".join(f_meta_parts))
 
     if tx.receipt_final_total is not None:
-        rg = ws.cell(mr, 7, float(quantize_money(tx.receipt_final_total)))
+        rg = ws.cell(mr, 7, decimal_to_excel_number(tx.receipt_final_total))
         rg.number_format = currency_number_format(tx.purchase_currency or tx.currency)
         rg.alignment = _AL_RIGHT
     if tx.bank_deduction is not None:
-        rh = ws.cell(mr, 8, float(quantize_money(tx.bank_deduction)))
+        rh = ws.cell(mr, 8, decimal_to_excel_number(tx.bank_deduction))
         rh.number_format = curr_fmt
         rh.alignment = _AL_RIGHT
 
@@ -1075,7 +1176,7 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
         i_parts.append(f"tax={quantize_money(tx.receipt_tax_total):.2f}")
     if tx.receipt_rounding_adjustment != ZERO:
         i_parts.append(f"rnd={quantize_money(tx.receipt_rounding_adjustment):.2f}")
-    ws.cell(mr, 9, " | ".join(i_parts))
+    set_text_cell(ws, mr, 9, " | ".join(i_parts))
 
     j_parts: List[str] = []
     if tx.counterparty_account_id:
@@ -1089,9 +1190,11 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
         j_parts.append(f"bank_ts={tx.bank_timestamp}")
     if tx.bank_timezone:
         j_parts.append(f"bank_tz={tx.bank_timezone}")
+    if tx.html_proof_sha256:
+        j_parts.append(f"proof_sha={tx.html_proof_sha256}")
     if tx.owner_approval and tx.owner_approval.get("commit_approval_id"):
         j_parts.append(f"appr={tx.owner_approval['commit_approval_id']}")
-    ws.cell(mr, 10, " ; ".join(j_parts))
+    set_text_cell(ws, mr, 10, " ; ".join(j_parts))
 
     for cc in range(2, 11):
         cell = ws.cell(mr, cc)
@@ -1211,27 +1314,31 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     side = Side(style="thin", color=palette["border"])
     border = Border(left=side, right=side, top=side, bottom=side)
     curr_fmt = currency_number_format(ob.currency)
+    ob_bold = Font(name="Calibri", size=9, bold=True, color=palette["text"])
+    ob_plain = Font(name="Calibri", size=9, color=palette["text"])
+    ob_italic = Font(name="Calibri", size=9, italic=True, color=palette["text"])
+    sub_date_font = Font(name="Calibri", size=8, color="486581")
+    sub_ctry_font = Font(name="Calibri", size=8, bold=True, color=COUNTRY_TEXT_COLOR)
+    sub_desc_font = Font(name="Calibri", size=8, color="334E68")
+    sub_amt_font = Font(name="Calibri", size=9, bold=True, color="1B5E20")
+    sub_link_font = Font(name="Calibri", size=8, color=LINK_TEXT_COLOR, underline="single")
 
     r = start_row
-    ws.cell(r, 2, ob.obligation_id).font = Font(name="Calibri", size=9, bold=True, color=palette["text"])
-    ws.cell(r, 2).alignment = Alignment(horizontal="center", vertical="center")
+    c_oid = set_text_cell(ws, r, 2, ob.obligation_id)
+    c_oid.font, c_oid.alignment = ob_bold, _AL_CENTER
 
-    ws.cell(r, 3, f"{ob.counterparty} [{ob.obligation_type}]").font = Font(
-        name="Calibri", size=9, bold=True, color=palette["text"]
-    )
-    ws.cell(r, 3).alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    c_cp = set_text_cell(ws, r, 3, f"{ob.counterparty} [{ob.obligation_type}]")
+    c_cp.font, c_cp.alignment = ob_bold, _AL_CENTER_WRAP
 
-    ws.cell(r, 4, ob.status).font = Font(name="Calibri", size=9, bold=True, color=palette["text"])
-    ws.cell(r, 4).alignment = Alignment(horizontal="center", vertical="center")
+    c_st = set_text_cell(ws, r, 4, ob.status)
+    c_st.font, c_st.alignment = ob_bold, _AL_CENTER
 
     ws.merge_cells(start_row=r, start_column=5, end_row=r, end_column=6)
-    ws.cell(r, 5, ob.render_status_text()).font = Font(name="Calibri", size=9, bold=True, color=palette["text"])
-    ws.cell(r, 5).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    c_sum = set_text_cell(ws, r, 5, ob.render_status_text())
+    c_sum.font, c_sum.alignment = ob_bold, _AL_LEFT_WRAP
 
-    g_c = ws.cell(r, 7, float(quantize_money(ob.original_amount)))
-    g_c.number_format = curr_fmt
-    g_c.font = Font(name="Calibri", size=9, bold=True, color=palette["text"])
-    g_c.alignment = Alignment(horizontal="right", vertical="center")
+    g_c = ws.cell(r, 7, decimal_to_excel_number(ob.original_amount))
+    g_c.number_format, g_c.font, g_c.alignment = curr_fmt, ob_bold, _AL_RIGHT
 
     settled_c = ws.cell(r, 9)
     n_rep = len(ob.settlements)
@@ -1244,16 +1351,12 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
         else:
             settled_c.value = f"=SUM(I{first_rep}:I{last_rep})"
     else:
-        settled_c.value = float(adj_loss)
-    settled_c.number_format = curr_fmt
-    settled_c.font = Font(name="Calibri", size=9, bold=True, color=palette["text"])
-    settled_c.alignment = Alignment(horizontal="right", vertical="center")
+        settled_c.value = decimal_to_excel_number(adj_loss)
+    settled_c.number_format, settled_c.font, settled_c.alignment = curr_fmt, ob_bold, _AL_RIGHT
 
     rem_c = ws.cell(r, 8)
     rem_c.value = 0.00 if ob.status in ("TREAT", "NO REPAYMENT REQUIRED") else f"=MAX(0,G{r}-I{r})"
-    rem_c.number_format = curr_fmt
-    rem_c.font = Font(name="Calibri", size=9, bold=True, color=palette["text"])
-    rem_c.alignment = Alignment(horizontal="right", vertical="center")
+    rem_c.number_format, rem_c.font, rem_c.alignment = curr_fmt, ob_bold, _AL_RIGHT
 
     ref_cell = ws.cell(r, 10)
     if ob.settlements:
@@ -1262,18 +1365,16 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
         last_s = ob.settlements[-1]
         if last_s.target_workbook_rel and last_s.target_sheet:
             ref_cell.hyperlink = f"{last_s.target_workbook_rel}#{quote_sheet_name(last_s.target_sheet)}!B1"
-            ref_cell.font = Font(name="Calibri", size=9, color=LINK_TEXT_COLOR, underline="single")
+            ref_cell.font = _F_9_LINK
         elif last_s.target_sheet:
             ref_cell.hyperlink = f"#{quote_sheet_name(last_s.target_sheet)}!B1"
-            ref_cell.font = Font(name="Calibri", size=9, color=LINK_TEXT_COLOR, underline="single")
+            ref_cell.font = _F_9_LINK
         else:
-            ref_cell.font = Font(name="Calibri", size=9, color=palette["text"])
+            ref_cell.font = ob_plain
     else:
-        ref_cell.value = (
-            "No repayments yet" if ob.status not in ("TREAT", "FORFEITED", "WRITTEN OFF") else ob.status
-        )
-        ref_cell.font = Font(name="Calibri", size=9, italic=True, color=palette["text"])
-    ref_cell.alignment = Alignment(horizontal="left", vertical="center")
+        ref_cell.value = "No repayments yet" if ob.status not in CLOSED_OBLIGATION_STATUSES else ob.status
+        ref_cell.font = ob_italic
+    ref_cell.alignment = _AL_LEFT
 
     for cc in range(2, 11):
         ws.cell(r, cc).fill = fill
@@ -1282,33 +1383,29 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
 
     next_r = r + 1
     for s in ob.settlements:
-        ws.cell(next_r, 2, f"↳ Tx {s.settlement_tx_id}").font = Font(name="Calibri", size=9, color="334E68")
-        ws.cell(next_r, 2).alignment = Alignment(horizontal="center", vertical="center")
-        ws.cell(next_r, 3, f"{s.local_date} {s.local_time}".strip()).font = Font(
-            name="Calibri", size=8, color="486581"
-        )
-        ws.cell(next_r, 3).alignment = Alignment(horizontal="center", vertical="center")
-        ws.cell(next_r, 4, s.country).font = Font(name="Calibri", size=8, bold=True, color=COUNTRY_TEXT_COLOR)
-        ws.cell(next_r, 4).alignment = Alignment(horizontal="center", vertical="center")
+        c_b = set_text_cell(ws, next_r, 2, f"↳ Tx {s.settlement_tx_id}")
+        c_b.font, c_b.alignment = _F_9_SLATE, _AL_CENTER
+        c_dt = set_text_cell(ws, next_r, 3, f"{s.local_date} {s.local_time}".strip())
+        c_dt.font, c_dt.alignment = sub_date_font, _AL_CENTER
+        c_ct = set_text_cell(ws, next_r, 4, s.country)
+        c_ct.font, c_ct.alignment = sub_ctry_font, _AL_CENTER
         ws.merge_cells(start_row=next_r, start_column=5, end_row=next_r, end_column=8)
         desc = s.note or f"Settlement payment via Transaction {s.settlement_tx_id}"
-        ws.cell(next_r, 5, desc).font = Font(name="Calibri", size=8, color="334E68")
-        ws.cell(next_r, 5).alignment = Alignment(horizontal="left", vertical="center")
+        c_ds = set_text_cell(ws, next_r, 5, desc)
+        c_ds.font, c_ds.alignment = sub_desc_font, _AL_LEFT
 
-        amt_c = ws.cell(next_r, 9, float(quantize_money(s.amount)))
-        amt_c.number_format = curr_fmt
-        amt_c.font = Font(name="Calibri", size=9, bold=True, color="1B5E20")
-        amt_c.alignment = Alignment(horizontal="right", vertical="center")
+        amt_c = ws.cell(next_r, 9, decimal_to_excel_number(s.amount))
+        amt_c.number_format, amt_c.font, amt_c.alignment = curr_fmt, sub_amt_font, _AL_RIGHT
 
         lnk_c = ws.cell(next_r, 10, f"Tx {s.settlement_tx_id}")
         if s.target_workbook_rel and s.target_sheet:
             lnk_c.hyperlink = f"{s.target_workbook_rel}#{quote_sheet_name(s.target_sheet)}!B1"
-            lnk_c.font = Font(name="Calibri", size=8, color=LINK_TEXT_COLOR, underline="single")
+            lnk_c.font = sub_link_font
         elif s.target_sheet:
             lnk_c.hyperlink = f"#{quote_sheet_name(s.target_sheet)}!B1"
-            lnk_c.font = Font(name="Calibri", size=8, color=LINK_TEXT_COLOR, underline="single")
+            lnk_c.font = sub_link_font
         else:
-            lnk_c.font = Font(name="Calibri", size=8, color="486581")
+            lnk_c.font = sub_date_font
 
         for cc in range(2, 11):
             ws.cell(next_r, cc).fill = sub_fill
@@ -1376,13 +1473,19 @@ def rebuild_sheet_with_transactions(
     is_master: bool = False,
     master_balance_overrides: Optional[Dict[Tuple[str, str], Decimal]] = None,
 ) -> Any:
-    sheet_name = sanitize_sheet_title(cycle_title)
+    existing_sn = resolve_cycle_sheet_name(wb, cycle_title)
     existing_idx = None
-    if sheet_name in wb.sheetnames:
-        existing_idx = wb.sheetnames.index(sheet_name)
-        del wb[sheet_name]
+    if existing_sn is not None:
+        existing_idx = wb.sheetnames.index(existing_sn)
+        del wb[existing_sn]
+    sheet_name = sanitize_sheet_title(cycle_title, existing_sheet_map=_workbook_sheet_heading_map(wb))
 
-    carry_formula = _build_carry_formula(wb, carry_from_sheet, is_master)
+    resolved_carry = (
+        carry_from_sheet
+        if (carry_from_sheet and carry_from_sheet in wb.sheetnames)
+        else (resolve_cycle_sheet_name(wb, carry_from_sheet) if carry_from_sheet else None)
+    )
+    carry_formula = _build_carry_formula(wb, resolved_carry, is_master)
 
     ws = wb.create_sheet(title=sheet_name, index=existing_idx)
     _setup_sheet_layout(
@@ -1468,14 +1571,43 @@ def _coerce_excel_time(val: Any) -> Optional[time]:
     return None
 
 
-def _infer_flow_from_formula(formula_val: Any) -> str:
+def _infer_flow_from_formula(
+    formula_val: Any,
+    *,
+    balance_before: Optional[Decimal] = None,
+    balance_after: Optional[Decimal] = None,
+    verified_total: Optional[Decimal] = None,
+) -> str:
+    """Infer transaction flow direction from tokenized formula operators (never raw substring match),
+    falling back to evaluated balance delta when a manually authored formula lacks a single +/- op.
+    """
     if isinstance(formula_val, str) and formula_val.startswith("="):
-        expr = formula_val.replace(" ", "")
-        if "-" in expr:
+        expr = formula_val[1:]
+        pos = 0
+        ops: List[str] = []
+        tokens_ok = True
+        while pos < len(expr):
+            m = TOKEN_RE.match(expr, pos)
+            if not m:
+                tokens_ok = False
+                break
+            if m.lastgroup == "OP" and m.group() in ("+", "-"):
+                ops.append(m.group())
+            pos = m.end()
+        if tokens_ok:
+            if "-" in ops and "+" not in ops:
+                return "outgoing"
+            if "+" in ops and "-" not in ops:
+                return "incoming"
+            if not ops:
+                return "non_monetary"
+    if balance_before is not None and balance_after is not None:
+        if balance_after < balance_before:
             return "outgoing"
-        if "+" in expr:
+        if balance_after > balance_before:
             return "incoming"
-        return "non_monetary"
+        if verified_total is not None and verified_total > ZERO:
+            return "non_monetary"
     return "outgoing"
 
 
@@ -1558,12 +1690,15 @@ def workbook_has_content_or_formulas(workbook_path: Path) -> bool:
     try:
         for sn in ro_wb.sheetnames:
             rws = ro_wb[sn]
-            for r_vals in rws.iter_rows(min_row=1, max_col=10, values_only=True):
-                b_val = r_vals[1] if len(r_vals) > 1 else None
+            for row in rws.iter_rows(min_row=1, max_col=10):
+                b_val = row[1].value if len(row) > 1 else None
                 if isinstance(b_val, str) and b_val.strip().startswith("TRANSACTION "):
                     return True
-                for v in r_vals:
-                    if isinstance(v, str) and (v.startswith("=") or v.strip().startswith("#")):
+                for cell in row:
+                    v = cell.value
+                    if cell.data_type == "f" and isinstance(v, str) and v.startswith("="):
+                        return True
+                    if isinstance(v, str) and v.strip().startswith("#"):
                         return True
         return False
     finally:
@@ -1656,6 +1791,7 @@ def _parse_meta_row(
         "utc_off": None,
         "bank_ts": None,
         "bank_tz": None,
+        "proof_sha": None,
         "appr_id": None,
     }
     c_val = str(ws.cell(mr, 3).value or "")
@@ -1724,6 +1860,8 @@ def _parse_meta_row(
             meta["bank_ts"] = p[8:].strip() or None
         elif p.startswith("bank_tz="):
             meta["bank_tz"] = p[8:].strip() or None
+        elif p.startswith("proof_sha="):
+            meta["proof_sha"] = p[10:].strip() or None
         elif p.startswith("appr="):
             meta["appr_id"] = p[5:].strip() or None
     return meta
@@ -1790,7 +1928,20 @@ def _parse_block_obligations(
         sum_rep = quantize_money(sum((s.amount for s in settlements_list), ZERO))
         settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_rep)
         extra_loss = max(ZERO, quantize_money(settled_tot_d - sum_rep))
-        if status == "FORFEITED":
+        m_forf = _OB_FORFEITED_RE.search(summary_txt)
+        m_wo = _OB_WRITTEN_OFF_RE.search(summary_txt)
+        if extra_loss > ZERO and (m_forf or m_wo):
+            forf_parsed = quantize_money(m_forf.group(1)) if m_forf else None
+            wo_parsed = quantize_money(m_wo.group(1)) if m_wo else None
+            if forf_parsed is not None and wo_parsed is not None and quantize_money(forf_parsed + wo_parsed) == extra_loss:
+                forf_amt, wo_amt = forf_parsed, wo_parsed
+            elif forf_parsed is not None and forf_parsed <= extra_loss:
+                forf_amt, wo_amt = forf_parsed, quantize_money(extra_loss - forf_parsed)
+            elif wo_parsed is not None and wo_parsed <= extra_loss:
+                wo_amt, forf_amt = wo_parsed, quantize_money(extra_loss - wo_parsed)
+            else:
+                forf_amt, wo_amt = extra_loss, ZERO
+        elif status == "FORFEITED":
             forf_amt, wo_amt = extra_loss, ZERO
         elif status == "WRITTEN OFF":
             forf_amt, wo_amt = ZERO, extra_loss
@@ -1887,13 +2038,19 @@ def parse_canonical_workbook(
 
     records: List[TransactionRecord] = []
     lb_by_sheet: Optional[Dict[str, Tuple[Optional[Decimal], int]]] = None
+    lb_by_cycle: Optional[Dict[str, str]] = None
     if out_latest_balances is not None:
         lb_by_sheet = {}
+        lb_by_cycle = {}
         out_latest_balances["sheets"] = list(wb.sheetnames)
         out_latest_balances["by_sheet"] = lb_by_sheet
+        out_latest_balances["by_cycle"] = lb_by_cycle
     try:
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
+            cycle_heading_raw = str(ws["B2"].value or "").strip()
+            if lb_by_cycle is not None and cycle_heading_raw and "Uninitialized" not in cycle_heading_raw:
+                lb_by_cycle[cycle_heading_raw] = sheet_name
             blocks = find_transaction_blocks(ws)
             if not blocks:
                 if lb_by_sheet is not None:
@@ -1908,7 +2065,7 @@ def parse_canonical_workbook(
                     last_r,
                 )
 
-            cycle_heading = str(ws["B2"].value or "").strip()
+            cycle_heading = cycle_heading_raw
             if not cycle_heading or "Uninitialized" in cycle_heading:
                 cycle_heading = sheet_name
 
@@ -1927,7 +2084,12 @@ def parse_canonical_workbook(
                 verified_total = quantize_money(verified_amt_raw if verified_amt_raw is not None else ZERO)
                 bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO)
                 bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before)
-                flow_direction = _infer_flow_from_formula(ws.cell(r_after, 8).value)
+                flow_direction = _infer_flow_from_formula(
+                    ws.cell(r_after, 8).value,
+                    balance_before=bal_before,
+                    balance_after=bal_after,
+                    verified_total=verified_total,
+                )
 
                 items: List[TransactionItem] = []
                 total_row: Optional[int] = None
@@ -2091,6 +2253,7 @@ def parse_canonical_workbook(
                         obligations=obligations,
                         evidence=_parse_proof_labels_to_evidence(proof_text, proof_link),
                         html_proof_relative_path=proof_rel_from_root,
+                        html_proof_sha256=meta.get("proof_sha"),
                         owner_approval=({"commit_approval_id": meta_appr_id} if meta_appr_id else {}),
                         is_canonical=local_dt >= CANONICAL_START_DATE,
                     )
@@ -2255,7 +2418,12 @@ def parse_master_workbook(
                 verified_total = quantize_money(verified_raw if verified_raw is not None else ZERO)
                 bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO)
                 bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before)
-                flow_direction = _infer_flow_from_formula(ws.cell(r_after, 8).value)
+                flow_direction = _infer_flow_from_formula(
+                    ws.cell(r_after, 8).value,
+                    balance_before=bal_before,
+                    balance_after=bal_after,
+                    verified_total=verified_total,
+                )
 
                 items: List[Dict[str, Any]] = []
                 total_row: Optional[int] = None
@@ -2398,16 +2566,29 @@ def verify_workbook_block_formula_semantics(
         by_tx_id.setdefault(tid, []).append(msg)
 
     try:
+        prev_sheet_closing: Optional[Decimal] = None
+        prev_sheet_name: Optional[str] = None
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
             blocks = find_transaction_blocks(ws)
-            if not blocks:
-                continue
-
             opening_raw = evaluator.get_cell_value(sheet_name, "H4") if not is_master else None
-            prev_bal_after: Optional[Decimal] = (
+            opening_dec: Optional[Decimal] = (
                 quantize_money(opening_raw) if (not is_master and opening_raw is not None) else None
             )
+            if not is_master and prev_sheet_closing is not None and opening_dec is not None:
+                if opening_dec != prev_sheet_closing:
+                    errors.append(
+                        f"Balance continuity broken across sheets in {workbook_path.name}: "
+                        f"sheet '{prev_sheet_name}' closed at {prev_sheet_closing:.2f}, "
+                        f"but sheet '{sheet_name}' opens at {opening_dec:.2f}."
+                    )
+            if not blocks:
+                if not is_master and opening_dec is not None:
+                    prev_sheet_closing = opening_dec
+                    prev_sheet_name = sheet_name
+                continue
+
+            prev_bal_after: Optional[Decimal] = opening_dec
 
             for blk in blocks:
                 tid = blk["tx_id"]
@@ -2439,7 +2620,12 @@ def verify_workbook_block_formula_semantics(
                     if blk.get("meta_row") is not None
                     else {}
                 )
-                flow = meta.get("flow_direction") or _infer_flow_from_formula(ws.cell(r_after, 8).value)
+                flow = meta.get("flow_direction") or _infer_flow_from_formula(
+                    ws.cell(r_after, 8).value,
+                    balance_before=b_bef,
+                    balance_after=b_aft,
+                    verified_total=v_amt,
+                )
                 rnd_adj = meta.get("receipt_rnd", ZERO)
 
                 expected_aft = (
@@ -2572,16 +2758,19 @@ def verify_workbook_block_formula_semantics(
                                 tid,
                                 f"Tx {tid} obligation {ob_id}: Remaining ({rem_v:.2f}) != max(0, {orig_v:.2f} - {set_v:.2f}) = {exp_rem:.2f}.",
                             )
-                        if status == "RESOLVED" and rem_v != ZERO:
+                        if status in ("RESOLVED", "FORFEITED", "WRITTEN OFF", "FORFEITED / WRITTEN OFF") and rem_v != ZERO:
                             _add_tx_err(
                                 tid,
-                                f"Tx {tid} obligation {ob_id}: Marked RESOLVED but remaining is {rem_v:.2f}.",
+                                f"Tx {tid} obligation {ob_id}: Marked {status} but remaining is {rem_v:.2f}.",
                             )
                         if status == "UNRESOLVED" and set_v > ZERO:
                             _add_tx_err(
                                 tid,
                                 f"Tx {tid} obligation {ob_id}: Marked UNRESOLVED but settled amount is {set_v:.2f}.",
                             )
+            if not is_master and prev_bal_after is not None:
+                prev_sheet_closing = prev_bal_after
+                prev_sheet_name = sheet_name
     finally:
         if owns_wb:
             wb.close()
@@ -2624,7 +2813,7 @@ def compute_workbook_financial_digest(
                     else:
                         v_norm = v
                     eval_v = None
-                    if isinstance(v, str) and v.startswith("="):
+                    if cell.data_type == "f" and isinstance(v, str) and v.startswith("="):
                         ev = evaluator.get_cell_value(sheet_name, cell.coordinate)
                         eval_v = str(ev) if ev is not None else None
                     if v_norm is not None or link is not None:

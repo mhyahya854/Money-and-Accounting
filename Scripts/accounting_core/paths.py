@@ -10,13 +10,14 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional, Tuple
+from typing import Any, Iterable, Iterator, List, Optional, Tuple
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
@@ -42,8 +43,29 @@ def is_symlink_or_junction(path: Path) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _fsync_directory(dir_path: Path) -> None:
+    """Flush parent directory metadata to durable storage on POSIX filesystems."""
+    if os.name == "nt":
+        return
+    try:
+        dir_fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def atomic_replace_file(src_tmp: Path, target_path: Path) -> None:
+    """Atomically replace `target_path` with `src_tmp` and fsync the parent directory on POSIX."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(str(src_tmp), str(target_path))
+    _fsync_directory(target_path.parent)
+
+
 def atomic_write_text(target_path: Path, content: str) -> None:
-    """Atomically write UTF-8 text via sibling temp file + fsync + `os.replace()`."""
+    """Atomically write UTF-8 text via sibling temp file + fsync + durable `os.replace()`."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target_path.name}.", suffix=".tmp", dir=str(target_path.parent)
@@ -53,12 +75,30 @@ def atomic_write_text(target_path: Path, content: str) -> None:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, str(target_path))
+        atomic_replace_file(Path(tmp_name), target_path)
     except Exception:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
+        raise
+
+
+def atomic_copy_file(src: Path, dst: Path) -> None:
+    """Atomically copy `src` to `dst` via sibling temp file + fsync + durable `os.replace()`."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".copy_{dst.name}_", suffix=".tmp", dir=str(dst.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with src.open("rb") as f_in, os.fdopen(fd, "wb") as f_out:
+            shutil.copyfileobj(f_in, f_out, length=65536)
+            f_out.flush()
+            os.fsync(f_out.fileno())
+        atomic_replace_file(tmp_path, dst)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -91,22 +131,65 @@ def reexec_in_local_venv(script_file: str | Path) -> None:
             pass
 
 
+def discover_account_workbooks(
+    paths: "ProjectPaths",
+    accounts: Iterable[Any],
+    *,
+    ignore_missing_year_dirs: Optional[set[Path]] = None,
+) -> Tuple[List[Tuple[Any, int, Path, Path]], List[str]]:
+    """Discover all canonical yearly account workbooks AND report every missing account folder,
+    missing yearly workbook, or account with zero canonical workbooks instead of silently skipping.
+    `ignore_missing_year_dirs` is reserved for crash recovery of an in-flight checkpoint that created
+    a new year directory before writing `<YYYY>.xlsx`.
+    """
+    found: List[Tuple[Any, int, Path, Path]] = []
+    errors: List[str] = []
+    ignored = {p.resolve() for p in ignore_missing_year_dirs} if ignore_missing_year_dirs else set()
+    for acc in accounts:
+        try:
+            acc_dir = paths.account_folder(acc.relative_folder)
+        except ValueError as exc:
+            errors.append(
+                f"Invalid account folder path '{acc.relative_folder}' for {acc.account_id} ({acc.display_name}): {exc}"
+            )
+            continue
+        if not acc_dir.exists():
+            errors.append(
+                f"Missing canonical account folder '{acc.relative_folder}' for registered account "
+                f"{acc.account_id} ({acc.display_name})."
+            )
+            continue
+        year_dirs = sorted(
+            (p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit() and len(p.name) == 4),
+            key=lambda p: (int(p.name), p.name),
+        )
+        if not year_dirs:
+            errors.append(
+                f"Missing canonical yearly directory/workbook for registered account "
+                f"{acc.account_id} ({acc.display_name}) under '{acc.relative_folder}'."
+            )
+            continue
+        for y_dir in year_dirs:
+            wb_path = y_dir / f"{y_dir.name}.xlsx"
+            if wb_path.exists():
+                found.append((acc, int(y_dir.name), y_dir, wb_path))
+            elif y_dir.resolve() in ignored:
+                continue
+            else:
+                wb_rel = paths.to_relative_posix(wb_path)
+                errors.append(
+                    f"Missing canonical account workbook '{wb_rel}' "
+                    f"({acc.account_id} {acc.display_name}, year {y_dir.name})."
+                )
+    return found, errors
+
+
 def iter_account_workbooks(
     paths: "ProjectPaths", accounts: Iterable[Any]
 ) -> Iterator[Tuple[Any, int, Path, Path]]:
     """Yield `(account, year, year_dir, workbook_path)` for every existing account yearly workbook."""
-    for acc in accounts:
-        acc_dir = paths.account_folder(acc.relative_folder)
-        if not acc_dir.exists():
-            continue
-        year_dirs = sorted(
-            (p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()),
-            key=lambda p: (int(p.name), p.name),
-        )
-        for y_dir in year_dirs:
-            wb_path = y_dir / f"{y_dir.name}.xlsx"
-            if wb_path.exists():
-                yield acc, int(y_dir.name), y_dir, wb_path
+    found, _ = discover_account_workbooks(paths, accounts)
+    yield from found
 
 
 def format_unreadable_wb_error(
@@ -227,15 +310,28 @@ class ProjectPaths:
         return self.root.parent / "Travel" / "Location-Timeline.json"
 
     def resolve_relative(self, rel_path: str | Path) -> Path:
-        """Resolve a stored POSIX relative path safely inside the project root."""
-        p = Path(str(rel_path).replace("\\", "/"))
-        if p.is_absolute():
-            return p
-        return (self.root / p).resolve()
+        """Resolve a project path strictly inside the authorized project root."""
+        raw_str = str(rel_path)
+        if "\x00" in raw_str:
+            raise ValueError(f"Invalid NUL byte in path: {rel_path!r}")
+        root_res = self.root.resolve()
+        p = Path(raw_str.replace("\\", "/"))
+        resolved = p.resolve() if p.is_absolute() else (root_res / p).resolve()
+        if not resolved.is_relative_to(root_res):
+            raise ValueError(
+                f"Path containment violation: '{rel_path}' resolves outside authorized project root '{root_res}'."
+            )
+        return resolved
 
     def to_relative_posix(self, path: Path) -> str:
         """Convert a path inside the project root to a portable POSIX relative path."""
-        return Path(os.path.relpath(path.resolve(), self.root.resolve())).as_posix()
+        root_res = self.root.resolve()
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root_res):
+            raise ValueError(
+                f"Path containment violation: '{path}' lies outside authorized project root '{root_res}'."
+            )
+        return resolved.relative_to(root_res).as_posix()
 
     def relative_hyperlink(self, from_file: Path, target_file: Path) -> str:
         """Return a portable POSIX relative hyperlink from one file to another."""

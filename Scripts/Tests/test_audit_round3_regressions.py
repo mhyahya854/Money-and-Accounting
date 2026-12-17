@@ -907,6 +907,11 @@ def test_r3_07_interrupted_evidence_cleanup_and_corrupted_journal_fail_closed(sa
     assert r1["ok"] is True
     proof_path = paths.resolve_relative(r1["html_proof"])
     assert raw1.exists() and raw2.exists() and proof_path.exists()
+    ext_backup = paths.root.parent / f"{paths.root.name}_ext_backup"
+    ext_html = ext_backup / r1["html_proof"]
+    ext_html.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(proof_path, ext_html)
+    reg.set_state("External Backup Root", str(ext_backup))
 
     del_appr = record_owner_deletion_approval(
         paths,

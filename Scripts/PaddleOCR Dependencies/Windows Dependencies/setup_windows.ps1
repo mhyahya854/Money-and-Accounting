@@ -38,8 +38,32 @@ try {
 
     if ($Offline) {
         Write-Output "Running 100% offline installation from $subDrive\wheels ..."
-        & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" paddlepaddle==3.4.0
-        & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" -r "$subDrive\requirements-windows.txt"
+        $WheelManifest = Join-Path $ScriptDir "wheels-windows.sha256"
+        if (Test-Path $WheelManifest) {
+            Write-Output "Verifying wheel SHA-256 checksums against wheels-windows.sha256..."
+            foreach ($line in Get-Content $WheelManifest) {
+                $trimmed = $line.Trim()
+                if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
+                $parts = $trimmed -split "\s+", 2
+                if ($parts.Count -ne 2) { throw "Malformed line in wheels-windows.sha256: $line" }
+                $expectedHash = $parts[0].ToLowerInvariant()
+                $wheelName = $parts[1].Trim()
+                $wheelPath = Join-Path $WheelsDir $wheelName
+                if (-not (Test-Path $wheelPath)) { throw "Missing offline wheel: $wheelName" }
+                $actualHash = (Get-FileHash -Path $wheelPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualHash -ne $expectedHash) {
+                    throw "Wheel SHA-256 mismatch for ${wheelName}: expected $expectedHash, got $actualHash"
+                }
+            }
+            Write-Output "All wheel SHA-256 checksums verified."
+        }
+        if (Test-Path $LockFile) {
+            & $VenvPy -m pip install --no-index --no-deps --find-links "$subDrive\wheels" -r "$subDrive\requirements-windows.lock.txt"
+        } else {
+            & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" paddlepaddle==3.4.0
+            & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" -r "$subDrive\requirements-windows.txt"
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Offline pip install failed with exit code $LASTEXITCODE." }
     } else {
         & $VenvPy -m pip install --upgrade pip wheel setuptools
         Write-Output "Installing PaddlePaddle CPU..."

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from datetime import date, datetime
 from decimal import Decimal
@@ -20,11 +21,16 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from .constants import SAME_CURRENCY_TRANSFER_TYPES, TRANSFER_TRANSACTION_TYPES
+from .constants import (
+    SAME_CURRENCY_TRANSFER_TYPES,
+    TRANSFER_TRANSACTION_TYPES,
+    validate_supported_schema_version,
+)
 from .excel_engine import (
     _infer_flow_from_formula,
     atomic_save_workbook,
     get_latest_account_balance,
+    set_text_cell,
 )
 from .locking import ExecutionLock
 from .models import AccountRecord
@@ -38,9 +44,9 @@ from .numbering import (
 )
 from .paths import (
     ProjectPaths,
+    discover_account_workbooks,
     format_unreadable_wb_error,
     is_symlink_or_junction,
-    iter_account_workbooks,
 )
 
 
@@ -245,49 +251,56 @@ RESERVATION_HEADERS = [
     "Original Filenames JSON",
 ]
 
+DEFAULT_MAX_ACTIVE_RESERVATION_ROWS = 50_000
+MAX_YEARLY_ARCHIVE_ROWS = 500_000  # shortcut: splits yearly archive into _partN if single year exceeds 500k rows
+
 STATE_KEYS_DEFAULTS = [
     ("Last Assigned Canonical Transaction Number", "0", "Global monotonic counter; never resets or reuses IDs."),
     ("Canonical Accounting Start Date", "2026-12-21", "Transactions on or after this local date are canonical."),
     ("Current Active Income Cycle", "", "Deferred until owner authorizes live accounting."),
     ("Master Sync SHA256 (JSON)", "{}", "SHA-256 fingerprints of last generated Master workbooks by year."),
+    ("Bank Statement Registry SHA256 (JSON)", "{}", "SHA-256 fingerprints of finalized bank statement registries by account."),
+    ("Reservation Archive Index (JSON)", "{}", "Yearly archived reservation workbooks preserving 100+ year bounded capacity."),
+    ("External Backup Root", "", "Optional external backup root verified prior to irreversible raw evidence deletion."),
     ("Registry Schema Version", "1.0.0", "Account Registry workbook format version."),
 ]
 
+_REG_HDR_FILL = PatternFill("solid", fgColor="1F3A5F")
+_REG_HDR_FONT = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+_REG_HDR_SIDE = Side(style="thin", color="BCCCDC")
+_REG_HDR_BORDER = Border(left=_REG_HDR_SIDE, right=_REG_HDR_SIDE, top=_REG_HDR_SIDE, bottom=_REG_HDR_SIDE)
+_REG_HDR_ALIGN = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+_REG_DATA_SIDE = Side(style="thin", color="D9E2EC")
+_REG_DATA_BORDER = Border(left=_REG_DATA_SIDE, right=_REG_DATA_SIDE, top=_REG_DATA_SIDE, bottom=_REG_DATA_SIDE)
+_REG_FILL_WHITE = PatternFill("solid", fgColor="FFFFFF")
+_REG_FILL_ZEBRA = PatternFill("solid", fgColor="F7FAFC")
+_REG_FILL_CLOSED = PatternFill("solid", fgColor="ECEFF1")
+_REG_FONT_OPEN = Font(name="Calibri", size=10, color="102A43")
+_REG_FONT_CLOSED = Font(name="Calibri", size=10, color="546E7A")
+_REG_ALIGN_CENTER = Alignment(horizontal="center", vertical="center")
+_REG_ALIGN_LEFT = Alignment(horizontal="left", vertical="center")
+
 
 def _style_header_row(ws, row_idx: int, col_count: int) -> None:
-    fill = PatternFill("solid", fgColor="1F3A5F")
-    font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    thin = Side(style="thin", color="BCCCDC")
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
     for col in range(1, col_count + 1):
         c = ws.cell(row=row_idx, column=col)
-        c.fill = fill
-        c.font = font
-        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        c.border = border
+        c.fill = _REG_HDR_FILL
+        c.font = _REG_HDR_FONT
+        c.alignment = _REG_HDR_ALIGN
+        c.border = _REG_HDR_BORDER
     ws.row_dimensions[row_idx].height = 24
 
 
 def _style_data_row(ws, row_idx: int, col_count: int, zebra: bool = False, closed: bool = False) -> None:
-    if closed:
-        bg = "ECEFF1"
-        txt_color = "546E7A"
-    else:
-        bg = "F7FAFC" if zebra else "FFFFFF"
-        txt_color = "102A43"
-    fill = PatternFill("solid", fgColor=bg)
-    font = Font(name="Calibri", size=10, color=txt_color)
-    thin = Side(style="thin", color="D9E2EC")
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    fill = _REG_FILL_CLOSED if closed else (_REG_FILL_ZEBRA if zebra else _REG_FILL_WHITE)
+    font = _REG_FONT_CLOSED if closed else _REG_FONT_OPEN
     for col in range(1, col_count + 1):
         c = ws.cell(row=row_idx, column=col)
         c.fill = fill
         c.font = font
-        c.border = border
-        c.alignment = Alignment(
-            horizontal="center" if col in (1, 5, 6, 7, 8, 9, 10) else "left",
-            vertical="center",
-        )
+        c.border = _REG_DATA_BORDER
+        c.alignment = _REG_ALIGN_CENTER if col in (1, 5, 6, 7, 8, 9, 10) else _REG_ALIGN_LEFT
     ws.row_dimensions[row_idx].height = 20
 
 
@@ -444,8 +457,27 @@ def _append_reservation_row(
         json.dumps(original_filenames or []),
     ]
     for c_idx, val in enumerate(row_vals, start=1):
-        ws_res.cell(row=next_row, column=c_idx, value=val)
+        set_text_cell(ws_res, next_row, c_idx, val)
     _style_data_row(ws_res, next_row, len(RESERVATION_HEADERS), zebra=(next_row % 2 == 0))
+
+
+def _create_reservation_archive_workbook(title_label: str) -> openpyxl.Workbook:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Number Reservations"
+    ws.merge_cells("A1:H1")
+    ws["A1"] = title_label
+    ws["A1"].font = Font(name="Calibri", size=13, bold=True, color="102A43")
+    ws["A1"].alignment = _REG_ALIGN_CENTER
+    ws["A1"].fill = PatternFill("solid", fgColor="D9E2EC")
+    ws.row_dimensions[1].height = 26
+    for idx, h in enumerate(RESERVATION_HEADERS, start=1):
+        ws.cell(row=2, column=idx, value=h)
+    _style_header_row(ws, 2, len(RESERVATION_HEADERS))
+    for idx, width in enumerate([16, 12, 14, 24, 14, 12, 36, 48], start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+    ws.freeze_panes = "A3"
+    return wb
 
 
 class AccountRegistry:
@@ -498,6 +530,13 @@ class AccountRegistry:
                 if k:
                     val = ws_state.cell(row=row_idx, column=2).value
                     state[k] = "" if val is None else str(val)
+            try:
+                validate_supported_schema_version(
+                    state.get("Registry Schema Version"),
+                    context=f"Account Registry '{self.registry_path.name}'",
+                )
+            except ValueError as exc:
+                raise CanonicalIntegrityError(str(exc)) from exc
             self._snap_state = state
             ws_res = wb["Number Reservations"]
             raw_res: List[Tuple[int, Tuple[Any, ...]]] = []
@@ -588,41 +627,88 @@ class AccountRegistry:
                 ws = wb["System State"]
                 for row_idx in range(3, ws.max_row + 1):
                     if str(ws.cell(row=row_idx, column=1).value or "").strip() == key:
-                        ws.cell(row=row_idx, column=2, value=value)
+                        set_text_cell(ws, row_idx, 2, value)
                         self._save_wb(wb)
                         return
                 next_row = ws.max_row + 1
-                ws.cell(row=next_row, column=1, value=key)
-                ws.cell(row=next_row, column=2, value=value)
-                ws.cell(row=next_row, column=3, value=description)
+                set_text_cell(ws, next_row, 1, key)
+                set_text_cell(ws, next_row, 2, value)
+                set_text_cell(ws, next_row, 3, description)
                 _style_data_row(ws, next_row, 3, zebra=(next_row % 2 == 0))
                 self._save_wb(wb)
             finally:
                 wb.close()
 
-    def get_master_sync_hashes(self) -> Dict[str, str]:
-        raw = self.get_state("Master Sync SHA256 (JSON)", "{}").strip()
+    def _get_json_dict_state(self, key: str) -> Dict[str, Any]:
+        raw = self.get_state(key, "{}").strip()
         if not raw:
             return {}
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise CanonicalIntegrityError(
-                f"Corrupted 'Master Sync SHA256 (JSON)' state in Account Registry "
-                f"({self.registry_path.name}): {exc}"
+                f"Corrupted '{key}' state in Account Registry ({self.registry_path.name}): {exc}"
             ) from exc
         if not isinstance(data, dict):
             raise CanonicalIntegrityError(
-                f"Corrupted 'Master Sync SHA256 (JSON)' state in Account Registry "
-                f"({self.registry_path.name}): expected JSON object, got {type(data).__name__}."
+                f"Corrupted '{key}' state in Account Registry ({self.registry_path.name}): "
+                f"expected JSON object, got {type(data).__name__}."
             )
-        return {str(k): str(v) for k, v in data.items()}
+        return data
+
+    def get_master_sync_hashes(self) -> Dict[str, str]:
+        return {str(k): str(v) for k, v in self._get_json_dict_state("Master Sync SHA256 (JSON)").items()}
 
     def set_master_sync_hash(self, year: int, sha256_hex: str) -> None:
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
             hashes = self.get_master_sync_hashes()
             hashes[str(year)] = sha256_hex
             self.set_state("Master Sync SHA256 (JSON)", json.dumps(hashes, sort_keys=True))
+
+    def get_statement_registry_hashes(self) -> Dict[str, str]:
+        return {
+            str(k): str(v)
+            for k, v in self._get_json_dict_state("Bank Statement Registry SHA256 (JSON)").items()
+        }
+
+    def set_statement_registry_hash(self, account_id: str, sha256_hex: str) -> None:
+        with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
+            hashes = self.get_statement_registry_hashes()
+            hashes[account_id.strip().upper()] = sha256_hex
+            self.set_state(
+                "Bank Statement Registry SHA256 (JSON)",
+                json.dumps(hashes, sort_keys=True),
+                description="SHA-256 fingerprints of finalized bank statement registries by account.",
+            )
+
+    def get_reservation_archive_index(self, wb: Optional[openpyxl.Workbook] = None) -> Dict[str, Dict[str, Any]]:
+        if wb is None:
+            raw_dict = self._get_json_dict_state("Reservation Archive Index (JSON)")
+        else:
+            ws_state = wb["System State"]
+            raw_str = "{}"
+            for row_idx in range(3, ws_state.max_row + 1):
+                if str(ws_state.cell(row=row_idx, column=1).value or "").strip() == "Reservation Archive Index (JSON)":
+                    raw_str = str(ws_state.cell(row=row_idx, column=2).value or "{}").strip() or "{}"
+                    break
+            try:
+                raw_dict = json.loads(raw_str)
+            except json.JSONDecodeError as exc:
+                raise CanonicalIntegrityError(
+                    f"Corrupted 'Reservation Archive Index (JSON)' in Account Registry: {exc}"
+                ) from exc
+            if not isinstance(raw_dict, dict):
+                raise CanonicalIntegrityError(
+                    f"Corrupted 'Reservation Archive Index (JSON)' in Account Registry: expected JSON object."
+                )
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, v in raw_dict.items():
+            if not isinstance(v, dict):
+                raise CanonicalIntegrityError(
+                    f"Corrupted reservation archive index entry '{k}': expected JSON object."
+                )
+            out[str(k)] = dict(v)
+        return out
 
     # --- Global Canonical Excel Scanner & Reservation Integrity (Audit Round 2, Section 1) ---
 
@@ -709,9 +795,10 @@ class AccountRegistry:
             else self.list_accounts(include_closed=True)
         )
         discovered: List[Dict[str, Any]] = []
-        scan_errors: List[str] = []
+        found_wbs, missing_errors = discover_account_workbooks(self.paths, accounts)
+        scan_errors: List[str] = list(missing_errors)
 
-        for acc, year_num, y_dir, wb_path in iter_account_workbooks(self.paths, accounts):
+        for acc, year_num, y_dir, wb_path in found_wbs:
             wb_rel = self.paths.to_relative_posix(wb_path)
             try:
                 discovered.extend(self.scan_workbook_occurrences(acc, year_num, wb_path))
@@ -820,24 +907,328 @@ class AccountRegistry:
             )
         return rows
 
-    def list_reservations(self, wb: Optional[openpyxl.Workbook] = None) -> List[Dict[str, Any]]:
+    def list_reservations(
+        self, wb: Optional[openpyxl.Workbook] = None, *, include_archives: bool = False
+    ) -> List[Dict[str, Any]]:
         if wb is None:
             self._read_snapshot()
             if self._snap_res_parsed is None:
                 self._snap_res_parsed = self._reservation_rows_from_raw(self._snap_res_raw)
-            return list(self._snap_res_parsed)
-        ws_res = wb["Number Reservations"]
-        raw_rows: List[Tuple[int, Tuple[Any, ...]]] = []
-        for row_idx in range(3, ws_res.max_row + 1):
-            vals = tuple(ws_res.cell(row=row_idx, column=c).value for c in range(1, 9))
-            if vals[0] is not None and str(vals[0]).strip() != "":
-                raw_rows.append((row_idx, vals))
-        return self._reservation_rows_from_raw(raw_rows)
+            active = list(self._snap_res_parsed)
+        else:
+            ws_res = wb["Number Reservations"]
+            raw_rows: List[Tuple[int, Tuple[Any, ...]]] = []
+            for row_idx in range(3, ws_res.max_row + 1):
+                vals = tuple(ws_res.cell(row=row_idx, column=c).value for c in range(1, 9))
+                if vals[0] is not None and str(vals[0]).strip() != "":
+                    raw_rows.append((row_idx, vals))
+            active = self._reservation_rows_from_raw(raw_rows)
+        if not include_archives:
+            return active
+        archived, archive_errors = self.list_archived_reservations_detailed(wb)
+        if archive_errors:
+            raise CanonicalIntegrityError(
+                f"Incomplete reservation archive scan ({len(archive_errors)} error(s)): "
+                + "; ".join(archive_errors),
+                errors=archive_errors,
+            )
+        return archived + active
+
+    def list_archived_reservations_detailed(
+        self, wb: Optional[openpyxl.Workbook] = None
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """Read all archived yearly reservation workbooks referenced by System State, checking SHA-256."""
+        from .html_proof import sha256_file
+
+        index = self.get_reservation_archive_index(wb)
+        all_rows: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        for archive_key in sorted(index.keys()):
+            meta = index[archive_key]
+            rel = str(meta.get("relative_path") or "").strip()
+            exp_sha = str(meta.get("sha256") or "").strip()
+            exp_count = meta.get("row_count")
+            if not rel:
+                errors.append(f"Reservation archive entry '{archive_key}' missing relative_path.")
+                continue
+            try:
+                arch_path = self.paths.resolve_relative(rel)
+            except ValueError as exc:
+                errors.append(f"Invalid reservation archive path '{rel}': {exc}")
+                continue
+            if not arch_path.exists():
+                errors.append(f"Missing reservation archive workbook '{rel}' (key '{archive_key}').")
+                continue
+            try:
+                actual_sha = sha256_file(arch_path)
+                if exp_sha and actual_sha != exp_sha:
+                    errors.append(
+                        f"IMMUTABILITY VIOLATION: Reservation archive '{rel}' SHA-256 mismatch "
+                        f"(expected {exp_sha[:12]}..., found {actual_sha[:12]}...)."
+                    )
+                awb = openpyxl.load_workbook(arch_path, data_only=False, read_only=True)
+                try:
+                    ws = awb["Number Reservations"]
+                    raw_rows: List[Tuple[int, Tuple[Any, ...]]] = []
+                    for row_idx, vals in enumerate(
+                        ws.iter_rows(min_row=3, max_col=8, values_only=True), start=3
+                    ):
+                        if vals and vals[0] is not None and str(vals[0]).strip() != "":
+                            raw_rows.append((row_idx, tuple(vals)))
+                finally:
+                    awb.close()
+                parsed = self._reservation_rows_from_raw(raw_rows)
+                if exp_count is not None and len(parsed) != int(exp_count):
+                    errors.append(
+                        f"Reservation archive '{rel}' row count mismatch: expected {exp_count}, found {len(parsed)}."
+                    )
+                for row in parsed:
+                    row["archive_key"] = archive_key
+                    row["archive_rel"] = rel
+                all_rows.extend(parsed)
+            except CanonicalIntegrityError as exc:
+                errors.append(str(exc))
+            except Exception as exc:
+                errors.append(f"Unreadable reservation archive '{rel}': {type(exc).__name__}: {exc}")
+        return all_rows, errors
+
+    def _effective_max_active_reservation_rows(self, override: Optional[int] = None) -> int:
+        if override is not None:
+            return max(1, int(override))
+        env_v = os.environ.get("MONEY_ACCOUNTING_MAX_ACTIVE_RESERVATIONS", "").strip()
+        if env_v.isdigit() and int(env_v) >= 1:
+            return int(env_v)
+        return DEFAULT_MAX_ACTIVE_RESERVATION_ROWS
+
+    def archive_finalized_reservations(
+        self,
+        *,
+        max_active_rows: Optional[int] = None,
+        archive_all_finalized: bool = False,
+    ) -> Dict[str, Any]:
+        """Partition finalized (`COMMITTED` / `*_RETIRED`) reservation rows into yearly Excel workbooks
+        under `Master Records/<YYYY>/Number Reservations <YYYY>.xlsx` so `Account Registry.xlsx` stays
+        bounded indefinitely across 100+ years without losing retired/committed IDs.
+        """
+        from .html_proof import sha256_file
+        from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
+
+        limit = self._effective_max_active_reservation_rows(max_active_rows)
+        with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
+            assert_no_unresolved_recovery_state(self.paths, operation="archive finalized reservations")
+            wb = self._load_wb()
+            try:
+                active_rows = self.list_reservations(wb, include_archives=False)
+                finalized = [
+                    r
+                    for r in active_rows
+                    if r["status"].upper() == "COMMITTED" or is_retired_reservation_status(r["status"])
+                ]
+                if not archive_all_finalized and len(finalized) <= limit:
+                    return {"ok": True, "archived_count": 0, "remaining_active_rows": len(active_rows)}
+
+                to_archive = finalized if archive_all_finalized else finalized[: len(finalized) - limit]
+                to_archive_row_idxs = {r["row_idx"] for r in to_archive}
+                keep_rows = [r for r in active_rows if r["row_idx"] not in to_archive_row_idxs]
+
+                index = self.get_reservation_archive_index(wb)
+                by_year: Dict[str, List[Dict[str, Any]]] = {}
+                for r in to_archive:
+                    yr = (
+                        r["local_date"][:4]
+                        if len(r["local_date"]) >= 4 and r["local_date"][:4].isdigit()
+                        else (
+                            r["reserved_at"][:4]
+                            if len(r["reserved_at"]) >= 4 and r["reserved_at"][:4].isdigit()
+                            else "unassigned"
+                        )
+                    )
+                    by_year.setdefault(yr, []).append(r)
+
+                # Plan target archive paths and snapshot before mutating anything
+                planned_targets: Dict[str, Tuple[str, Path, List[Dict[str, Any]]]] = {}
+                for yr, yr_rows in sorted(by_year.items()):
+                    base_key = yr
+                    part_num = 1
+                    while True:
+                        key = base_key if part_num == 1 else f"{base_key}_part{part_num}"
+                        existing_meta = index.get(key)
+                        if existing_meta and int(existing_meta.get("row_count") or 0) + len(yr_rows) > MAX_YEARLY_ARCHIVE_ROWS:
+                            part_num += 1
+                            continue
+                        fname = (
+                            f"Number Reservations {yr}.xlsx"
+                            if part_num == 1
+                            else f"Number Reservations {yr}_part{part_num}.xlsx"
+                        )
+                        arch_dir = self.paths.master_records_dir / yr
+                        planned_targets[key] = (yr, arch_dir / fname, yr_rows)
+                        break
+
+                session = TemporaryRollbackSession(
+                    self.paths,
+                    tx_id="RES_ARCHIVE",
+                    account_id="REGISTRY",
+                    checkpoint_filename="checkpoint_reservation_archive.json",
+                    session_prefix="res_archive",
+                )
+                session.operation_type = "account_management"
+                session.start(extra_meta={"account_action": "archive_reservations", "count": len(to_archive)})
+                try:
+                    session.snapshot_existing_file(self.registry_path)
+                    for _, (_, arch_path, _) in planned_targets.items():
+                        if arch_path.exists():
+                            session.snapshot_existing_file(arch_path)
+                        else:
+                            session.register_planned_created_file(arch_path)
+                    session.update_stage("STAGED")
+
+                    archived_keys: List[str] = []
+                    for key, (yr, arch_path, yr_rows) in planned_targets.items():
+                        existing_entries: List[Dict[str, Any]] = []
+                        if arch_path.exists():
+                            awb = openpyxl.load_workbook(arch_path, data_only=False)
+                            try:
+                                aws = awb["Number Reservations"]
+                                raw_ex: List[Tuple[int, Tuple[Any, ...]]] = []
+                                for ri in range(3, aws.max_row + 1):
+                                    vs = tuple(aws.cell(row=ri, column=c).value for c in range(1, 9))
+                                    if vs[0] is not None and str(vs[0]).strip() != "":
+                                        raw_ex.append((ri, vs))
+                                existing_entries = self._reservation_rows_from_raw(raw_ex)
+                            finally:
+                                awb.close()
+
+                        seen_keys = {(e["normalized_tx_id"], e["status"].upper()) for e in existing_entries}
+                        merged = list(existing_entries)
+                        for r in yr_rows:
+                            k = (r["normalized_tx_id"], r["status"].upper())
+                            if k not in seen_keys:
+                                merged.append(r)
+                                seen_keys.add(k)
+
+                        new_awb = _create_reservation_archive_workbook(
+                            f"GLOBAL TRANSACTION NUMBER RESERVATIONS ARCHIVE — {key}"
+                        )
+                        try:
+                            nws = new_awb["Number Reservations"]
+                            for r in merged:
+                                _append_reservation_row(
+                                    nws,
+                                    r["tx_id"],
+                                    r["account_id"],
+                                    r["status"],
+                                    local_date_str=r["local_date"],
+                                    local_time_str=r["local_time"],
+                                    source_fingerprint=r["source_fingerprint"],
+                                    original_filenames=r["original_filenames"],
+                                )
+                                # Preserve original reservation timestamp accurately
+                                nws.cell(row=nws.max_row, column=4, value=r["reserved_at"])
+                            atomic_save_workbook(new_awb, arch_path)
+                        finally:
+                            new_awb.close()
+
+                        nums = [r["tx_num"] for r in merged if r["tx_num"] is not None]
+                        retired_ids = sorted(
+                            {r["normalized_tx_id"] for r in merged if is_retired_reservation_status(r["status"])}
+                        )
+                        index[key] = {
+                            "relative_path": self.paths.to_relative_posix(arch_path),
+                            "sha256": sha256_file(arch_path),
+                            "row_count": len(merged),
+                            "min_tx_num": min(nums) if nums else None,
+                            "max_tx_num": max(nums) if nums else None,
+                            "retired_tx_ids": retired_ids,
+                        }
+                        archived_keys.append(key)
+
+                    # Rebuild active Number Reservations sheet with ONLY remaining rows
+                    ws_res = wb["Number Reservations"]
+                    if ws_res.max_row > 2:
+                        ws_res.delete_rows(3, ws_res.max_row - 2)
+                    for r in keep_rows:
+                        _append_reservation_row(
+                            ws_res,
+                            r["tx_id"],
+                            r["account_id"],
+                            r["status"],
+                            local_date_str=r["local_date"],
+                            local_time_str=r["local_time"],
+                            source_fingerprint=r["source_fingerprint"],
+                            original_filenames=r["original_filenames"],
+                        )
+                        ws_res.cell(row=ws_res.max_row, column=4, value=r["reserved_at"])
+
+                    # Persist updated Reservation Archive Index in System State
+                    ws_state = wb["System State"]
+                    idx_json = json.dumps(index, sort_keys=True)
+                    updated_state = False
+                    for ri in range(3, ws_state.max_row + 1):
+                        if str(ws_state.cell(row=ri, column=1).value or "").strip() == "Reservation Archive Index (JSON)":
+                            set_text_cell(ws_state, ri, 2, idx_json)
+                            updated_state = True
+                            break
+                    if not updated_state:
+                        nr = ws_state.max_row + 1
+                        set_text_cell(ws_state, nr, 1, "Reservation Archive Index (JSON)")
+                        set_text_cell(ws_state, nr, 2, idx_json)
+                        set_text_cell(
+                            ws_state,
+                            nr,
+                            3,
+                            "Yearly archived reservation workbooks preserving 100+ year bounded capacity.",
+                        )
+                        _style_data_row(ws_state, nr, 3, zebra=(nr % 2 == 0))
+
+                    self._save_wb(wb)
+                    session.update_stage("COMPLETED")
+                    session.cleanup()
+                    return {
+                        "ok": True,
+                        "archived_count": len(to_archive),
+                        "remaining_active_rows": len(keep_rows),
+                        "archive_keys": archived_keys,
+                    }
+                except InterruptedError:
+                    raise
+                except Exception:
+                    session.rollback()
+                    raise
+            finally:
+                wb.close()
 
     def get_reservation(
-        self, tx_id: str, wb: Optional[openpyxl.Workbook] = None
+        self,
+        tx_id: str,
+        wb: Optional[openpyxl.Workbook] = None,
+        *,
+        include_archives: bool = True,
     ) -> Optional[Dict[str, Any]]:
-        matches = [r for r in self.list_reservations(wb) if tx_ids_equivalent(r["tx_id"], tx_id)]
+        active_matches = [
+            r for r in self.list_reservations(wb, include_archives=False) if tx_ids_equivalent(r["tx_id"], tx_id)
+        ]
+        matches = list(active_matches)
+        if include_archives and not matches:
+            index = self.get_reservation_archive_index(wb)
+            if index:
+                q_num = parse_canonical_tx_number(tx_id)
+                norm_q = normalize_tx_id(tx_id)
+                # Fast-path retired IDs directly from archive index metadata, else search archives covering q_num
+                for meta in index.values():
+                    if norm_q in (meta.get("retired_tx_ids") or []):
+                        archived_all = self.list_reservations(wb, include_archives=True)
+                        matches = [r for r in archived_all if tx_ids_equivalent(r["tx_id"], tx_id)]
+                        break
+                if not matches:
+                    needs_scan = q_num is None or any(
+                        (meta.get("min_tx_num") is None or meta.get("max_tx_num") is None)
+                        or (int(meta["min_tx_num"]) <= q_num <= int(meta["max_tx_num"]))
+                        for meta in index.values()
+                    )
+                    if needs_scan:
+                        archived_all = self.list_reservations(wb, include_archives=True)
+                        matches = [r for r in archived_all if tx_ids_equivalent(r["tx_id"], tx_id)]
         if not matches:
             return None
         # Prefer retired/committed if multiple rows somehow exist (defensive)
@@ -895,6 +1286,10 @@ class AccountRegistry:
                 num = parse_canonical_tx_number(str(ws_res.cell(row=row_idx, column=1).value or ""))
                 if num is not None:
                     highest = max(highest, num)
+        for meta in self.get_reservation_archive_index(wb).values():
+            max_archived = meta.get("max_tx_num")
+            if max_archived is not None:
+                highest = max(highest, int(max_archived))
         tx_list = canonical_txs if canonical_txs is not None else self.scan_all_canonical_transactions(wb)
         for occ in tx_list:
             if occ["tx_num"] is not None:
@@ -974,8 +1369,9 @@ class AccountRegistry:
                     "unrelated transactions."
                 )
 
-        # 2. Validate reservation status, ownership, account, and fingerprint
-        reservations = self.list_reservations(wb)
+        # 2. Validate reservation status, ownership, account, and fingerprint (active + archived!)
+        has_archives = bool(self.get_reservation_archive_index(wb))
+        reservations = self.list_reservations(wb, include_archives=has_archives)
         matching_id_rows = [r for r in reservations if tx_ids_equivalent(r["tx_id"], tx_id)]
         for res in matching_id_rows:
             st_upper = res["status"].upper()
@@ -1060,7 +1456,8 @@ class AccountRegistry:
 
                 tx_list = canonical_txs if canonical_txs is not None else self.scan_all_canonical_transactions(wb)
                 canonical_nums = {o["tx_num"] for o in tx_list if o["tx_num"] is not None}
-                reservations = self.list_reservations(wb)
+                has_archives = bool(self.get_reservation_archive_index(wb))
+                reservations = self.list_reservations(wb, include_archives=bool(source_fingerprint and has_archives))
 
                 if source_fingerprint:
                     fp_matches = [r for r in reservations if r["source_fingerprint"] == source_fingerprint]
@@ -1099,9 +1496,16 @@ class AccountRegistry:
                     original_filenames=original_filenames,
                 )
                 self._save_wb(wb)
-                return tx_id
+                needs_archive = len(self._reservation_rows_from_raw([
+                    (ri, tuple(wb["Number Reservations"].cell(row=ri, column=c).value for c in range(1, 9)))
+                    for ri in range(3, wb["Number Reservations"].max_row + 1)
+                    if wb["Number Reservations"].cell(row=ri, column=1).value is not None
+                ])) > self._effective_max_active_reservation_rows()
             finally:
                 wb.close()
+            if needs_archive:
+                self.archive_finalized_reservations()
+            return tx_id
 
     def mark_reservation_status(self, tx_id: str, status: str) -> None:
         """Update reservation status (`RESERVED`, `COMMITTED`, `CANCELLED_ID_RETIRED`, `ROLLED_BACK_ID_RETIRED`).
@@ -1141,6 +1545,18 @@ class AccountRegistry:
                     self._set_counter_monotonic(wb, max(highest, num))
 
                 if found_row is None:
+                    arch_match = self.get_reservation(norm_id, wb=wb, include_archives=True)
+                    if arch_match is not None:
+                        arch_status = arch_match["status"].upper()
+                        if is_retired_reservation_status(arch_status) and not is_retired_reservation_status(new_status):
+                            raise ValueError(
+                                f"RETIRED ID VIOLATION: Transaction ID '{norm_id}' is permanently "
+                                f"retired in archive ({arch_status}) and cannot transition to '{new_status}'."
+                            )
+                        if arch_status == "COMMITTED" and new_status == "RESERVED":
+                            raise ValueError(
+                                f"Committed Transaction ID '{norm_id}' (archived) cannot revert to RESERVED."
+                            )
                     _append_reservation_row(ws_res, norm_id, "", new_status)
                 self._save_wb(wb)
             finally:
@@ -1210,6 +1626,19 @@ class AccountRegistry:
                             ws_res.cell(row=row_idx, column=8, value=json.dumps(merged))
                         self._save_wb(wb)
                         return
+
+                arch_match = self.get_reservation(norm_id, wb=wb, include_archives=True)
+                if arch_match is not None and arch_match.get("archive_key"):
+                    arch_status = arch_match["status"].upper()
+                    if is_retired_reservation_status(arch_status):
+                        raise ValueError(
+                            f"RETIRED ID VIOLATION: Refusing to reactivate archived retired Transaction ID "
+                            f"'{norm_id}' ({arch_status}) as '{new_status}'."
+                        )
+                    if arch_status == "COMMITTED" and new_status == "COMMITTED":
+                        raise ValueError(
+                            f"DUPLICATE COMMIT VIOLATION: Transaction ID '{norm_id}' is already COMMITTED in archive."
+                        )
 
                 _append_reservation_row(
                     ws_res,
@@ -1431,7 +1860,7 @@ class AccountRegistry:
                         record.notes,
                     ]
                     for c_idx, val in enumerate(vals, start=1):
-                        ws.cell(row=next_row, column=c_idx, value=val)
+                        set_text_cell(ws, next_row, c_idx, val)
                     _style_data_row(ws, next_row, len(ACCOUNT_HEADERS), zebra=(next_row % 2 == 0))
                     self._save_wb(wb)
                 finally:
@@ -1511,7 +1940,13 @@ class AccountRegistry:
         latest_sheet: Optional[str] = None
         year_balances: Dict[int, Optional[str]] = {}
 
-        for _, year_num, _, wb_path in iter_account_workbooks(self.paths, [acc]):
+        discovered_wbs, missing_wb_errors = discover_account_workbooks(self.paths, [acc])
+        if missing_wb_errors:
+            raise CanonicalIntegrityError(
+                f"Cannot inspect closing position for {acc.account_id}: " + "; ".join(missing_wb_errors),
+                errors=missing_wb_errors,
+            )
+        for _, year_num, _, wb_path in discovered_wbs:
             bal, sh_name, _ = get_latest_account_balance(wb_path)
             year_balances[year_num] = str(quantize_money(bal)) if bal is not None else None
             if bal is not None:
@@ -1708,7 +2143,7 @@ class AccountRegistry:
                 if reconciled_balance_note:
                     extra += f"; {reconciled_balance_note}"
                 extra += ")"
-                ws.cell(row=row_idx, column=12, value=f"{existing_note}; {extra}".strip("; "))
+                set_text_cell(ws, row_idx, 12, f"{existing_note}; {extra}".strip("; "))
                 _style_data_row(ws, row_idx, len(ACCOUNT_HEADERS), closed=True)
 
             return self._mutate_account_row(
@@ -1818,12 +2253,12 @@ class AccountRegistry:
 
         def _apply_rename(ws, row_idx: int) -> None:
             old_name = str(ws.cell(row=row_idx, column=3).value or "")
-            ws.cell(row=row_idx, column=3, value=clean_name)
+            set_text_cell(ws, row_idx, 3, clean_name)
             if new_display_name:
-                ws.cell(row=row_idx, column=4, value=new_display_name.strip())
+                set_text_cell(ws, row_idx, 4, new_display_name.strip())
             existing_note = str(ws.cell(row=row_idx, column=12).value or "").strip()
             extra = f"Renamed from '{old_name}' on {date.today().isoformat()}"
-            ws.cell(row=row_idx, column=12, value=f"{existing_note}; {extra}".strip("; "))
+            set_text_cell(ws, row_idx, 12, f"{existing_note}; {extra}".strip("; "))
 
         return self._mutate_account_row(
             action="rename",

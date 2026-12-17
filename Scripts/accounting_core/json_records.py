@@ -17,7 +17,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .constants import SCHEMA_VERSION
+from .constants import SCHEMA_VERSION, validate_supported_schema_version
 from .html_proof import extract_embedded_files, sha256_file
 from .models import (
     EvidenceItem,
@@ -106,6 +106,11 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
 
 
 def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
+    if not isinstance(data, dict):
+        raise ValueError("Transaction JSON payload must be a JSON object.")
+    schema_ver = validate_supported_schema_version(
+        data.get("schema_version"), context=f"transaction JSON '{data.get('transaction_id', '?')}'"
+    )
     ts = data.get("timestamps") or {}
     loc = data.get("location") or {}
     refs = data.get("references") or {}
@@ -218,7 +223,7 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         owner_approval=dict(data.get("owner_approval") or {}),
         metadata_provenance=dict(data.get("metadata_provenance") or {}),
         is_canonical=data.get("is_canonical"),
-        schema_version=str(data.get("schema_version") or SCHEMA_VERSION),
+        schema_version=schema_ver,
     )
 
 
@@ -324,6 +329,10 @@ def compare_excel_vs_json(
             diffs.append(
                 f"html_proof_relative_path: Excel={excel_tx.html_proof_relative_path} vs JSON={json_tx.html_proof_relative_path}"
             )
+        if excel_tx.html_proof_sha256 and json_tx.html_proof_sha256 and excel_tx.html_proof_sha256 != json_tx.html_proof_sha256:
+            diffs.append(
+                f"html_proof_sha256: Excel={excel_tx.html_proof_sha256[:12]}... vs JSON={json_tx.html_proof_sha256[:12]}..."
+            )
 
     if len(excel_tx.obligations) != len(json_tx.obligations):
         diffs.append(f"obligations_count: Excel={len(excel_tx.obligations)} vs JSON={len(json_tx.obligations)}")
@@ -336,7 +345,7 @@ def compare_excel_vs_json(
                     diffs.append(f"obligation_id: Excel={eo.obligation_id} vs JSON={jo.obligation_id}")
                 if eo.status != jo.status:
                     diffs.append(f"obligation {eo.obligation_id} status: Excel={eo.status} vs JSON={jo.status}")
-                for ob_f in ("original_amount", "settled_amount", "remaining_amount"):
+                for ob_f in ("original_amount", "settled_amount", "forfeited_amount", "written_off_amount", "remaining_amount"):
                     if quantize_money(getattr(eo, ob_f)) != quantize_money(getattr(jo, ob_f)):
                         diffs.append(
                             f"obligation {eo.obligation_id} {ob_f}: Excel={getattr(eo, ob_f)} vs JSON={getattr(jo, ob_f)}"
@@ -350,6 +359,8 @@ def compare_excel_vs_json(
                 or eo.status != jo.status
                 or quantize_money(eo.original_amount) != quantize_money(jo.original_amount)
                 or quantize_money(eo.settled_amount) != quantize_money(jo.settled_amount)
+                or quantize_money(eo.forfeited_amount) != quantize_money(jo.forfeited_amount)
+                or quantize_money(eo.written_off_amount) != quantize_money(jo.written_off_amount)
                 or quantize_money(eo.remaining_amount) != quantize_money(jo.remaining_amount)
             ):
                 diffs.append(
@@ -479,22 +490,31 @@ def merge_and_sync_json_from_excel(
                 report["discrepancies"].append(html_proof_error)
             else:
                 try:
-                    excel_tx.html_proof_sha256 = sha256_file(hp)
-                    extracted = extract_embedded_files(hp)
-                    excel_tx.evidence = [
-                        EvidenceItem(
-                            evidence_type=e["evidence_type"],
-                            display_label=e["display_label"],
-                            original_filename=e["original_filename"],
-                            standardized_filename=e["standardized_filename"],
-                            mime_type=e["mime_type"],
-                            sha256=e["actual_sha256"],
-                            size_bytes=len(e["bytes"]),
-                            sequence=e["sequence"],
+                    actual_html_sha = sha256_file(hp)
+                    if excel_tx.html_proof_sha256 and actual_html_sha != excel_tx.html_proof_sha256:
+                        html_proof_error = (
+                            f"Linked finalized HTML proof '{excel_tx.html_proof_relative_path}' was modified! "
+                            f"Canonical Excel META expects SHA-256 {excel_tx.html_proof_sha256[:12]}..., "
+                            f"found {actual_html_sha[:12]}...."
                         )
-                        for e in extracted
-                    ]
-                    recovered_from_html = True
+                        report["discrepancies"].append(html_proof_error)
+                    else:
+                        excel_tx.html_proof_sha256 = excel_tx.html_proof_sha256 or actual_html_sha
+                        extracted = extract_embedded_files(hp)
+                        excel_tx.evidence = [
+                            EvidenceItem(
+                                evidence_type=e["evidence_type"],
+                                display_label=e["display_label"],
+                                original_filename=e["original_filename"],
+                                standardized_filename=e["standardized_filename"],
+                                mime_type=e["mime_type"],
+                                sha256=e["actual_sha256"],
+                                size_bytes=len(e["bytes"]),
+                                sequence=e["sequence"],
+                            )
+                            for e in extracted
+                        ]
+                        recovered_from_html = True
                 except Exception as exc:
                     html_proof_error = (
                         f"Linked finalized HTML proof '{excel_tx.html_proof_relative_path}' is "

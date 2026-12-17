@@ -182,6 +182,11 @@ def _commit_payload(
         html_rel = str(res["html_proof"])
         html_p = paths.resolve_relative(html_rel)
         html_sha = sha256_file(html_p)
+        ext_backup = paths.root.parent / f"{paths.root.name}_ext_backup"
+        ext_html = ext_backup / html_rel
+        ext_html.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(html_p, ext_html)
+        registry.set_state("External Backup Root", str(ext_backup))
         raw_hashes = {paths.to_relative_posix(p): sha256_file(p) for _, p in ev_pairs}
         del_app = record_owner_deletion_approval(
             paths,

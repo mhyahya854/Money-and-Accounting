@@ -237,6 +237,9 @@ class ObligationRecord:
         if self.obligation_type == "treat":
             self.status = "TREAT"
             return
+        if self.forfeited_amount > ZERO and self.written_off_amount > ZERO and self.remaining_amount == ZERO:
+            self.status = "FORFEITED / WRITTEN OFF"
+            return
         if self.forfeited_amount > ZERO and self.remaining_amount == ZERO:
             self.status = "FORFEITED"
             return
@@ -259,13 +262,23 @@ class ObligationRecord:
 
         if self.status == "TREAT":
             return f"TREAT — {self.counterparty}. No repayment expected."
+        if self.status == "FORFEITED / WRITTEN OFF":
+            return (
+                f"FORFEITED / WRITTEN OFF — {self.counterparty}: "
+                f"forfeited: {quantize_money(self.forfeited_amount):.2f} {self.currency}, "
+                f"written off: {quantize_money(self.written_off_amount):.2f} {self.currency} "
+                f"(settled: {set_str})."
+            )
         if self.status == "FORFEITED":
             return (
                 f"FORFEITED — {self.counterparty}: {quantize_money(self.forfeited_amount):.2f} "
                 f"{self.currency} forfeited (returned: {set_str})."
             )
         if self.status == "WRITTEN OFF":
-            return f"WRITTEN OFF — {self.counterparty}: {quantize_money(self.written_off_amount):.2f} {self.currency}."
+            return (
+                f"WRITTEN OFF — {self.counterparty}: {quantize_money(self.written_off_amount):.2f} "
+                f"{self.currency} written off (settled: {set_str})."
+            )
 
         if self.status == "RESOLVED":
             last = self.settlements[-1] if self.settlements else None

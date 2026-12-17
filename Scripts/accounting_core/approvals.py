@@ -86,7 +86,12 @@ def _load_typed_approval(
     target = approval_file_path(paths, approval_id)
     if not target.exists():
         raise PermissionError(missing_msg)
-    approval = json.loads(target.read_text(encoding="utf-8"))
+    try:
+        approval = json.loads(target.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise PermissionError(f"Corrupted approval record '{approval_id}': {exc}") from exc
+    if not isinstance(approval, dict):
+        raise PermissionError(f"Malformed approval record '{approval_id}': expected JSON object.")
     if approval.get("action_type") != expected_action_type:
         raise PermissionError(wrong_type_msg)
     if approval.get("used") and not allow_consumed:
@@ -101,8 +106,7 @@ def _normalize_payload_evidence_paths(
     cloned = json.loads(json.dumps(payload))
     ev_hashes: Dict[str, str] = {}
     for ev in cloned.get("evidence_files") or []:
-        raw_p = Path(str(ev["path"]))
-        abs_p = raw_p.resolve() if raw_p.is_absolute() else paths.resolve_relative(raw_p)
+        abs_p = paths.resolve_relative(str(ev["path"]))
         if not abs_p.exists():
             raise FileNotFoundError(f"Evidence file not found for proposal: {ev['path']}")
         rel_p = paths.to_relative_posix(abs_p)

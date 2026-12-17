@@ -6,6 +6,25 @@ from datetime import date
 
 CANONICAL_START_DATE = date(2026, 12, 21)
 SCHEMA_VERSION = "1.0.0"
+SUPPORTED_SCHEMA_MAJOR = 1
+
+
+def validate_supported_schema_version(raw_version: object, *, context: str = "record") -> str:
+    """Validate that a stored schema version is readable by this implementation (major == 1)."""
+    if raw_version is None or str(raw_version).strip() == "":
+        return SCHEMA_VERSION
+    text = str(raw_version).strip()
+    parts = text.split(".")
+    try:
+        major = int(parts[0])
+    except (ValueError, IndexError) as exc:
+        raise ValueError(f"Invalid schema_version {raw_version!r} in {context}.") from exc
+    if major != SUPPORTED_SCHEMA_MAJOR:
+        raise ValueError(
+            f"Unsupported schema_version '{text}' in {context}; "
+            f"this implementation supports major version {SUPPORTED_SCHEMA_MAJOR}.x only."
+        )
+    return text
 
 # Transaction types representing movements between two of the owner's own accounts.
 # Counterparty leg is MANDATORY and both legs share the exact same Transaction ID.
@@ -356,9 +375,21 @@ SETTLEMENT_COLORS = {
     "RESOLVED": {"fill": "C8E6C9", "text": "1B5E20", "border": "6EAA71"},
     "WRITTEN OFF": {"fill": "FFCDD2", "text": "8E0000", "border": "C9747C"},
     "FORFEITED": {"fill": "FFCDD2", "text": "8E0000", "border": "C9747C"},
+    "FORFEITED / WRITTEN OFF": {"fill": "FFCDD2", "text": "8E0000", "border": "C9747C"},
     "TREAT": {"fill": "E0E0E0", "text": "37474F", "border": "9E9E9E"},
     "NO REPAYMENT REQUIRED": {"fill": "E0E0E0", "text": "37474F", "border": "9E9E9E"},
 }
+
+CLOSED_OBLIGATION_STATUSES = frozenset(
+    {
+        "RESOLVED",
+        "FORFEITED",
+        "WRITTEN OFF",
+        "FORFEITED / WRITTEN OFF",
+        "TREAT",
+        "NO REPAYMENT REQUIRED",
+    }
+)
 
 COUNTRY_TEXT_COLOR = "102A43"
 LINK_TEXT_COLOR = "0B5394"

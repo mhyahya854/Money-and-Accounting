@@ -16,10 +16,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
 
+from .constants import CLOSED_OBLIGATION_STATUSES
 from .excel_engine import (
     atomic_save_workbook,
     parse_canonical_workbook,
     rebuild_sheet_with_transactions,
+    resolve_cycle_sheet_name,
     sanitize_sheet_title,
 )
 from .formula_eval import validate_workbook_formulas
@@ -30,7 +32,7 @@ from .json_records import (
 )
 from .models import AccountRecord, ObligationRecord, SettlementPaymentRecord, TransactionRecord
 from .money import ZERO, quantize_money
-from .paths import ProjectPaths, format_unreadable_wb_error, iter_account_workbooks
+from .paths import ProjectPaths, discover_account_workbooks, format_unreadable_wb_error
 from .registry import AccountRegistry, CanonicalIntegrityError
 
 
@@ -52,7 +54,9 @@ def find_all_obligations_detailed(
     else:
         wb_entries = []
         accounts = registry.list_accounts(include_closed=True)
-        for acc, year_num, y_dir, wb_path in iter_account_workbooks(paths, accounts):
+        discovered_wbs, missing_errs = discover_account_workbooks(paths, accounts)
+        errors.extend(missing_errs)
+        for acc, year_num, y_dir, wb_path in discovered_wbs:
             wb_rel = paths.to_relative_posix(wb_path)
             try:
                 txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
@@ -78,7 +82,7 @@ def find_all_obligations_detailed(
         for tx in entry["txs"]:
             for ob in tx.obligations:
                 ob.refresh_status()
-                if only_open and ob.status in ("RESOLVED", "FORFEITED", "WRITTEN OFF", "TREAT"):
+                if only_open and ob.status in CLOSED_OBLIGATION_STATUSES:
                     continue
                 if json_idx is None:
                     json_idx = index_transaction_jsons_in_dir(ev_dir)
@@ -128,7 +132,8 @@ def _reload_cycle_transactions_from_excel(
     """Read cycle transactions strictly from canonical Excel (merging non-financial JSON metadata if valid)."""
     wb_path = paths.account_workbook(account.relative_folder, year)
     ev_dir = paths.account_evidence_dir(account.relative_folder, year)
-    target_sheet = sanitize_sheet_title(income_cycle)
+    target_cycle = income_cycle.strip()
+    target_sheet = sanitize_sheet_title(target_cycle)
 
     all_txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
     json_idx = index_transaction_jsons_in_dir(ev_dir)
@@ -136,7 +141,12 @@ def _reload_cycle_transactions_from_excel(
     links: Dict[str, Optional[str]] = {}
 
     for tx in all_txs:
-        if sanitize_sheet_title(tx.income_cycle) == target_sheet:
+        tx_cycle = tx.income_cycle.strip()
+        if tx_cycle == target_cycle or (
+            tx_cycle != target_cycle
+            and sanitize_sheet_title(tx_cycle) == target_sheet
+            and not any(t.income_cycle.strip() == target_cycle for t in all_txs)
+        ):
             merged, _ = merge_and_sync_json_from_excel(
                 paths, ev_dir, tx, write_updated_json=False, _json_index=json_idx
             )
@@ -196,6 +206,12 @@ def apply_settlement_to_obligation(
             break
     assert target_ob is not None
 
+    if is_forfeiture and is_write_off:
+        raise ValueError(
+            f"Settlement target for {obligation_id} cannot set both is_forfeiture=True and is_write_off=True. "
+            "Record forfeiture and write-off as separate settlement entries."
+        )
+
     amt = quantize_money(settled_amount)
     if amt <= ZERO:
         raise ValueError(f"Settlement amount must be positive, got {amt}")
@@ -239,7 +255,7 @@ def apply_settlement_to_obligation(
     # 1. Update canonical Excel FIRST (Excel is authoritative!)
     wb = openpyxl.load_workbook(orig_wb_path, data_only=False)
     try:
-        orig_sheet_name = sanitize_sheet_title(orig_tx.income_cycle)
+        orig_sheet_name = resolve_cycle_sheet_name(wb, orig_tx.income_cycle) or sanitize_sheet_title(orig_tx.income_cycle)
 
         existing_h4 = wb[orig_sheet_name]["H4"].value if orig_sheet_name in wb.sheetnames else None
         carry_sheet: Optional[str] = None

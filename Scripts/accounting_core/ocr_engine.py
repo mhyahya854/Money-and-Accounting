@@ -501,12 +501,12 @@ class LocalOCREngine:
 # --- Deterministic Evidence Classification & Structured Receipt Extraction ---
 
 DATE_PATTERNS = [
-    (re.compile(r"\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b"), "YMD"),
-    (re.compile(r"\b(0?[1-9]|[12]\d|3[01])[-/](0?[1-9]|1[0-2])[-/](20\d{2})\b"), "DMY"),
+    (re.compile(r"\b(2[01]\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b"), "YMD"),
+    (re.compile(r"\b(0?[1-9]|[12]\d|3[01])[-/](0?[1-9]|1[0-2])[-/](2[01]\d{2})\b"), "DMY"),
     (
         re.compile(
             r"\b(0?[1-9]|[12]\d|3[01])\s+"
-            r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[\s,]+(20\d{2})\b",
+            r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[\s,]+(2[01]\d{2})\b",
             re.IGNORECASE,
         ),
         "DMonY",

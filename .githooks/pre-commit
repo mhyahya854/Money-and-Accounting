@@ -1,0 +1,50 @@
+#!/usr/bin/env sh
+# Pre-commit guard preventing accidental staging of live personal financial records
+# into the public Git repository. Activate with: git config core.hooksPath .githooks
+
+set -eu
+
+staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [ -z "$staged" ]; then
+    exit 0
+fi
+
+blocked=""
+while IFS= read -r path; do
+    [ -z "$path" ] && continue
+    case "$path" in
+        "Account Registry.xlsx")
+            blocked="$blocked
+  - $path (live Account Registry — keep local; blank template is in Scripts/Templates/)"
+            ;;
+        Accounts/*/.gitkeep|Accounts/*/*/.gitkeep|Accounts/*/*/*/.gitkeep|Accounts/*/*/*/*/.gitkeep)
+            ;;
+        Accounts/*)
+            blocked="$blocked
+  - $path (live account financial record/evidence under Accounts/)"
+            ;;
+        "Master Records/"*/.gitkeep|"Master Records/"*/*/.gitkeep)
+            ;;
+        "Master Records/"*)
+            blocked="$blocked
+  - $path (live Master financial record under Master Records/)"
+            ;;
+        Scripts/Z-Temporary/.gitkeep)
+            ;;
+        Scripts/Z-Temporary/*)
+            blocked="$blocked
+  - $path (temporary runtime checkpoint/approval artifact)"
+            ;;
+    esac
+done <<EOF
+$staged
+EOF
+
+if [ -n "$blocked" ]; then
+    echo "ERROR: Commit blocked by .githooks/pre-commit — refusing to commit personal financial data:" >&2
+    echo "$blocked" >&2
+    echo "Unstage those paths with 'git reset HEAD -- <path>'. Blank templates remain tracked in Scripts/Templates/." >&2
+    exit 1
+fi
+
+exit 0

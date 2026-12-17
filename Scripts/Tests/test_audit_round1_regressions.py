@@ -692,6 +692,11 @@ def test_audit6_and_7_genuine_approval_and_centralized_safe_deletion(sandbox, tm
     assert len(retained) == 1
     html_rel = retained[0]["html_proof_relative_path"]
     html_sha = retained[0]["html_proof_sha256"]
+    ext_backup = paths.root.parent / f"{paths.root.name}_ext_backup"
+    ext_html = ext_backup / html_rel
+    ext_html.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(paths.resolve_relative(html_rel), ext_html)
+    reg.set_state("External Backup Root", str(ext_backup))
     del_appr = record_owner_deletion_approval(
         paths,
         transaction_id=commit_out["transaction_id"],

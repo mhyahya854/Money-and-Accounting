@@ -6,40 +6,95 @@ Never uses IEEE-754 binary floats for accounting calculations.
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import math
+import re
 from typing import List, Optional, Sequence, Tuple
 
 TWO_PLACES = Decimal("0.01")
 ZERO = Decimal("0.00")
 
+# Accept commas ONLY when unambiguous English thousands grouping:
+# either with an explicit decimal dot (e.g. 1,234.50) OR 2+ 3-digit groups (e.g. 1,234,567).
+# Rejects decimal commas (1,50), European format (1.234,56), and ambiguous single-comma (1,234).
+_UNAMBIGUOUS_COMMA_NUMBER_RE = re.compile(
+    r"^[+-]?(?:\d{1,3}(?:,\d{3})+\.\d+|\d{1,3}(?:,\d{3}){2,})$"
+)
+_CURRENCY_PREFIXES = ("RM", "MYR", "SAR", "PKR", "USD", "EUR", "GBP", "RS.", "RS", "$", "£", "€")
+
+
+def _parse_strict_decimal_text(text: str, original: object) -> Decimal:
+    s = text.strip()
+    if "," in s:
+        if not _UNAMBIGUOUS_COMMA_NUMBER_RE.fullmatch(s):
+            raise ValueError(
+                f"Ambiguous or unsupported comma separator in monetary amount: {original!r}. "
+                "Use dot decimal format (e.g. '1234.50' or '1,234.50')."
+            )
+        s = s.replace(",", "")
+    try:
+        dec = Decimal(s)
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid monetary amount: {original!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"Non-finite monetary value is not allowed: {original!r}")
+    return dec
+
 
 def to_decimal(value: object, default: Optional[Decimal] = None) -> Decimal:
-    """Convert string, int, Decimal, or float into a clean quantized Decimal."""
+    """Convert string, int, Decimal, or float into a finite exact Decimal."""
     if value is None or value == "":
         if default is not None:
+            if not default.is_finite():
+                raise ValueError(f"Non-finite monetary default is not allowed: {default!r}")
             return default
         raise ValueError("Monetary value is missing.")
-    if isinstance(value, Decimal):
-        return value
     if isinstance(value, bool):
         raise ValueError("Boolean is not a valid monetary value.")
-    text = str(value).strip().replace(",", "")
-    # Strip leading currency symbols if accidentally passed
-    for prefix in ("RM", "MYR", "SAR", "PKR", "USD", "EUR", "GBP", "RS.", "RS", "$", "£", "€"):
-        if text.upper().startswith(prefix) and len(text) > len(prefix):
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"Non-finite monetary value is not allowed: {value!r}")
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite monetary value is not allowed: {value!r}")
+        return Decimal(str(value))
+    if isinstance(value, int):
+        return Decimal(value)
+
+    text = str(value).strip()
+    if not text:
+        if default is not None:
+            if not default.is_finite():
+                raise ValueError(f"Non-finite monetary default is not allowed: {default!r}")
+            return default
+        raise ValueError("Monetary value is missing.")
+
+    upper = text.upper()
+    for prefix in _CURRENCY_PREFIXES:
+        if upper.startswith(prefix) and len(text) > len(prefix):
             candidate = text[len(prefix) :].strip()
-            try:
-                return Decimal(candidate)
-            except InvalidOperation:
-                pass
-    try:
-        return Decimal(text)
-    except InvalidOperation as exc:
-        raise ValueError(f"Invalid monetary amount: {value!r}") from exc
+            if candidate:
+                return _parse_strict_decimal_text(candidate, value)
+
+    return _parse_strict_decimal_text(text, value)
 
 
 def quantize_money(amount: Decimal | str | int | float, places: Decimal = TWO_PLACES) -> Decimal:
     """Round deterministically using ROUND_HALF_UP to minor currency units."""
     return to_decimal(amount).quantize(places, rounding=ROUND_HALF_UP)
+
+
+def decimal_to_excel_number(
+    amount: Decimal | str | int | float, places: Decimal = TWO_PLACES
+) -> float:
+    """Convert a monetary Decimal to an Excel IEEE-754 float, failing if precision is lost."""
+    q = quantize_money(amount, places=places)
+    as_float = float(q)
+    if not math.isfinite(as_float) or Decimal(str(as_float)).quantize(places, rounding=ROUND_HALF_UP) != q:
+        raise OverflowError(
+            f"Monetary value {q} exceeds exact IEEE-754 Excel numeric precision at granularity {places}."
+        )
+    return as_float
 
 
 def money_str(amount: Optional[Decimal | str | int | float]) -> Optional[str]:
