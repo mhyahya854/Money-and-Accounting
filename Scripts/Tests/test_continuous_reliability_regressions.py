@@ -2100,3 +2100,180 @@ def test_c3_04_stage7_correction_preserves_discount_service_and_recover_backup_r
     assert not raw1.exists() and not raw2.exists()
     assert paths.resolve_relative(html_rel).exists()
     assert verify_all_canonical_records(paths, registry)["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# Cycle 4 Regressions: 100-Year Bounded Archive Index & Targeted Lookup,
+# Collision-Safe Settlement Hyperlinks, and Negative Allocation Weight Guard
+# ---------------------------------------------------------------------------
+
+
+def test_c4_01_bounded_reservation_archive_index_100yr_and_single_archive_lookup(sandbox, monkeypatch):
+    paths, registry, _ = sandbox
+
+    # Reserve and retire IDs across two distinct calendar years (2026 and 2027)
+    id_26a = registry.reserve_transaction_number("A006", source_fingerprint="fp26a", local_date_str="2026-12-22")
+    registry.mark_reservation_status(id_26a, "ROLLED_BACK_ID_RETIRED")
+    id_26b = registry.reserve_transaction_number("A006", source_fingerprint="fp26b", local_date_str="2026-12-23")
+    registry.mark_reservation_status(id_26b, "ROLLED_BACK_ID_RETIRED")
+    id_27 = registry.reserve_transaction_number("A006", source_fingerprint="fp27", local_date_str="2027-01-10")
+    registry.mark_reservation_status(id_27, "ROLLED_BACK_ID_RETIRED")
+
+    arch_res = registry.archive_finalized_reservations(archive_all_finalized=True)
+    assert arch_res["ok"] is True
+    assert arch_res["archived_count"] == 3
+
+    idx = registry.get_reservation_archive_index()
+    assert "2026" in idx and "2027" in idx
+    # Must store bounded O(1) retired_count — NEVER an unbounded retired_tx_ids list that overflows 32,767 chars!
+    assert "retired_tx_ids" not in idx["2026"]
+    assert idx["2026"]["retired_count"] == 2
+    assert idx["2027"]["retired_count"] == 1
+
+    # Extrapolate 100-year index size (101 yearly archives) and confirm well below Excel's 32,767-char cell limit
+    sample_entry = idx["2026"]
+    projected_100yr = {str(2026 + i): sample_entry for i in range(101)}
+    assert len(json.dumps(projected_100yr, sort_keys=True)) < 25_000
+
+    # Targeted lookup for id_26a must open ONLY the 2026 archive, NOT the 2027 archive!
+    orig_load = openpyxl.load_workbook
+    opened_paths: list[str] = []
+
+    def _spy_load(filename, *args, **kwargs):
+        opened_paths.append(Path(filename).name)
+        return orig_load(filename, *args, **kwargs)
+
+    monkeypatch.setattr(openpyxl, "load_workbook", _spy_load)
+    found = registry.get_reservation(id_26a)
+    assert found is not None
+    assert found["status"] == "ROLLED_BACK_ID_RETIRED"
+    assert "Number Reservations 2026.xlsx" in opened_paths
+    assert "Number Reservations 2027.xlsx" not in opened_paths
+
+
+def test_c4_02_settlement_hyperlink_resolves_disambiguated_long_cycle_sheet_name(sandbox):
+    paths, registry, catalog = sandbox
+
+    cycle_a = "21 Dec 2026 - 20 Jan 2027 Cycle Alpha"
+    cycle_b = "21 Dec 2026 - 20 Jan 2027 Cycle Beta"
+    assert cycle_a[:31] == cycle_b[:31]
+
+    # 1. Create loan lent in Cycle Alpha
+    loan_payload = {
+        "account_id": "A006",
+        "transaction_type": "loan_lent",
+        "title": "Loan to Ali",
+        "summary_description": "Loan to Ali",
+        "local_date": "2026-12-22",
+        "local_time": "10:00:00",
+        "country": "Malaysia",
+        "income_cycle": cycle_a,
+        "opening_balance": "1000.00",
+        "items": [
+            {
+                "description": "Loan lent to Ali",
+                "category": "Loans",
+                "subcategory": "Lent",
+                "pre_tax_price": "100.00",
+                "tax_amount": "0.00",
+                "tax_mode": "not_applicable",
+                "final_price": "100.00",
+            }
+        ],
+        "obligations": [
+            {
+                "obligation_type": "loan_receivable",
+                "counterparty": "Ali",
+                "currency": "MYR",
+                "original_amount": "100.00",
+            }
+        ],
+    }
+    r1 = _commit_payload(paths, registry, catalog, loan_payload)
+    assert r1["transaction_id"] == "01"
+
+    # 2. Start colliding Cycle Beta via Regular Allowance so its sheet title gets a ~hash suffix
+    allow_payload = {
+        "account_id": "A006",
+        "transaction_type": "income_regular_allowance",
+        "title": "Cycle Beta Allowance",
+        "summary_description": "Cycle Beta Allowance",
+        "local_date": "2026-12-25",
+        "local_time": "09:00:00",
+        "country": "Malaysia",
+        "income_cycle": cycle_b,
+        "start_new_income_cycle": True,
+        "previous_income_cycle": cycle_a,
+        "items": [
+            {
+                "description": "Regular Allowance",
+                "category": "Income",
+                "subcategory": "Regular Allowance",
+                "pre_tax_price": "500.00",
+                "tax_amount": "0.00",
+                "tax_mode": "not_applicable",
+                "final_price": "500.00",
+            }
+        ],
+    }
+    _commit_payload(paths, registry, catalog, allow_payload)
+
+    # 3. Settle loan in Cycle Beta -> hyperlink on Cycle Alpha's obligation row MUST target Cycle Beta's actual ~hash sheet!
+    repay_payload = {
+        "account_id": "A006",
+        "transaction_type": "loan_repayment_received",
+        "title": "Ali Loan Repayment",
+        "summary_description": "Ali Loan Repayment",
+        "local_date": "2026-12-26",
+        "local_time": "14:00:00",
+        "country": "Malaysia",
+        "income_cycle": cycle_b,
+        "items": [
+            {
+                "description": "Loan repayment from Ali",
+                "category": "Loans",
+                "subcategory": "Repayment",
+                "pre_tax_price": "100.00",
+                "tax_amount": "0.00",
+                "tax_mode": "not_applicable",
+                "final_price": "100.00",
+            }
+        ],
+        "settlement_targets": [
+            {"original_tx_id": "01", "obligation_id": "OB-01-01", "amount": "100.00"}
+        ],
+    }
+    _commit_payload(paths, registry, catalog, repay_payload)
+
+    maybank = registry.get_account("A006")
+    assert maybank is not None
+    wb_path = paths.account_workbook(maybank.relative_folder, 2026)
+    wb = openpyxl.load_workbook(wb_path, data_only=False)
+    try:
+        sheet_a = resolve_cycle_sheet_name(wb, cycle_a)
+        sheet_b = resolve_cycle_sheet_name(wb, cycle_b)
+        assert sheet_a is not None and sheet_b is not None and sheet_a != sheet_b
+        assert "~" in sheet_b
+        ws_a = wb[sheet_a]
+        found_link = None
+        for r in range(1, ws_a.max_row + 1):
+            if str(ws_a.cell(r, 2).value or "").strip().startswith("↳"):
+                found_link = ws_a.cell(r, 10).hyperlink.target if ws_a.cell(r, 10).hyperlink else None
+        assert found_link is not None and sheet_b in found_link
+    finally:
+        wb.close()
+
+    assert verify_all_canonical_records(paths, registry)["ok"] is True
+
+
+def test_c4_03_allocate_proportional_rejects_negative_weights():
+    from accounting_core.money import allocate_proportional
+
+    with pytest.raises(ValueError, match="non-negative"):
+        allocate_proportional(Decimal("100.00"), [Decimal("-10.00"), Decimal("20.00")])
+    assert allocate_proportional(Decimal("10.00"), [Decimal("1"), Decimal("1"), Decimal("1")]) == [
+        Decimal("3.34"),
+        Decimal("3.33"),
+        Decimal("3.33"),
+    ]
+    assert allocate_proportional(Decimal("0.00"), [Decimal("5.00"), Decimal("5.00")]) == [ZERO, ZERO]

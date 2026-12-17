@@ -229,6 +229,14 @@ def apply_settlement_to_obligation(
         settle_wb = paths.account_workbook(settle_acc.relative_folder, settlement_tx.year)
         if settle_wb.resolve() != orig_wb_path.resolve():
             target_wb_rel = paths.relative_hyperlink(orig_wb_path, settle_wb)
+        if settle_wb.exists():
+            swb = openpyxl.load_workbook(settle_wb, data_only=False, read_only=True)
+            try:
+                resolved_sh = resolve_cycle_sheet_name(swb, settlement_tx.income_cycle)
+                if resolved_sh:
+                    target_sheet = resolved_sh
+            finally:
+                swb.close()
 
     if is_forfeiture:
         target_ob.forfeited_amount = quantize_money(target_ob.forfeited_amount + amt)

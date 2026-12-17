@@ -125,6 +125,8 @@ def allocate_proportional(total: Decimal, weights: Sequence[Decimal]) -> List[De
     if n == 0:
         return []
     dec_weights = [to_decimal(w) for w in weights]
+    if any(w < 0 for w in dec_weights):
+        raise ValueError("Allocation weights must be non-negative.")
     weight_sum = sum(dec_weights, Decimal("0"))
     if weight_sum == 0:
         # Equal split fallback when all weights are zero

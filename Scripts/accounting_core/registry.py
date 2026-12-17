@@ -935,15 +935,19 @@ class AccountRegistry:
         return archived + active
 
     def list_archived_reservations_detailed(
-        self, wb: Optional[openpyxl.Workbook] = None
+        self,
+        wb: Optional[openpyxl.Workbook] = None,
+        *,
+        archive_keys: Optional[List[str]] = None,
     ) -> Tuple[List[Dict[str, Any]], List[str]]:
-        """Read all archived yearly reservation workbooks referenced by System State, checking SHA-256."""
+        """Read archived yearly reservation workbooks referenced by System State, checking SHA-256."""
         from .html_proof import sha256_file
 
         index = self.get_reservation_archive_index(wb)
         all_rows: List[Dict[str, Any]] = []
         errors: List[str] = []
-        for archive_key in sorted(index.keys()):
+        target_keys = sorted(k for k in archive_keys if k in index) if archive_keys is not None else sorted(index.keys())
+        for archive_key in target_keys:
             meta = index[archive_key]
             rel = str(meta.get("relative_path") or "").strip()
             exp_sha = str(meta.get("sha256") or "").strip()
@@ -1076,10 +1080,14 @@ class AccountRegistry:
                 session.start(extra_meta={"account_action": "archive_reservations", "count": len(to_archive)})
                 try:
                     session.snapshot_existing_file(self.registry_path)
+                    planned_arch_dirs: List[Path] = []
                     for _, (_, arch_path, _) in planned_targets.items():
                         if arch_path.exists():
                             session.snapshot_existing_file(arch_path)
                         else:
+                            if not arch_path.parent.exists() and arch_path.parent not in planned_arch_dirs:
+                                planned_arch_dirs.append(arch_path.parent)
+                                session.register_planned_created_dir(arch_path.parent)
                             session.register_planned_created_file(arch_path)
                     session.update_stage("STAGED")
 
@@ -1130,8 +1138,8 @@ class AccountRegistry:
                             new_awb.close()
 
                         nums = [r["tx_num"] for r in merged if r["tx_num"] is not None]
-                        retired_ids = sorted(
-                            {r["normalized_tx_id"] for r in merged if is_retired_reservation_status(r["status"])}
+                        retired_count = sum(
+                            1 for r in merged if is_retired_reservation_status(r["status"])
                         )
                         index[key] = {
                             "relative_path": self.paths.to_relative_posix(arch_path),
@@ -1139,7 +1147,7 @@ class AccountRegistry:
                             "row_count": len(merged),
                             "min_tx_num": min(nums) if nums else None,
                             "max_tx_num": max(nums) if nums else None,
-                            "retired_tx_ids": retired_ids,
+                            "retired_count": retired_count,
                         }
                         archived_keys.append(key)
 
@@ -1213,22 +1221,24 @@ class AccountRegistry:
             index = self.get_reservation_archive_index(wb)
             if index:
                 q_num = parse_canonical_tx_number(tx_id)
-                norm_q = normalize_tx_id(tx_id)
-                # Fast-path retired IDs directly from archive index metadata, else search archives covering q_num
-                for meta in index.values():
-                    if norm_q in (meta.get("retired_tx_ids") or []):
-                        archived_all = self.list_reservations(wb, include_archives=True)
-                        matches = [r for r in archived_all if tx_ids_equivalent(r["tx_id"], tx_id)]
-                        break
-                if not matches:
-                    needs_scan = q_num is None or any(
-                        (meta.get("min_tx_num") is None or meta.get("max_tx_num") is None)
-                        or (int(meta["min_tx_num"]) <= q_num <= int(meta["max_tx_num"]))
-                        for meta in index.values()
+                matching_keys = [
+                    k
+                    for k, meta in index.items()
+                    if q_num is None
+                    or meta.get("min_tx_num") is None
+                    or meta.get("max_tx_num") is None
+                    or int(meta["min_tx_num"]) <= q_num <= int(meta["max_tx_num"])
+                ]
+                if matching_keys:
+                    archived_rows, arch_errors = self.list_archived_reservations_detailed(
+                        wb, archive_keys=matching_keys
                     )
-                    if needs_scan:
-                        archived_all = self.list_reservations(wb, include_archives=True)
-                        matches = [r for r in archived_all if tx_ids_equivalent(r["tx_id"], tx_id)]
+                    if arch_errors:
+                        raise CanonicalIntegrityError(
+                            f"Corrupted/missing reservation archive workbook(s): {'; '.join(arch_errors)}",
+                            errors=arch_errors,
+                        )
+                    matches = [r for r in archived_rows if tx_ids_equivalent(r["tx_id"], tx_id)]
         if not matches:
             return None
         # Prefer retired/committed if multiple rows somehow exist (defensive)
