@@ -1,18 +1,16 @@
-# SHA-256 checksums for preserved Windows offline wheels (Python 3.11 win_amd64)
-# Verified by setup_windows.ps1 -Offline before pip install --no-index --no-deps
+# SHA-256 checksums for exact offline Windows x64 (CPython 3.11.9) wheel cache
+# Covers all 111 packages in requirements-windows.lock.txt + pip==26.3.1, setuptools==84.2.1, wheel==0.48.0
 9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472  aiohappyeyeballs-2.7.1-py3-none-any.whl
 6f275c11d1aa6d4c458e05a68be084efe3c55a113d99e3f46a318098e52948fc  aiohttp-3.14.5-cp311-cp311-win_amd64.whl
 053243f8b92b990551949e63930a839ff0cf0b0ebbe0597b0f3fb19e1a0fe82e  aiosignal-1.4.0-py3-none-any.whl
 41621d052ddb7a58643438a7ca541f58ef0ab94a2acdfff0a71db81bf68dc027  aistudio_sdk-0.3.9-py3-none-any.whl
 f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0  annotated_types-0.8.0-py3-none-any.whl
 d405828884fc140aa80a3c667b8beed277f1dfedec42ba031bd6ac3db606ab6c  anyio-4.12.1-py3-none-any.whl
-c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026  anyio-4.16.0-py3-none-any.whl
 c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309  attrs-26.1.0-py3-none-any.whl
 035f4def67ee4a4bd530c1a6737bdd5dc1d417281e23ce43e63036ca93b691f8  bce_python_sdk-0.9.84-py3-none-any.whl
 d6f88de62e1d4e38ecb1077eb9724cd0eff29d2a08ca16a401e9b9e93f117cf9  beautifulsoup4-4.15.0-py3-none-any.whl
 bfde872a3964b249d4d8ff61a426010e44b2fa95c1984685831f84ceb678dca6  cachetools-8.0.5-py3-none-any.whl
 9943707519e4add1115f44c2bc244f782c0249876bf51b6599fee1ffbedd685c  certifi-2026.1.4-py3-none-any.whl
-7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f  certifi-2026.11.20-py3-none-any.whl
 42f6930c31dc7f50732c9ae793c2786c7b6b044195967bbdde40bb9be81c4cc0  cffi-2.1.1-cp311-cp311-win_amd64.whl
 6f70dbc2dd14145d9b4011bce5a207f7ecc26e6bea49b5e87f6cac3b84261089  chardet-7.7.0-cp311-cp311-win_amd64.whl
 cd5422fd4f8a7859846c9289e310dd95c0d1890c31819667942753e510f88f69  charset_normalizer-3.5.3-cp311-cp311-win_amd64.whl
@@ -40,7 +38,6 @@ ac913f8403b36a2c8610bbfd25b8013488533e71e62b4b4adce9c86c8cea905b  frozenlist-1.8
 d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad  httpx-0.28.1-py3-none-any.whl
 72412b3d2491b60287ed0d261b197e3b1b884212a2054925cc486a8f3d878372  httpx2-2.18.1-py3-none-any.whl
 25ba03433b07d6283d9e2e44dec70dc81995018c2800d72653dcb2ec2a2f8ad6  huggingface_hub-2.7.0-py3-none-any.whl
-771a87f49d9defaf64091e6e6fe9c18d4833f140bd19464795bc32d966ca37ea  idna-3.11-py3-none-any.whl
 31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4  idna-3.22-py3-none-any.whl
 ea0c9a0384df69ed86a943a15cde37d0360b82491b3910dc2215e202e62b5b02  imagesize-2.0.1-py3-none-any.whl
 9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7  iniconfig-2.3.1-py3-none-any.whl
@@ -57,7 +54,6 @@ efa5364bb003e5dd4b3c7545e64406253124be01740d97e54cbb9a84bd3986d2  multidict-7.3.
 0c24d825592f8dee23e9fc869d7a129456481f6e7708def3091d04f68efafde6  narwhals-2.31.0-py3-none-any.whl
 d47fbf302e7d9cbbb9e2555a0d267983d2aa476bac30e90dfbe5669bd57f3762  networkx-3.6.1-py3-none-any.whl
 a414504bef8945eae5f2d7cb7be2d4af77c5d1cb5e20b296c2c25b61dff2900c  numpy-2.3.5-cp311-cp311-win_amd64.whl
-18e14c4d09d55eef39a6ab5b08406e84bc6869c1e34eef45564804f90b7e0574  numpy-2.4.1-cp311-cp311-win_amd64.whl
 d7e0c45cc5f456ad7805e6dd256a7662736cda9c2fd17becae194eb3c2f6df72  onnxruntime-1.32.0-cp311-cp311-win_amd64.whl
 ce440cf60d8b0725c9cfa0ca086c65eb76faeb98844a6d7a230bf22dfafb728f  openai-3.69.1-py3-none-any.whl
 47ec3160dae75f70e099b286d1a2e086d20dac8b06e759f60eaf867e6bdecba7  opencv_contrib_python-4.10.0.84-cp37-abi3-win_amd64.whl
@@ -68,13 +64,12 @@ ce440cf60d8b0725c9cfa0ca086c65eb76faeb98844a6d7a230bf22dfafb728f  openai-3.69.1-
 e794651b50d828af618592f6e0e0a1b8578fb1c6a8771219dc55e0d0a5c4881b  paddlepaddle-3.4.0-cp311-cp311-win_amd64.whl
 5320c0fa6a60eb70a2e50478ebc173162e9fa8158777858a6d6a2d79ed03e350  paddlex-3.8.0-py3-none-any.whl
 8d05bf79cd3527d60b2d43f64f3463ed959697e5eada0e26dcfb742d49058441  pandas-3.1.2-cp311-cp311-win_amd64.whl
-806f3987ffe10e867bab0ddad45df1148a2b98221798457fa097ad85d6e8bc75  pillow-12.1.0-cp311-cp311-win_amd64.whl
 d7710eb676e9bb68965cb045be0d333b4c0d7f9dfbaa7fbf121385b1588683d3  pillow-13.0.0-cp311-cp311-win_amd64.whl
+5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb  pip-26.3.1-py3-none-any.whl
 7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec  pluggy-1.7.0-py3-none-any.whl
 021b8196364d7df96d04f9ade51b794d0b77bcc19e998321c515633a2273be1a  premailer-3.10.0-py2.py3-none-any.whl
 66d0eaf75f21198e92ce09e59a12c140be76c78b8a89252e7e87ac8994f96383  prettytable-3.19.0-py3-none-any.whl
 e904d4d01f36bd6e197590be1533c44e06058771e0746dd073a8ebb3ef880858  propcache-0.5.4-cp311-cp311-win_amd64.whl
-8f11ffae31ec67fc2554c2ef891dcb561dae9a2a3ed941f9e134c2db06657dbc  protobuf-6.33.4-cp310-abi3-win_amd64.whl
 ede61b5c93df06bbb412067ea5b07cd150e1eddafe368a4434186947a4ae4522  protobuf-7.37.0-cp310-abi3-win_amd64.whl
 eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988  psutil-7.2.2-cp37-abi3-win_amd64.whl
 859625bc251f64e21f077d099d4162689c762b5d6a4c3c97553d56241c9674d5  py_cpuinfo-9.0.0-py3-none-any.whl
@@ -97,7 +92,6 @@ e10ce637b18caea04431ce14fabcf5c64a1c61ec9c56b071a4b7ca131ca52d44  PyYAML-6.0.2-c
 2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0  requests-2.34.2-py3-none-any.whl
 27592957fedf6e0b62f281e96effd28043345e0e66001f97683aa9a40c667c93  ruamel_yaml-0.19.1-py3-none-any.whl
 d1239932053f56f3456f32eb9625590cc7582e905021f94636202a864d470755  safetensors-0.7.0-cp38-abi3-win_amd64.whl
-096ec1a98435df7beb08853bb5aa9081a84f23d0adc67ed1a0a10550f608373f  safetensors-0.8.0-cp310-abi3-win_amd64.whl
 220fa18152852a5ce29c49e1eaba9d44ec44631cd2e5cf65f5a40eafa5ab3412  scikit_learn-1.9.1-cp311-cp311-win_amd64.whl
 d30e57c72013c2a4fe441c2fcb8e77b14e152ad48b5464858e07e2ad9fbfceff  scipy-1.17.1-cp311-cp311-win_amd64.whl
 70d4ca6f4d06df7f0ccab6fe4f49c8a712c8c8b6847b4f0af9a0e1dbb0e0337e  sentencepiece-0.2.2-cp311-cp311-win_amd64.whl
@@ -112,11 +106,11 @@ c77d4a3e1deb2707819df92046b89aad1ac81d27e07616b797cbff3f62c037da  tiktoken-0.14.
 1f0823bb00c5fdc98e487354d54dd55a03848d61a1a0bf29a68c77f24f3b26c3  tokenizers-0.23.3-cp310-abi3-win_amd64.whl
 5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e  tqdm-4.70.2-py3-none-any.whl
 9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c  truststore-0.10.5-py3-none-any.whl
-f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548  typing_extensions-4.15.0-py3-none-any.whl
 481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8  typing_extensions-4.16.0-py3-none-any.whl
 bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39  typing_inspection-0.4.5-py3-none-any.whl
 0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec  tzdata-2026.6-py2.py3-none-any.whl
 637a4f7e720275f3aacd783ccca5c68b6e9abeeb91a4c6d723d0310838fff40a  ujson-6.1.0-cp311-cp311-win_amd64.whl
 12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435  urllib3-2.8.1-py3-none-any.whl
 b5ed974aa361ba250d70d00aa03d6d5ba3badfb3c966c9243cc10c3ef7e0621d  wcwidth-0.9.6-cp310-abi3-win_amd64.whl
+3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab  wheel-0.48.0-py3-none-any.whl
 d7306dee25b8a0e737363f347362b875094b4dc4e367311470656ae420fdbf8e  yarl-1.25.1-cp311-cp311-win_amd64.whl

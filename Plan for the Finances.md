@@ -350,9 +350,28 @@ The 32 added tests are tracked in [test_continuous_reliability_regressions.py](S
 - GitHub now tracks code, blank templates and skeletons only; Account Registry.xlsx, Accounts and Master Records live files are ignored and untracked. Activate tracked [pre-commit guard](.githooks/pre-commit) on a fresh clone via git config core.hooksPath .githooks. Do not synchronize real data to the public repo. Historical blank templates in old commits remain; no history rewriting reported.
 - The handover reports all thirteen actual uninitialized local workbooks were verified unchanged SHA-256, clean local Git and remote parity, no pending checkpoints. Remote tree confirms only two templates; local preservation/clean state was not independently observed.
 
-#### Offline preservation still outstanding
+#### Offline preservation verified (17 December 2026 — Gate A complete)
 
-Handover reports 120/120 Windows wheel checksums (366.74 MB), 111/111 frozen package dependencies resolvable offline, 30/30 PP-OCR model files and 56/56 PaddleOCR-VL files matching manifests, PaddleOCR 3.8.0 source on E:\Source Codes\PaddleOCR. Updated Windows and CachyOS setup scripts and tracked checksums/manifests exist in the remote tree. Outstanding: archive Python 3.11.9 Windows installer and source; PaddlePaddle 3.4.0 source; LibreOffice Windows offline installer and CachyOS package closure; CachyOS wheels, frozen requirements and wheels-cachyos.sha256 generated/tested on native CachyOS. Native CachyOS execution and Microsoft Excel recalculation remain untested; Calc is verified only as reported. External recovery/restore remains to be physically demonstrated. A local same-OS-privilege adversary is outside the ordinary approval workflow protection model.
+Independent full-file verification and preservation completed across both local caches and external storage (`E:\Source Codes\`):
+
+- **Windows Python environment (`Scripts/PaddleOCR Dependencies/Windows Dependencies/`):**
+  - `requirements-windows.lock.txt`: 111 exact pinned packages (`paddlepaddle==3.4.0`, `paddleocr==3.8.0`, `paddlex==3.8.0`, `openpyxl==3.1.5`, `pillow==13.0.0`, `pymupdf==2.2`, `PyYAML==6.0.2`, `tzdata==2026.6`, `pytest==9.2.0`, `psutil==7.2.2`, plus transitive dependencies).
+  - `wheels/`: pruned 8 unused duplicate wheel versions and added missing bootstrap wheels (`pip==26.3.1`, `wheel==0.48.0`); **114/114 exact Windows/pure wheels** (`348.79 MB`) verified against `wheels-windows.sha256` with zero corrupt ZIPs and zero extras.
+  - **Isolated offline reconstruction proven on Windows:** created a fresh temporary `.venv`, installed all 114 wheels completely offline (`--no-index` with full dependency resolution, not `--no-deps`), passed `pip check` with zero broken requirements, imported the full stack (`paddle`, `paddleocr`, `paddlex`, `openpyxl`, `pymupdf`, `yaml`, `pytest`, `psutil`, `numpy`, `scipy`, `pandas`, `sklearn`), and ran an offline `PP-OCR` inference smoke test recognizing `'TOTAL MYR 42.50'` with network proxies blocked (`127.0.0.1:9`). Existing `.venv` left intact.
+- **CachyOS / Arch Linux x86_64 environment (`Scripts/PaddleOCR Dependencies/CachyOS Dependencies/`):**
+  - `requirements-cachyos.lock.txt`: 111 exact pinned Linux x86_64 (`cp311`) packages.
+  - `wheels/`: **114/114 verified Linux `x86_64` / pure-Python `cp311` wheels** (`483.79 MB`, including `paddlepaddle-3.4.0-cp311-cp311-linux_x86_64.whl`), zero Windows/macOS wheel contamination, zero corrupt ZIPs, verified against `wheels-cachyos.sha256`, and verified 0 missing / 0 mismatched `Requires-Dist` constraints against a simulated Linux `x86_64` CPython `3.11.9` environment.
+  - `cachyos-system-packages.txt` & `cachyos-system-packages.sha256`: full **223-package Arch Linux / CachyOS `x86_64` offline dependency closure** (`libreoffice-fresh 26.8.3-2`, `python 3.14.10-1`, `python-pip`, `python-virtualenv`, OpenCV/Paddle shared libraries `libglvnd`/`libsm`/`libxext`/`libxrender`/`libxcrypt-compat`, and CPython build toolchain `gcc`/`make`/`pkgconf`/`patch`/`binutils`/`zlib`/`openssl`/`libffi`/`sqlite`/`bzip2`/`xz`/`ncurses`/`readline`/`tk`/`gdbm`), packed with exact POSIX filenames (preserving epoch `:` characters safely across NTFS) and `.sig` signatures in `E:\Source Codes\CachyOS-Packages\cachyos-pacman-closure.tar` (`478,760,960 bytes`), with all 223/223 tar members verified against official Arch `core.db`/`extra.db` `SHA256SUM` values.
+  - `setup_cachyos.sh` updated to support `OFFLINE_INSTALL=1` with `PYTHON_STANDALONE_TAR` (required because Arch `core` ships Python `3.14.10` while PaddlePaddle `3.4.0` supports `3.9–3.13`).
+- **Shared OCR models (`Scripts/PaddleOCR Dependencies/Models/`):**
+  - `PP-OCR`: **30/30 files** (`PP-OCRv5_mobile_det`, `PP-OCRv5_mobile_rec`) SHA-256 verified against `manifest.json`.
+  - `PaddleOCR-VL`: **56/56 files** (`PP-DocLayoutV4`, `PaddleOCR-VL-1.8-0.9B`, including configs, processors, tokenizers, safetensors weights) SHA-256 verified against `manifest.json`.
+- **External installers and source archives (`E:\Source Codes\`, tracked manifest `Scripts/PaddleOCR Dependencies/external-archive-manifest.sha256`):**
+  - `Python\3.11.9\`: `python-3.11.9-amd64.exe` (+ `.asc`), `Python-3.11.9.tar.xz` (+ `.asc`), and `cpython-3.11.9+20240814-x86_64-unknown-linux-gnu-install_only.tar.gz` (verified against official upstream `.sha256`) — PSF-2.0 / MPL-2.0 / MIT.
+  - `PaddleOCR\PP-OCR\` and `PaddleOCR\PaddleOCR-VL\`: both official `v3.8.0` (`5cf92330404ea5860077b488557bdce2268e980e`) clones verified intact with `LICENSE` (Apache-2.0) and restored tracked `skills/*.md` files.
+  - `PaddlePaddle\v3.4.0\Paddle-3.4.0.tar.gz` (Apache-2.0) and `PaddleX\v3.8.0\PaddleX-3.8.0.tar.gz` (Apache-2.0), tar-integrity verified.
+  - `LibreOffice\26.8.3.1\LibreOffice_26.8.3.1_Win_x86-64.msi` (+ `.asc`, OLE header verified) and `libreoffice-26.8.3.1.tar.xz` (+ `.asc`, full `xz` CRC64 stream verified across `1,437,788,160` uncompressed bytes) — MPL-2.0.
+- **Remaining genuine platform boundaries (honest disclosure):** Native CachyOS boot/installation/execution (WSL is not installed and host is Windows x64) and native Microsoft Excel recalculation (Microsoft Excel is not installed on this Windows host; LibreOffice Calc `26.8.3.1` is installed and verified) remain untested natively. A local same-OS-privilege adversary remains outside the ordinary approval workflow protection model.
 
 ## 8. Known issues and long-term reliability work
 
@@ -578,7 +597,7 @@ Keep Python as the accounting/OCR/backend and reporting/calculation engine. A Ru
 - [ ] Confirm final Refundable Deposits category name.
 - [x] Public-repository tracking separation implemented and remote tree verified: only the two blank workbook templates tracked. Before live use, activate local pre-commit hook on each fresh clone and verify future data remain local.
 - [ ] Configure actual external backup root for verified raw-evidence deletion; run a local restore/extraction test before any real deletion.
-- [ ] Archive missing Python, PaddlePaddle, LibreOffice and CachyOS dependency binaries/source/wheels; verify native offline reconstruction.
+- [x] Archive missing Python, PaddlePaddle, PaddleX, LibreOffice and CachyOS dependency binaries/source/wheels; isolated offline Windows reconstruction and PP-OCR smoke test verified (native booted CachyOS execution remains to be verified once booted into CachyOS).
 - [ ] Complete all ten financial intelligence features and confirm implementation before beginning the dedicated feature testing campaign.
 - [ ] Run and pass the integrated feature and regression tests, then execute the 800,000-transaction isolated stress test in full (authorized in this order).
 - [ ] Review reuse candidates before implementing the ten authorized features; preserve any necessary new dependencies offline and obtain approval before changing accounting policies or scope.

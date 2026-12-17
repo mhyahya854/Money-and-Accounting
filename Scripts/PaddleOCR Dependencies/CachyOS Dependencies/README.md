@@ -1,40 +1,48 @@
-# CachyOS (Arch Linux) Dependencies
+# CachyOS (Arch Linux x86_64) Dependencies
 
-> **Verification Notice:** This directory was prepared from Windows while CachyOS was not booted. Native CachyOS installation and runtime execution have **not** yet been verified on live CachyOS hardware and must be run once booted into CachyOS.
+> **Platform Verification Status:** All Linux x86_64 CPython `3.11` wheels (114 files), lockfiles, SHA-256 manifests, portable Linux Python `3.11.9` runtime, CPython `3.11.9` source tarball, and the full 223-package Arch Linux `pacman` dependency closure (`libreoffice-fresh 26.8.3-2`, Python runtime/build toolchain, and OpenCV/PaddlePaddle shared system libraries) were downloaded, hash-verified, and dependency-graph-validated from Windows while native CachyOS was not booted. **Native execution and offline installation on a booted CachyOS machine remain to be verified once booted into CachyOS.**
 
-## Prerequisites on CachyOS
+## Why Python 3.11.9 Is Preserved Separately
 
-Install minimal system packages via `pacman`:
+Arch Linux / CachyOS `core` ships Python `3.14.10`, whereas `paddlepaddle==3.4.0` and `paddleocr==3.8.0` officially support Python `3.9–3.13`. Therefore, **two** offline Python `3.11.9` Linux options are preserved in `E:\Source Codes\Python\3.11.9\`:
 
-```bash
-sudo pacman -S --needed python python-pip python-virtualenv libreoffice-fresh
-```
+1. **Prebuilt standalone Linux x86_64 runtime** (fastest offline restore): `cpython-3.11.9+20240814-x86_64-unknown-linux-gnu-install_only.tar.gz` (SHA-256 verified against upstream `.sha256`).
+2. **Official CPython source tarball** (compile-from-source fallback using the archived Arch build toolchain): `Python-3.11.9.tar.xz` (+ `.asc`).
 
-*(Note: PaddleOCR 3.8.0 / PaddlePaddle 3.x officially supports Python 3.9–3.13. If CachyOS ships Python 3.14+, install Python 3.11 or 3.12 via `pyenv`, `uv`, or AUR and run `PYTHON_BIN=python3.11 ./setup_cachyos.sh`.)*
+## Preserved Offline Artifacts
 
-## Installation
+- `requirements-cachyos.lock.txt`: 111 exact pinned Linux x86_64 (`cp311`) packages (`paddlepaddle==3.4.0`, `paddleocr==3.8.0`, `paddlex==3.8.0`, `openpyxl==3.1.5`, `pillow==13.0.0`, `pymupdf==2.2`, `PyYAML==6.0.2`, `tzdata==2026.6`, `pytest==9.2.0`, `psutil==7.2.2`, etc.).
+- `wheels/`: 114 verified Linux `x86_64` / pure-Python `cp311` wheels (111 locked + `pip==26.3.1`, `setuptools==84.2.1`, `wheel==0.48.0`, zero Windows wheel contamination, 0 missing/mismatched `Requires-Dist` constraints verified for Linux `cp311`).
+- `wheels-cachyos.sha256`: SHA-256 manifest for all 114 Linux wheels.
+- `cachyos-system-packages.txt` and `cachyos-system-packages.sha256`: Full 223-package Arch/CachyOS `x86_64` offline dependency closure (`libreoffice-fresh 26.8.3-2`, `python`, `python-pip`, `python-virtualenv`, `libglvnd`, `libsm`, `libxext`, `libxrender`, `libxcrypt-compat`, `gcc`, `make`, `pkgconf`, `patch`, `binutils`, `zlib`, `openssl`, `libffi`, `sqlite`, `bzip2`, `xz`, `ncurses`, `readline`, `tk`, `gdbm` + all transitive dependencies). Actual `.pkg.tar.zst` archives (+ `.sig` signatures) are packed with exact POSIX filenames (preserving epoch `:` characters safely across NTFS external storage) inside `E:\Source Codes\CachyOS-Packages\cachyos-pacman-closure.tar`.
 
-```bash
-cd "Scripts/PaddleOCR Dependencies/CachyOS Dependencies"
-chmod +x setup_cachyos.sh
-./setup_cachyos.sh
-```
+## 100% Offline Reconstruction on CachyOS
+
+1. **Install system packages (LibreOffice Calc + runtime/build libraries) offline:**
+   Mount the external drive (e.g., `/mnt/ext`), extract the POSIX tar archive to a Linux filesystem, verify all 223 checksums, and install with `pacman -U`:
+   ```bash
+   mkdir -p /tmp/cachyos-pacman-offline
+   tar -xf "/mnt/ext/Source Codes/CachyOS-Packages/cachyos-pacman-closure.tar" -C /tmp/cachyos-pacman-offline
+   cd /tmp/cachyos-pacman-offline
+   sha256sum -c "/mnt/ext/Source Codes/CachyOS-Packages/cachyos-system-packages.sha256"
+   sudo pacman -U --needed *.pkg.tar.zst
+   ```
+   *(If online on CachyOS instead, run `sudo pacman -S --needed libreoffice-fresh libglvnd libsm libxext libxrender libxcrypt-compat base-devel`.)*
+
+2. **Reconstruct the isolated Python 3.11.9 `.venv` completely offline:**
+   ```bash
+   cd "Scripts/PaddleOCR Dependencies/CachyOS Dependencies"
+   chmod +x setup_cachyos.sh
+   OFFLINE_INSTALL=1 \
+     PYTHON_STANDALONE_TAR="/mnt/ext/Source Codes/Python/3.11.9/cpython-3.11.9+20240814-x86_64-unknown-linux-gnu-install_only.tar.gz" \
+     ./setup_cachyos.sh
+   ```
+
+3. **Verify offline OCR & tests on native CachyOS:**
+   ```bash
+   ./.venv/bin/python -m pytest ../../Tests -v
+   ```
 
 ## Shared Models
 
-Pretrained model weights in `../Models/PP-OCR/` and `../Models/PaddleOCR-VL/` are OS-independent inference artifacts and are automatically shared between Windows and CachyOS without re-downloading.
-
-## Offline Wheel Archiving (Optional on CachyOS)
-
-To cache Linux wheels locally for full offline reconstruction on CachyOS:
-
-```bash
-./.venv/bin/python -m pip download -d ./wheels paddlepaddle -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
-./.venv/bin/python -m pip download -d ./wheels -r ./requirements-cachyos.txt
-```
-
-Then reinstall offline anytime with:
-
-```bash
-OFFLINE_INSTALL=1 ./setup_cachyos.sh
-```
+Pretrained model weights in `../Models/PP-OCR/` (30 files) and `../Models/PaddleOCR-VL/` (56 files) are OS-independent inference artifacts and are shared directly with Windows without duplication.

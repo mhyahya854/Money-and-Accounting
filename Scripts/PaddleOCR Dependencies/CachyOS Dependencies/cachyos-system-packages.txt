@@ -1,0 +1,227 @@
+# Verified Arch Linux / CachyOS x86_64 offline system package closure
+# Root targets: libreoffice-fresh (26.8.3-2), python, python-pip, python-virtualenv, OpenCV/Paddle libs, CPython build toolchain
+# Stored offline in NTFS-safe POSIX tar: E:\Source Codes\CachyOS-Packages\cachyos-pacman-closure.tar
+# Format: repo/name==version  [license]  filename
+core/acl==2.4.0-1  [LGPL-2.1-or-later AND GPL-2.0-or-later]  acl-2.4.0-1-x86_64.pkg.tar.zst
+extra/argon2==20190702-7  [Apache,custom:CC0]  argon2-20190702-7-x86_64.pkg.tar.zst
+core/attr==2.6.0-1  [LGPL-2.1-or-later AND GPL-2.0-or-later]  attr-2.6.0-1-x86_64.pkg.tar.zst
+core/audit==4.2.2-1  [GPL-2.0-or-later,LGPL-2.0-or-later]  audit-4.2.2-1-x86_64.pkg.tar.zst
+extra/avahi==1:0.9rc5-2  [LGPL-2.1-or-later]  avahi-1:0.9rc5-2-x86_64.pkg.tar.zst
+core/bash==5.3.20-1  [GPL-3.0-or-later]  bash-5.3.20-1-x86_64.pkg.tar.zst
+core/binutils==2.47-4  [GPL-2.0-or-later,GPL-3.0-or-later,LGPL-2.0-or-later,LGPL-3.0-or-later,GFDL-1.3,FSFAP]  binutils-2.47-4-x86_64.pkg.tar.zst
+extra/boost-libs==1.92.0-2  [BSL-1.0]  boost-libs-1.92.0-2-x86_64.pkg.tar.zst
+core/brotli==1.2.1-1  [MIT]  brotli-1.2.1-1-x86_64.pkg.tar.zst
+core/bzip2==1.0.8-6  [BSD]  bzip2-1.0.8-6-x86_64.pkg.tar.zst
+core/ca-certificates==20240618-1  [GPL-2.0-or-later]  ca-certificates-20240618-1-any.pkg.tar.zst
+core/ca-certificates-mozilla==3.135-1  [MPL-2.0]  ca-certificates-mozilla-3.135-1-x86_64.pkg.tar.zst
+core/ca-certificates-utils==20240618-1  [GPL-2.0-or-later]  ca-certificates-utils-20240618-1-any.pkg.tar.zst
+extra/cairo==1.18.6-1  [LGPL-2.1-only OR MPL-1.1]  cairo-1.18.6-1-x86_64.pkg.tar.zst
+extra/clucene==2.3.3.4-17  [Apache-2.0,LGPL-2.0-or-later]  clucene-2.3.3.4-17-x86_64.pkg.tar.zst
+core/coreutils==9.12-3  [GPL-3.0-or-later,GFDL-1.3-or-later]  coreutils-9.12-3-x86_64.pkg.tar.zst
+core/curl==8.24.0-1  [curl]  curl-8.24.0-1-x86_64.pkg.tar.zst
+core/db5.3==5.3.28-7  [Sleepycat]  db5.3-5.3.28-7-x86_64.pkg.tar.zst
+core/dbus==1.16.6-1  [AFL-2.1 OR GPL-2.0-or-later]  dbus-1.16.6-1-x86_64.pkg.tar.zst
+extra/default-cursors==3-1  [CC0-1.0]  default-cursors-3-1-any.pkg.tar.zst
+core/e2fsprogs==1.47.4-1  [GPL,LGPL,MIT]  e2fsprogs-1.47.4-1-x86_64.pkg.tar.zst
+core/expat==2.11.0-1  [MIT]  expat-2.11.0-1-x86_64.pkg.tar.zst
+core/file==5.48-1  [BSD-2-Clause-Darwin]  file-5.48-1-x86_64.pkg.tar.zst
+core/filesystem==2025.10.12-1  [0BSD]  filesystem-2025.10.12-1-any.pkg.tar.zst
+core/findutils==4.11.0-1  [GPL-3.0-or-later]  findutils-4.11.0-1-x86_64.pkg.tar.zst
+extra/fontconfig==2:2.18.4-1  [HPND AND Unicode-DFS-2016]  fontconfig-2:2.18.4-1-x86_64.pkg.tar.zst
+extra/freetype2==2.15.0-1  [FTL OR GPL-2.0-or-later]  freetype2-2.15.0-1-x86_64.pkg.tar.zst
+extra/fribidi==1.0.18-1  [LGPL-2.1-or-later]  fribidi-1.0.18-1-x86_64.pkg.tar.zst
+core/gc==8.2.12-1  [LicenseRef-GC,MIT]  gc-8.2.12-1-x86_64.pkg.tar.zst
+core/gcc==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  gcc-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+core/gcc-libs==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  gcc-libs-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+core/gdbm==1.26-2  [GPL-3.0-or-later]  gdbm-1.26-2-x86_64.pkg.tar.zst
+core/glib2==2.90.2-1  [LGPL-2.1-or-later]  glib2-2.90.2-1-x86_64.pkg.tar.zst
+core/glibc==2.44+r95+ga19add984c22-1  [GPL-2.0-or-later,LGPL-2.1-or-later]  glibc-2.44+r95+ga19add984c22-1-x86_64.pkg.tar.zst
+core/gmp==6.3.0-3  [GPL-2.0-or-later,LGPL-3.0-or-later]  gmp-6.3.0-3-x86_64.pkg.tar.zst
+core/gnupg==2.4.9-4  [BSD-2-Clause,BSD-3-Clause,BSD-4-Clause,CC0-1.0,GPL-2.0-or-later,GPL-3.0-or-later,LGPL-2.1-or-later,LGPL-3.0-or-later OR GPL-2.0-or-later,MIT,Unicode-TOU]  gnupg-2.4.9-4-x86_64.pkg.tar.zst
+core/gnutls==3.8.14-1  [GPL-3.0-or-later AND LGPL-2.1-or-later]  gnutls-3.8.14-1-x86_64.pkg.tar.zst
+core/gpgme==2.3.1-1  [GPL-2.0-or-later,LGPL-2.0-or-later,LGPL-2.1-or-later,MIT]  gpgme-2.3.1-1-x86_64.pkg.tar.zst
+extra/gpgmepp==2.2.0-1  [LGPL-2.0-or-later]  gpgmepp-2.2.0-1-x86_64.pkg.tar.zst
+extra/graphite==1:1.3.15-1  [LGPL-2.1-or-later OR MPL-2.0 OR GPL-2.0-or-later]  graphite-1:1.3.15-1-x86_64.pkg.tar.zst
+core/guile==3.0.12-1  [GPL]  guile-3.0.12-1-x86_64.pkg.tar.zst
+extra/harfbuzz==15.2.0-1  [MIT]  harfbuzz-15.2.0-1-x86_64.pkg.tar.zst
+extra/harfbuzz-icu==15.2.0-1  [MIT]  harfbuzz-icu-15.2.0-1-x86_64.pkg.tar.zst
+extra/hicolor-icon-theme==0.18-1  [GPL-2.0-or-later]  hicolor-icon-theme-0.18-1-any.pkg.tar.zst
+extra/hunspell==1.7.6-1  [LGPL-2.1-or-later OR GPL-2.0-or-later OR MPL-1.1]  hunspell-1.7.6-1-x86_64.pkg.tar.zst
+extra/hyphen==2.8.10-1  [GPL-2.0-only OR LGPL-2.1-or-later OR MPL-1.1]  hyphen-2.8.10-1-x86_64.pkg.tar.zst
+core/iana-etc==20260617-1  [custom:none]  iana-etc-20260617-1-any.pkg.tar.zst
+core/icu==78.3-1  [LicenseRef-Unicode-3.0,BSD-2-Clause,BSD-3-Clause,NAIST-2003]  icu-78.3-1-x86_64.pkg.tar.zst
+core/jansson==2.15.1-1  [MIT]  jansson-2.15.1-1-x86_64.pkg.tar.zst
+extra/jbigkit==2.2-1  [GPL-2.0-or-later]  jbigkit-2.2-1-x86_64.pkg.tar.zst
+core/json-c==0.19-1  [MIT]  json-c-0.19-1-x86_64.pkg.tar.zst
+core/keyutils==1.6.3-4  [GPL-2.0-or-later,LGPL-2.1-or-later]  keyutils-1.6.3-4-x86_64.pkg.tar.zst
+core/krb5==1.22.4-1  [custom]  krb5-1.22.4-1-x86_64.pkg.tar.zst
+extra/lcms2==2.20-1  [MIT]  lcms2-2.20-1-x86_64.pkg.tar.zst
+core/leancrypto==1.9.1-1  [GPL-2.0-or-later,LicenseRef-BSDvariant,LicenseRef-leancrypto]  leancrypto-1.9.1-1-x86_64.pkg.tar.zst
+extra/libabw==0.1.4-1  [MPL-2.0]  libabw-0.1.4-1-x86_64.pkg.tar.zst
+core/libasan==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libasan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+core/libassuan==3.0.0-1  [FSFULLR,GPL-2.0-or-later,LGPL-2.1-or-later]  libassuan-3.0.0-1-x86_64.pkg.tar.zst
+core/libatomic==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libatomic-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+extra/libatomic_ops==7.8.2-2  [GPL2,MIT]  libatomic_ops-7.8.2-2-x86_64.pkg.tar.zst
+core/libcap==2.78-1  [BSD-3-Clause OR GPL-2.0-only]  libcap-2.78-1-x86_64.pkg.tar.zst
+core/libcap-ng==1.0-1  [GPL-2.0-or-later,LGPL-2.1-or-later]  libcap-ng-1.0-1-x86_64.pkg.tar.zst
+extra/libcdr==0.1.11-1  [MPL-2.0,LicenseRef-libcdr-Public-Domain]  libcdr-0.1.11-1-x86_64.pkg.tar.zst
+extra/libcmis==0.6.3-2  [GPL-2.0-or-later,LGPL-2.1-or-later,MPL-1.1]  libcmis-0.6.3-2-x86_64.pkg.tar.zst
+extra/libcups==2:2.4.21-1  [Apache-2.0 WITH LLVM-exception AND BSD-3-Clause AND Zlib AND BSD-2-Clause]  libcups-2:2.4.21-1-x86_64.pkg.tar.zst
+extra/libdaemon==0.14-6  [LGPL]  libdaemon-0.14-6-x86_64.pkg.tar.zst
+extra/libdatrie==0.2.14-1  [LGPL-2.1-or-later]  libdatrie-0.2.14-1-x86_64.pkg.tar.zst
+extra/libdeflate==1.26-1  [MIT]  libdeflate-1.26-1-x86_64.pkg.tar.zst
+extra/libdrm==2.4.134-1  [MIT]  libdrm-2.4.134-1-x86_64.pkg.tar.zst
+extra/libe-book==0.1.5-1  [MPL-2.0]  libe-book-0.1.5-1-x86_64.pkg.tar.zst
+core/libedit==20260512_3.1-1  [BSD-3-Clause]  libedit-20260512_3.1-1-x86_64.pkg.tar.zst
+core/libelf==0.197-1  [GPL-2.0-or-later OR LGPL-3.0-or-later]  libelf-0.197-1-x86_64.pkg.tar.zst
+extra/libepoxy==1.5.10-3  [MIT]  libepoxy-1.5.10-3-x86_64.pkg.tar.zst
+extra/libepubgen==0.1.2-1  [MPL-2.0]  libepubgen-0.1.2-1-x86_64.pkg.tar.zst
+extra/libetonyek==0.1.15-1  [MPL-2.0]  libetonyek-0.1.15-1-x86_64.pkg.tar.zst
+core/libevent==2.1.13-3  [BSD-3-Clause-Modification]  libevent-2.1.13-3-x86_64.pkg.tar.zst
+extra/libexttextcat==3.4.9-1  [BSD-3-Clause]  libexttextcat-3.4.9-1-x86_64.pkg.tar.zst
+core/libffi==3.8.3-1  [MIT]  libffi-3.8.3-1-x86_64.pkg.tar.zst
+extra/libfreehand==0.1.4-1  [MPL-2.0]  libfreehand-0.1.4-1-x86_64.pkg.tar.zst
+core/libgcc==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libgcc-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+core/libgcrypt==1.12.5-1  [BSD-3-Clause,BSD-3-Clause OR GPL-2.0-only,GPL-2.0-or-later,LGPL-2.0-or-later,LGPL-2.1-or-later,X11,LicenseRef-scancode-public-domain,LicenseRef-OCB1]  libgcrypt-1.12.5-1-x86_64.pkg.tar.zst
+core/libgfortran==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libgfortran-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+extra/libglvnd==1.7.1-1  [custom:BSD-like]  libglvnd-1.7.1-1-x86_64.pkg.tar.zst
+core/libgomp==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libgomp-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+core/libgpg-error==1.62-1  [LGPL-2.1-or-later,BSD-3-Clause OR LGPL-2.1-or-later,FSFULLR,GPL-2.0-or-later]  libgpg-error-1.62-1-x86_64.pkg.tar.zst
+core/libhwasan==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libhwasan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+extra/libice==1.1.2-1  [MIT-open-group]  libice-1.1.2-1-x86_64.pkg.tar.zst
+core/libidn2==2.3.8-1  [GPL2,LGPL3]  libidn2-2.3.8-1-x86_64.pkg.tar.zst
+core/libisl==0.28-1  [MIT]  libisl-0.28-1-x86_64.pkg.tar.zst
+extra/libixion==0.20.0-9  [MPL-2.0]  libixion-0.20.0-9-x86_64.pkg.tar.zst
+extra/libjpeg-turbo==3.2.1-1  [BSD-3-Clause,IJG]  libjpeg-turbo-3.2.1-1-x86_64.pkg.tar.zst
+core/libksba==1.8.1-1  [GPL-2.0-only,GPL-3.0-only,LGPL-3.0-only]  libksba-1.8.1-1-x86_64.pkg.tar.zst
+extra/liblangtag==0.6.8-1  [LGPL-3.0-or-later,MPL-2.0]  liblangtag-0.6.8-1-x86_64.pkg.tar.zst
+core/libldap==2.7.2-3  [OLDAP-2.8]  libldap-2.7.2-3-x86_64.pkg.tar.zst
+core/liblsan==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  liblsan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+core/libmpc==1.4.1-1  [LGPL-3.0-only]  libmpc-1.4.1-1-x86_64.pkg.tar.zst
+extra/libmspub==0.1.6-1  [MPL-2.0]  libmspub-0.1.6-1-x86_64.pkg.tar.zst
+extra/libmwaw==0.3.23-1  [LGPL-2.1-or-later OR MPL-2.0]  libmwaw-0.3.23-1-x86_64.pkg.tar.zst
+core/libnghttp2==1.71.0-1  [MIT]  libnghttp2-1.71.0-1-x86_64.pkg.tar.zst
+core/libnghttp3==1.19.0-1  [MIT]  libnghttp3-1.19.0-1-x86_64.pkg.tar.zst
+core/libngtcp2==1.26.0-2  [MIT]  libngtcp2-1.26.0-2-x86_64.pkg.tar.zst
+core/libnsl==2.0.1-2  [LGPL-2.1-only]  libnsl-2.0.1-2-x86_64.pkg.tar.zst
+extra/libnumbertext==1.0.11-3  [LGPL-3.0-or-later OR BSD-3-Clause,LGPL-3.0-or-later OR CC-BY-SA-3.0]  libnumbertext-1.0.11-3-x86_64.pkg.tar.zst
+core/libobjc==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libobjc-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+extra/libodfgen==0.1.9-1  [LGPL-2.1-or-later OR MPL-2.0]  libodfgen-0.1.9-1-x86_64.pkg.tar.zst
+extra/liborcus==0.21.0-8  [MPL-2.0]  liborcus-0.21.0-8-x86_64.pkg.tar.zst
+core/libp11-kit==0.26.6-1  [BSD-3-Clause]  libp11-kit-0.26.6-1-x86_64.pkg.tar.zst
+extra/libpagemaker==0.0.5-1  [MPL-2.0]  libpagemaker-0.0.5-1-x86_64.pkg.tar.zst
+extra/libpciaccess==0.19.1-1  [LicenseRef-libpciaccess]  libpciaccess-0.19.1-1-x86_64.pkg.tar.zst
+extra/libpng==1.6.59-1  [libpng-2.0]  libpng-1.6.59-1-x86_64.pkg.tar.zst
+core/libpsl==0.21.5-2  [MIT]  libpsl-0.21.5-2-x86_64.pkg.tar.zst
+core/libquadmath==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libquadmath-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+extra/libqxp==0.0.3-1  [MPL-2.0]  libqxp-0.0.3-1-x86_64.pkg.tar.zst
+extra/libreoffice-fresh==26.8.3-2  [MPL-2.0,LGPL-3.0-or-later]  libreoffice-fresh-26.8.3-2-x86_64.pkg.tar.zst
+extra/librevenge==0.0.7-1  [LGPL-2.1-or-later OR MPL-2.0,BSD-3-Clause]  librevenge-0.0.7-1-x86_64.pkg.tar.zst
+core/libsasl==2.1.28-6  [BSD-3-Clause-Attribution]  libsasl-2.1.28-6-x86_64.pkg.tar.zst
+core/libseccomp==2.6.2-1  [LGPL-2.1-only]  libseccomp-2.6.2-1-x86_64.pkg.tar.zst
+core/libsecret==0.21.8.2-1  [LGPL-2.1-or-later]  libsecret-0.21.8.2-1-x86_64.pkg.tar.zst
+extra/libsm==1.2.6-1  [MIT,MIT-open-group]  libsm-1.2.6-1-x86_64.pkg.tar.zst
+core/libssh2==1.11.1-8  [BSD-3-Clause]  libssh2-1.11.1-8-x86_64.pkg.tar.zst
+extra/libstaroffice==0.0.8-1  [LGPL-2.1-or-later OR MPL-2.0]  libstaroffice-0.0.8-1-x86_64.pkg.tar.zst
+core/libstdc++==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libstdc++-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+extra/libsysprof-capture==51.0-1  [BSD-2-Clause-Patent]  libsysprof-capture-51.0-1-x86_64.pkg.tar.zst
+core/libtasn1==4.21.0-1  [GPL-3.0-or-later,LGPL-2.1-or-later,GFDL-1.3-or-later]  libtasn1-4.21.0-1-x86_64.pkg.tar.zst
+extra/libthai==0.1.30-1  [LGPL-2.1-or-later]  libthai-0.1.30-1-x86_64.pkg.tar.zst
+extra/libtiff==4.7.2-2  [libtiff]  libtiff-4.7.2-2-x86_64.pkg.tar.zst
+core/libtirpc==1.3.8-1  [SISSL,BSD-3-Clause]  libtirpc-1.3.8-1-x86_64.pkg.tar.zst
+extra/libtommath==1.3.0-2  [Unlicense]  libtommath-1.3.0-2-x86_64.pkg.tar.zst
+core/libtool==2.6.2-5  [LGPL-2.0-or-later WITH Libtool-exception]  libtool-2.6.2-5-x86_64.pkg.tar.zst
+core/libtsan==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libtsan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+core/libubsan==16.2.1+r23+gd564253eb6c8-1  [GPL-3.0-or-later WITH GCC-exception-3.1,GFDL-1.3-or-later]  libubsan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst
+core/libunistring==1.5-1  [GPL-2.0-or-later,LGPL-3.0-or-later]  libunistring-1.5-1-x86_64.pkg.tar.zst
+core/libusb==1.0.30-1  [LGPL-2.1-or-later]  libusb-1.0.30-1-x86_64.pkg.tar.zst
+core/libverto==0.3.2-6  [MIT]  libverto-0.3.2-6-x86_64.pkg.tar.zst
+extra/libvisio==0.1.12-1  [MPL-2.0]  libvisio-0.1.12-1-x86_64.pkg.tar.zst
+extra/libwebp==1.6.0-2  [BSD-3-Clause]  libwebp-1.6.0-2-x86_64.pkg.tar.zst
+extra/libwpd==0.10.3-6  [LGPL-2.1-or-later OR MPL-2.0]  libwpd-0.10.3-6-x86_64.pkg.tar.zst
+extra/libwps==0.4.15-1  [LGPL-2.1-or-later OR MPL-2.0]  libwps-0.4.15-1-x86_64.pkg.tar.zst
+extra/libx11==1.8.14-1  [MIT AND X11]  libx11-1.8.14-1-x86_64.pkg.tar.zst
+extra/libxau==1.0.12-1  [MIT-open-group]  libxau-1.0.12-1-x86_64.pkg.tar.zst
+extra/libxcb==1.17.0-1  [X11]  libxcb-1.17.0-1-x86_64.pkg.tar.zst
+core/libxcrypt==4.5.2-1  [LGPL]  libxcrypt-4.5.2-1-x86_64.pkg.tar.zst
+core/libxcrypt-compat==4.5.2-1  [LGPL]  libxcrypt-compat-4.5.2-1-x86_64.pkg.tar.zst
+extra/libxdmcp==1.1.5-2  [MIT-open-group]  libxdmcp-1.1.5-2-x86_64.pkg.tar.zst
+extra/libxext==1.3.7-1  [LicenseRef-libxext]  libxext-1.3.7-1-x86_64.pkg.tar.zst
+extra/libxft==2.3.9-1  [HPND-sell-variant]  libxft-2.3.9-1-x86_64.pkg.tar.zst
+extra/libxinerama==1.1.6-1  [MIT,MIT-open-group,X11]  libxinerama-1.1.6-1-x86_64.pkg.tar.zst
+core/libxml2==2.15.4-1  [MIT]  libxml2-2.15.4-1-x86_64.pkg.tar.zst
+extra/libxrandr==1.5.5-1  [HPND-sell-variant]  libxrandr-1.5.5-1-x86_64.pkg.tar.zst
+extra/libxrender==0.9.13-1  [HPND-sell-variant]  libxrender-0.9.13-1-x86_64.pkg.tar.zst
+extra/libxshmfence==1.3.3-1  [HPND-sell-variant]  libxshmfence-1.3.3-1-x86_64.pkg.tar.zst
+extra/libxslt==1.1.45-5  [X11]  libxslt-1.1.45-5-x86_64.pkg.tar.zst
+extra/libxss==1.2.5-1  [X11]  libxss-1.2.5-1-x86_64.pkg.tar.zst
+extra/libxxf86vm==1.1.7-1  [X11-distribute-modifications-variant]  libxxf86vm-1.1.7-1-x86_64.pkg.tar.zst
+extra/libzmf==0.0.3-1  [MPL-2.0]  libzmf-0.0.3-1-x86_64.pkg.tar.zst
+core/linux-api-headers==7.3-1  [GPL-2.0-only]  linux-api-headers-7.3-1-x86_64.pkg.tar.zst
+extra/llvm-libs==23.1.7-2  [Apache-2.0 WITH LLVM-exception]  llvm-libs-23.1.7-2-x86_64.pkg.tar.zst
+extra/lm_sensors==1:3.6.2-1  [GPL-2.0-only OR LGPL-2.1-only]  lm_sensors-1:3.6.2-1-x86_64.pkg.tar.zst
+extra/lmdb==0.9.35-1  [custom:OpenLDAP]  lmdb-0.9.35-1-x86_64.pkg.tar.zst
+extra/lpsolve==5.5.2.14-1  [LGPL-2.1-or-later,GPL-2.0-or-later WITH Bison-exception-2.2,BSD-3-Clause]  lpsolve-5.5.2.14-1-x86_64.pkg.tar.zst
+core/lz4==1:1.11.1-1  [GPL-2.0-or-later]  lz4-1:1.11.1-1-x86_64.pkg.tar.zst
+core/lzo==2.10-5  [GPL]  lzo-2.10-5-x86_64.pkg.tar.zst
+core/make==4.4.1-3  [GPL3]  make-4.4.1-3-x86_64.pkg.tar.zst
+extra/md4c==0.6.0-2  [MIT]  md4c-0.6.0-2-x86_64.pkg.tar.zst
+extra/mesa==1:26.3.2-1  [MIT AND BSD-3-Clause AND SGI-B-2.0]  mesa-1:26.3.2-1-x86_64.pkg.tar.zst
+core/mpdecimal==4.0.1-3  [BSD-2-Clause]  mpdecimal-4.0.1-3-x86_64.pkg.tar.zst
+core/mpfr==4.2.2-1  [GPL-3.0-or-later,LGPL-3.0-or-later]  mpfr-4.2.2-1-x86_64.pkg.tar.zst
+core/ncurses==6.6-2  [MIT-open-group]  ncurses-6.6-2-x86_64.pkg.tar.zst
+extra/neon==0.37.1-2  [LGPL-2.0-or-later]  neon-0.37.1-2-x86_64.pkg.tar.zst
+core/nettle==4.0-1  [LGPL-3.0-or-later OR GPL-2.0-or-later]  nettle-4.0-1-x86_64.pkg.tar.zst
+core/npth==1.8-1  [LGPL-2.1-or-later]  npth-1.8-1-x86_64.pkg.tar.zst
+core/nspr==4.41-1  [MPL-2.0]  nspr-4.41-1-x86_64.pkg.tar.zst
+core/nss==3.135-1  [MPL-2.0]  nss-3.135-1-x86_64.pkg.tar.zst
+extra/openjpeg2==2.5.4-1  [BSD-2-Clause,MIT]  openjpeg2-2.5.4-1-x86_64.pkg.tar.zst
+core/openssl==4.1.1-1  [Apache-2.0]  openssl-4.1.1-1-x86_64.pkg.tar.zst
+core/openssl-3==3.5.10-1  [Apache-2.0]  openssl-3-3.5.10-1-x86_64.pkg.tar.zst
+core/p11-kit==0.26.6-1  [BSD-3-Clause]  p11-kit-0.26.6-1-x86_64.pkg.tar.zst
+core/pam==1.7.3-1  [GPL-2.0-only]  pam-1.7.3-1-x86_64.pkg.tar.zst
+core/pambase==20260616-1  [GPL-3.0-or-later]  pambase-20260616-1-any.pkg.tar.zst
+extra/pango==1:1.59.0-1  [LGPL-2.0-or-later]  pango-1:1.59.0-1-x86_64.pkg.tar.zst
+core/patch==2.8.1-1  [GPL-3.0-or-later]  patch-2.8.1-1-x86_64.pkg.tar.zst
+core/pcre2==10.50-1  [BSD-2-Clause,BSD-3-Clause WITH PCRE2-exception]  pcre2-10.50-1-x86_64.pkg.tar.zst
+core/perl==5.44.0-1  [Artistic-1.0-Perl,GPL-1.0-or-later]  perl-5.44.0-1-x86_64.pkg.tar.zst
+core/pinentry==1.3.3-1  [GPL]  pinentry-1.3.3-1-x86_64.pkg.tar.zst
+extra/pixman==0.46.4-1  [MIT]  pixman-0.46.4-1-x86_64.pkg.tar.zst
+core/pkgconf==3.0.11-1  [ISC]  pkgconf-3.0.11-1-x86_64.pkg.tar.zst
+extra/poppler==26.12.0-1  [GPL-2.0-only,GPL-3.0-or-later,LGPL-2.0-or-later,LGPL-2.1-or-later,MIT,HPND-sell-variant]  poppler-26.12.0-1-x86_64.pkg.tar.zst
+core/python==3.14.10-1  [PSF-2.0]  python-3.14.10-1-x86_64.pkg.tar.zst
+extra/python-attrs==26.1.0-1  [MIT]  python-attrs-26.1.0-1-any.pkg.tar.zst
+extra/python-cffi==2.1.1-1  [MIT-0]  python-cffi-2.1.1-1-x86_64.pkg.tar.zst
+extra/python-cryptography==51.0.1-1  [Apache-2.0,BSD-3-Clause]  python-cryptography-51.0.1-1-x86_64.pkg.tar.zst
+extra/python-distlib==0.4.5-1  [PSF-2.0]  python-distlib-0.4.5-1-any.pkg.tar.zst
+extra/python-filelock==4.2.9-1  [MIT]  python-filelock-4.2.9-1-any.pkg.tar.zst
+extra/python-packaging==26.4-1  [Apache-2.0 OR BSD-2-Clause]  python-packaging-26.4-1-any.pkg.tar.zst
+extra/python-pip==26.3.1-1  [MIT]  python-pip-26.3.1-1-any.pkg.tar.zst
+extra/python-platformdirs==4.15.1-1  [MIT]  python-platformdirs-4.15.1-1-any.pkg.tar.zst
+extra/python-pycparser==3.12-1  [BSD-3-Clause]  python-pycparser-3.12-1-any.pkg.tar.zst
+extra/python-python-discovery==1.9.14-1  [MIT]  python-python-discovery-1.9.14-1-any.pkg.tar.zst
+extra/python-virtualenv==21.14.7-1  [MIT]  python-virtualenv-21.14.7-1-any.pkg.tar.zst
+extra/python-wheel==0.48.0-1  [MIT]  python-wheel-0.48.0-1-any.pkg.tar.zst
+extra/raptor==2.0.16-9  [Apache-2.0 OR GPL-2.0-or-later OR LGPL-2.1-or-later]  raptor-2.0.16-9-x86_64.pkg.tar.zst
+extra/rasqal==1:0.9.33-9  [Apache-2.0 OR GPL-2.0-or-later OR LGPL-2.1-or-later]  rasqal-1:0.9.33-9-x86_64.pkg.tar.zst
+core/readline==8.3.6-1  [GPL-3.0-or-later]  readline-8.3.6-1-x86_64.pkg.tar.zst
+extra/redland==1:1.0.17-10  [LGPL-2.1-or-later OR Apache-2.0]  redland-1:1.0.17-10-x86_64.pkg.tar.zst
+extra/spirv-tools==1:1.4.370.0-1  [Apache-2.0]  spirv-tools-1:1.4.370.0-1-x86_64.pkg.tar.zst
+core/sqlite==3.55.0-1  [LicenseRef-Sqlite]  sqlite-3.55.0-1-x86_64.pkg.tar.zst
+core/systemd-libs==262.2-1  [LGPL-2.1-or-later,CC0-1.0,GPL-2.0-or-later WITH Linux-syscall-note]  systemd-libs-262.2-1-x86_64.pkg.tar.zst
+core/tar==1.35-5  [GPL-3.0-or-later]  tar-1.35-5-x86_64.pkg.tar.zst
+extra/tcl==8.6.16-1  [TCL]  tcl-8.6.16-1-x86_64.pkg.tar.zst
+extra/tk==8.6.16-1  [TCL]  tk-8.6.16-1-x86_64.pkg.tar.zst
+core/tpm2-tss==4.2.2s-2  [BSD-2-Clause]  tpm2-tss-4.2.2s-2-x86_64.pkg.tar.zst
+core/tzdata==2026f-1  [LicenseRef-tz]  tzdata-2026f-1-x86_64.pkg.tar.zst
+core/util-linux-libs==2.42.4-1  [BSD-2-Clause,BSD-3-Clause,BSD-4-Clause-UC,GPL-2.0-only,GPL-2.0-or-later,GPL-3.0-or-later,ISC,LGPL-2.1-or-later,LicenseRef-PublicDomain]  util-linux-libs-2.42.4-1-x86_64.pkg.tar.zst
+extra/wayland==1.26.0-1  [MIT]  wayland-1.26.0-1-x86_64.pkg.tar.zst
+extra/xcb-proto==1.17.0-4  [X11-distribute-modifications-variant]  xcb-proto-1.17.0-4-any.pkg.tar.zst
+extra/xdg-utils==1.2.1-2  [MIT]  xdg-utils-1.2.1-2-any.pkg.tar.zst
+extra/xmlsec==1.3.13-2  [MIT]  xmlsec-1.3.13-2-x86_64.pkg.tar.zst
+extra/xorgproto==2026.1-1  [BSD-2-Clause,HPND,HPND-sell-variant,ICU,MIT,MIT-open-group,SGI-B-2.0,SMLNJ,X11,X11-distribute-modifications-variant]  xorgproto-2026.1-1-any.pkg.tar.zst
+core/xz==5.8.5-1  [GPL-2.0-or-later AND 0BSD AND LicenseRef-Public-Domain AND LGPL-2.1-or-later]  xz-5.8.5-1-x86_64.pkg.tar.zst
+extra/zint==2.16.0-2  [GPL-3.0-or-later]  zint-2.16.0-2-x86_64.pkg.tar.zst
+core/zlib==1:1.4-1  [Zlib]  zlib-1:1.4-1-x86_64.pkg.tar.zst
+core/zstd==1.6.0-1  [BSD-3-Clause,GPL-2.0-only]  zstd-1.6.0-1-x86_64.pkg.tar.zst
+extra/zxing-cpp==3.2.2-1  [Apache-2.0]  zxing-cpp-3.2.2-1-x86_64.pkg.tar.zst

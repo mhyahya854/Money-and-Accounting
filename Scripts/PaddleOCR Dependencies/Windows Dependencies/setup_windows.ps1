@@ -58,12 +58,16 @@ try {
             Write-Output "All wheel SHA-256 checksums verified."
         }
         if (Test-Path $LockFile) {
-            & $VenvPy -m pip install --no-index --no-deps --find-links "$subDrive\wheels" -r "$subDrive\requirements-windows.lock.txt"
+            & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" pip==26.3.1 setuptools==84.2.1 wheel==0.48.0
+            if ($LASTEXITCODE -ne 0) { throw "Offline bootstrap pip/setuptools/wheel install failed with exit code $LASTEXITCODE." }
+            & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" -r "$subDrive\requirements-windows.lock.txt"
         } else {
             & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" paddlepaddle==3.4.0
             & $VenvPy -m pip install --no-index --find-links "$subDrive\wheels" -r "$subDrive\requirements-windows.txt"
         }
         if ($LASTEXITCODE -ne 0) { throw "Offline pip install failed with exit code $LASTEXITCODE." }
+        & $VenvPy -m pip check
+        if ($LASTEXITCODE -ne 0) { throw "pip check detected broken dependencies (exit code $LASTEXITCODE)." }
     } else {
         & $VenvPy -m pip install --upgrade pip wheel setuptools
         Write-Output "Installing PaddlePaddle CPU..."

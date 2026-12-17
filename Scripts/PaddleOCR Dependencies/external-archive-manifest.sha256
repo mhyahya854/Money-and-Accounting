@@ -1,0 +1,18 @@
+# SHA-256 manifest for Money and Accounting external offline preservation archives
+# Root: E:\Source Codes\
+5ee42c4eee1e6b4464bb23722f90b45303f79442df63083f05322f1785f5fdde  Python/3.11.9/python-3.11.9-amd64.exe
+ea41b3e1ca752b4ca0e5251fd0252454110f777170ce14aaef72c4b1b81306f0  Python/3.11.9/python-3.11.9-amd64.exe.asc
+9b1e896523fc510691126c864406d9360a3d1e986acbda59cda57b5abda45b87  Python/3.11.9/Python-3.11.9.tar.xz
+a8dc5f43b953b006c56a2ecd9c76251713067c4cc03627bbbcc4fd652fb60d3a  Python/3.11.9/Python-3.11.9.tar.xz.asc
+9a332ba354f3b4e8a96a15db6b2805a7a31dcc1b6b9c1b7b93e5246949fbb50f  Python/3.11.9/cpython-3.11.9+20240814-x86_64-unknown-linux-gnu-install_only.tar.gz
+7a7d428ca1dcd653f2b9f9dcd382b31db525e893e8032e61fea84bc4c32974d4  Python/3.11.9/cpython-3.11.9+20240814-x86_64-unknown-linux-gnu-install_only.tar.gz.sha256
+4ab7d169c0088b673d390278a232bb4b410a011e09fe8d17d54f7821a4fff23c  PaddlePaddle/v3.4.0/Paddle-3.4.0.tar.gz
+24bf9cc4a162ab7f76124101f29e99e818791f3886e176908f18470c90d520c3  PaddleX/v3.8.0/PaddleX-3.8.0.tar.gz
+0e6918c273eabbdbbd800ee0dacbbf130a14c13c2e4cec861b06dd59e015bf94  LibreOffice/26.8.3.1/LibreOffice_26.8.3.1_Win_x86-64.msi
+f22504107cacc3ae9f5d84e962fc0425fcc419feb15e34b8f85d0a3f6565f47d  LibreOffice/26.8.3.1/LibreOffice_26.8.3.1_Win_x86-64.msi.asc
+83006a81376988d04a73eaa4dcf44f6f12774a81fd763726406a831905a9de28  LibreOffice/26.8.3.1/libreoffice-26.8.3.1.tar.xz
+8ba16561b4f1b44f640ff10d89e66e7fb768430fe5cf53dc3378883a5c2487b9  LibreOffice/26.8.3.1/libreoffice-26.8.3.1.tar.xz.asc
+5ca0dca22ebf6320af4bac54052ac578ba914fda49c45fdce6f6398f9d484af4  CachyOS-Packages/cachyos-pacman-closure.tar
+004bfbf0e3a96506118b15459da5e6cfd7deee4f815ff39fa24d01a40fd876ac  CachyOS-Packages/cachyos-system-packages.sha256
+aa1b5bc5f6cb277757af50f1b3c8d50c67d1b8171b4606507c6e53c16e27e900  CachyOS-Packages/db/core.db
+e1b95556fbde86e8f1693c9f75363546dd7c89c14bd456d04f6d501e373d81d3  CachyOS-Packages/db/extra.db
