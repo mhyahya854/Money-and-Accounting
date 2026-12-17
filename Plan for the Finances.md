@@ -1,0 +1,442 @@
+# Plan for the Finances
+
+**Last reviewed:** 17 December 2026  
+**Repository:** [Money-and-Accounting](https://github.com/mhyahya854/Money-and-Accounting)  
+**Implementation snapshot:** [6c5b30ce3d570ec3d7239cec1f4e24371bf51a73](https://github.com/mhyahya854/Money-and-Accounting/tree/6c5b30ce3d570ec3d7239cec1f4e24371bf51a73)  
+**Status:** Accounting foundation implemented; further reliability and functional audits pending. Live accounting, advanced financial intelligence and the large-scale stress test have not been authorized to begin.
+
+This is the consolidated project plan: the latest agreed design, what is already implemented, what still needs correction, and the future financial intelligence requirements. Update this file in place as decisions change. Do not create competing roadmaps or reintroduce superseded designs. The existing [operational rules](Money%20and%20Accounting%20-%20Rules.md) and [category catalog](Money%20and%20Accounting%20-%20Categories%20and%20Subcategories.md) remain the detailed accounting and classification contracts. The [README](README.md) documents actual execution commands. Do not interpret future proposals in this plan as already-approved accounting policy changes.
+
+## 1. Purpose and permanent principles
+
+Build a personal financial system that remains usable, understandable, verifiable and recoverable for the owner's lifetime and, as a design target, for at least 100 years (to 2126 and beyond). No vendor lock-in and no dependency on a particular AI model. A century without maintenance or errors cannot be guaranteed; design for preservation, predictable failure, recoverability and the smallest practical maintenance burden.
+
+- Local-first, offline operation, open-source tooling, portable between Windows and CachyOS.
+- The financial system lives under **Digital Brain / Journal-Data / Me / Money and Accounting-data**. It remains self-contained if moved outside the journal. Personal and friend/family journal records may be linked, not made mandatory dependencies. Travel history may help establish transaction location and time but is read-only and optional.
+- Individual account Excel workbooks are the canonical financial authority. Excel must remain usable without Python or AI. Master Excel is a derived consolidated view; JSON is structured supporting data; HTML is original transaction evidence.
+- Python performs the work deterministically. AI assists with interpretation, interaction and operating scripts; it is never the financial authority. A 360M-parameter local model, cloud model, human, or non-AI program must get the same accounting result from the same verified inputs. This does not mean that different OCR/AI models must independently interpret an ambiguous image identically.
+- The owner is the decision-maker: verify OCR, correct records, approve accounting changes and separately approve original evidence deletion. Automation must not bypass approval.
+- Keep the simplest implementation that fully preserves functionality, financial accuracy and safeguards. Prefer existing code, standard library and suitable existing open-source software over reinventing it. Do not add unnecessary wrappers, dependencies, databases, frameworks or speculative features.
+- Use the actual [Ponytail](https://github.com/DietrichGebert/ponytail) skill in every development prompt, for this project and as the owner's standing instruction across projects. Load its official instructions, record its source/version during implementation, use its audit/review commands where supported, and reject suggestions that weaken financial correctness or data preservation.
+- No unrelated Digital Brain changes; do not access or modify the restricted 0-AI and Rules directory.
+- Work locally, synchronize code and non-sensitive templates to GitHub, verify both copies. A local source/archive backup is separate from the development repository. Never treat GitHub as the only copy of financial records or OCR resources.
+
+## 2. Approved financial record architecture
+
+### 2.1 Canonical dates and income cycles
+
+Canonical accounting starts on **21 December 2026, inclusive**, according to the actual local transaction date. Earlier transactions may be preserved as historical records but must not consume canonical numbers, affect opening balances or enter canonical spending analyses. Historical numbering is still an owner decision. Opening balances are not income.
+
+One annual workbook per account and one annual Master workbook. Inside each workbook, use **one worksheet per confirmed income cycle**, not per calendar month. An income cycle normally begins around the 25th/26th but follows the actual date of the regular allowance, not a fixed calendar rule. Additional allowance, gifts, reimbursements, loans, refunds, advances and transfers do not automatically initiate a new cycle. The owner explicitly confirms whether regular allowance begins a new cycle. Carry balances and outstanding obligations forward. The cross-year cycle convention remains open.
+
+### 2.2 Account registry
+
+Account Registry.xlsx is the permanent index; accounts are discovered dynamically. Initial registered account structure (not actual verified balances):
+
+| Permanent ID | Institution / account | Currency |
+|---|---|---|
+| A001 | D360 / Daily Purchases | SAR |
+| A002 | D360 / Online Subscriptions | SAR |
+| A003 | D360 / Online Purchases | SAR |
+| A004 | Wise / MYR | MYR |
+| A005 | Wise / PKR | PKR |
+| A006 | Maybank | MYR |
+| A007 | Touch 'n Go | MYR |
+| A008 | STC Bank | SAR |
+| A009 | Physical Cash / SAR | SAR |
+| A010 | Physical Cash / MYR | MYR |
+| A011 | Physical Cash / PKR | PKR |
+
+Each additional bank, account, wallet or currency receives a new permanent ID and the same universal folder structure after owner approval. Existing account names can be updated without changing identity. Preserve all closed account records permanently; require balance reconciliation before closure, record closure date, and retain historical participation in Master records and obligations. Reopen only the genuinely same account; a replacement must receive a new ID. Cash in each currency is independent, and a zero cash balance does not close its account.
+
+### 2.3 Folder structure
+
+    Money and Accounting-data/
+      Plan for the Finances.md
+      README.md
+      Money and Accounting - Rules.md
+      Money and Accounting - Categories and Subcategories.md
+      Account Registry.xlsx
+      Master Records/
+        2026/2026.xlsx
+        <future year>/<future year>.xlsx
+      Accounts/
+        D360/
+          Daily Purchases/
+          Online Subscriptions/
+          Online Purchases/
+        Wise/
+          MYR/
+          PKR/
+        Maybank/
+        Touch 'n Go/
+        STC Bank/
+        Physical Cash/
+          SAR/
+          MYR/
+          PKR/
+      Scripts/
+        Raw.py
+        Transaction.py
+        accounting_core/
+        PaddleOCR Dependencies/
+          Windows Dependencies/
+          CachyOS Dependencies/
+          Models/
+            PP-OCR/
+            PaddleOCR-VL/
+        Templates/
+        Tests/
+        Z-Temporary/
+
+Every individual account folder uses:
+
+    <Account>/
+      <YYYY>/
+        <YYYY>.xlsx
+        Transaction Evidence/
+        Bank Statements/
+      Z-Raw/
+
+No monthly folders or workbooks, no separate JSON folder. All incoming raw receipts, screenshots, PDF files, invoices, SMS and other proofs for an account go in its Z-Raw folder. Multi-transaction bank statements end up in Bank Statements for the relevant year, not in the evidence of an arbitrary single transaction. Files spanning multiple years are stored once and cross-referenced. Use relative paths to preserve portability. Keep the original evidence together in one self-contained HTML per finalized transaction per relevant account; retain the separate JSON sidecar next to it.
+
+### 2.4 Transaction identities
+
+One globally increasing permanent number across accounts, income cycles and years: 01, 02, ..., 99, 100, and onward (minimum two digits; no artificial maximum at 99). Never reuse or renumber allocated canonical IDs, including after failed or interrupted work. Late-discovered transactions keep their true date and receive the next available ID. Two sides of a transfer between owned accounts share one ID; distinct movements at different times have separate IDs.
+
+Single item: 01.01. Another distinct item: 01.02. Multiple identical units: 01.02.01, 01.02.02, etc. Expand items separately, but use three levels only when the product has multiple units. The main ID also identifies the bottom total. Counting receipts/transactions and counting individual units are separate concepts: one grocery receipt is one transaction, with every item recorded.
+
+### 2.5 Local date, time and place
+
+- Record actual transaction date, local time, time zone/UTC offset and the country where the owner physically was. A Maybank purchase made in Saudi Arabia is recorded in Saudi local time, even if the bank displays Malaysian time.
+- Preserve original bank timestamp/time zone, authorization, settlement and screenshot timing as applicable separately; do not confuse them with transaction time. Use verified conversion and flag conflicting/border-crossing travel dates. Optional verified journal travel timeline can help; specific evidence overrides inference.
+- The country does not mean the merchant's country, bank country or billing currency. For online payments it is still the owner's verified physical location. Preserve location name and Google Maps-compatible GPS coordinates if known; no invented coordinates or country.
+- Excel displays real date (DD/MM/YYYY), real local time (12-hour AM/PM), prominent country. Filenames use unambiguous 24-hour HHMMSS. Unknown values remain unknown; do not use today's date, arbitrary noon or zero as a substitute.
+
+## 3. Human-readable Excel design
+
+### 3.1 Approved layout
+
+Ten columns in total, including the narrow connector margin. Important distinction: the date, time, country and other stacked fields occupy **separate worksheet rows and cells**, not multiline strings and not additional columns.
+
+| Column | First item row | Second item row | Third item row |
+|---|---|---|---|
+| A | Visual relationship margin | Connector as needed | Connector as needed |
+| B | Item ID | | |
+| C | Date | Time (AM/PM) | Country |
+| D | Account | | |
+| E | Category | Subcategory | |
+| F | Product/brand/description | FX or tax note if applicable | |
+| G | Final price | Pre-tax item price | Tax |
+| H | Running balance | | |
+| I | GPS coordinates | Place name | |
+| J | Evidence labels linked to HTML | | |
+
+At the top: large centered merged year heading, then merged income-cycle heading. Each transaction is its own table:
+
+1. Transaction number and title, with verified total amount in an adjacent independent numeric cell.
+2. Balance Before Transaction, with adjacent numeric/formula cell.
+3. Balance After Transaction, with adjacent numeric/formula cell.
+4. Column headings and individual three-row item blocks (date, time, country and account repeated for every item).
+5. Bold final three-row total at the bottom, including final amount, subtotal, tax and remaining balance.
+6. Settlement/obligation rows, where relevant; then two completely empty separator rows before the next transaction.
+
+Soft green incoming tables, soft red outgoing tables, soft blue internal/mixed transfers with direction distinctions, soft grey non-monetary events. Obligations: orange unresolved, yellow partially resolved, green resolved, red written off/forfeited, grey treat/no repayment. Use native spreadsheet formats, formulas and currency display; no VBA, proprietary macros or extra data columns. Link evidence using actual types available, e.g. Receipt, Bank Screenshot, SMS — never generic Open HTML text.
+
+### 3.2 Formulas, tax and reconciliation
+
+- Heading Balance After = Balance Before plus incoming or minus outgoing verified amount. Prior balance after becomes next balance before for that account. Item running balances step through individual final prices; bottom balance equals heading balance after.
+- Final item price = pre-tax amount + actual tax, with explicit applicable adjustments. Heading transaction amount is independently verified; bottom total sums individual final prices, subtotal and tax. All reconcile with actual receipt and bank deduction. Do not count both the total and its item rows as two expenditures.
+- Preserve receipt-specific tax percentages and verified tax amounts; include tax-rate information when applicable. Do not assume every item or receipt uses the same rate or any particular rate. Distinguish inclusive, exclusive, mixed, exempt/confirmed zero, not applicable and unknown tax. Allocate receipt-level amounts proportionally when justified by receipt evidence, using deterministic Decimal largest-remainder rounding to ensure the final allocated cents match the verified total. Support discounts, service charges and rounding; do not invent tax details.
+- For foreign-currency purchases, preserve original merchant currency/price and actual bank debit separately. Account workbook amounts/balance use the debited account currency. Allocate the actual debit to items when needed; never compare unequal currencies as though equivalent. Preserve verified exchange details and classify separate bank/FX fees.
+- Formulas remain native Excel formulas; verify via deterministic formula engine and cross-check LibreOffice Calc when available. Do not silently trust missing cached results, broken references or mismatched independent figures.
+- No financial aggregation across SAR, MYR, PKR or other currencies without explicit, dated, justified exchange rates. Keep currency-specific totals by default.
+
+### 3.3 Categories and descriptions
+
+The existing category Markdown is the sole authoritative catalog, parsed by scripts rather than duplicated into hardcoded logic. The approved main categories are Basic Needs, Housing, Travel, Transportation, Dining, Education, Health, Fitness, Clothing, Technology, Subscriptions, Entertainment, Personal Care, Income, Gifts, Shared Payments, Loans, Transfers, Financial Charges and Refunds. Refundable Deposits is implemented provisionally; final name needs owner confirmation.
+
+Basic Needs includes groceries, fruit, vegetables, rice, grains, wheat, spices, meat, dairy, water and toiletries. Do not use a vague Shopping category for groceries. Category and subcategory classify the expense; description preserves actual product name, brand and size/weight/volume when available. The item-level records are essential for later personal cost-of-living analysis. Never invent products or sizes.
+
+## 4. Accounting treatment and relationships
+
+| Event | Approved accounting treatment |
+|---|---|
+| Regular/additional allowance, salary | Actual money in; only confirmed regular allowance may start a new income cycle. |
+| Personal purchase | Full actual outgoing cash movement; itemized expenditure; running balance deducted. |
+| Paying for friend and self | Full payment recorded once; record friend share as receivable, not own consumption. |
+| Friend reimburses later | Separate incoming transaction; not ordinary income; original obligation updated to partial/resolved with linked repayment date, time, country and amount. |
+| Friend advances money | Track incoming funds held on their behalf; use/settle against later purchase; unused portion remains owed or returnable. Advance is not free income. |
+| Friend pays on owner's behalf | Record the purchase as a non-monetary event in the relevant owner account with no cash balance change; create payable only if repayment expected. Later cash repayment settles it, without recording the expense twice. |
+| Treating friend or being treated | Gift/treat as appropriate; no receivable/payable if no repayment expected. Monetary gifts move cash, physical gifts do not. |
+| Loan lent / borrowed | Record principal cash movement and receivable/liability; principal is neither ordinary income nor expenditure. |
+| Loan repayment received / paid | Separate dated settlement; reduce outstanding principal, not ordinary income/expense. Distinguish actual fees/interest where verified and properly classified. |
+| Shared subscription | Track individual billing cycle, payer, each participant's share, advances, outstanding/partial amounts, subsequent settlement. |
+| Refundable deposit paid / received | Track recoverable asset / repayable liability until returned or otherwise resolved. |
+| Deposit returned / forfeited | Resolve partially or fully; realized loss only where legitimately forfeited. Write-offs and forfeitures require explicit approved handling. |
+| Full / partial refund | Link to original transaction and specific items; reduce net expenditure, not ordinary income. |
+| Account transfer / ATM withdrawal / cash deposit | Equal-currency paired owned-account movement with shared ID, not spending or income. Source decreases, destination (including physical cash) increases. |
+| Currency exchange | Preserve both independently verified currency legs under shared transfer ID; do not require nominal amounts to match. Separate fees. |
+
+Chronologically separate transactions must remain separate, even when related, rather than placing future repayments inside the historic movement's original table. The original obligation row shows unresolved amount and participant, then updates to partial/resolved with dates, times, countries and amounts. Support multiple partial repayments with no need to reserve blank rows. Column A draws border connectors (vertical/branch) between linked transactions; cross-sheet/year links are hyperlinks. No extra Linked ID column. Distinguish balances (cash movements), obligations, income, gross spending, owner's net spending and gifts so later analytics cannot double-count.
+
+## 5. Evidence, OCR and transaction workflow
+
+### 5.1 Naming and proofs
+
+Universal final raw filename pattern:
+
+    <TransactionNumber>_<YYYY-MM-DD>_<HHMMSS>_Transaction<TransactionNumber>_<EvidenceSequence>-<EvidenceType>.<ext>
+
+Example (illustrative, not a real transaction):
+
+    01_2026-12-26_163000_Transaction01_01-Receipt.jpg
+    01_2026-12-26_163000_Transaction01_02-BankScreenshot.png
+    01_2026-12-26_163000_Transaction01_03-SMS.png
+
+Receipt/invoice first, bank screenshot/payment confirmation next, SMS third, additional proof last. Transfers may have only one proof. Final names are used while files remain in Z-Raw; no intermediate RAW_001 scheme. Ambiguous identity or unverified time/location must not be guessed. Preserve original incoming name and metadata.
+
+Finalized files in the yearly Transaction Evidence folder:
+
+    01_2026-12-26_163000_Transaction01_Proof.html
+    01_2026-12-26_163000_Transaction01.json
+
+The HTML contains headings for each evidence type and the original evidence embedded losslessly (original bytes in Base64, SHA-256, offline extraction). Images preserve original data, PDFs preserve the complete original file plus all-page offline previews and an embedded viewer. Report PDF page count, processed/skipped pages and incomplete processing explicitly. Multiple evidence files can be embedded in one HTML. HTML is readable offline and original bytes can be recovered without a server. No external dependencies needed to view or extract. Once finalized, never rename, move, overwrite, delete or edit it; independently verify exact location, hash and recoverable bytes.
+
+JSON is plain structured machine-readable metadata, with monetary decimal strings, IDs, timestamps, items, relationships, approval and evidence information as applicable. It is stored beside the HTML, not a competing ledger. Financial fields are derived/reconciled from canonical Excel; preserve valid non-financial metadata and explicitly mark unavailable fields. JSON may change on legitimate settlement/metadata updates, unlike finalized evidence HTML.
+
+The owner wants original transaction evidence files deleted after verification, so only the HTML evidence plus the separate JSON record remains. The system must first prove byte-exact embedded recovery, verify accounting/links/placement and receive explicit separate owner approval for the exact approved HTML and raw-file hashes. If declined, interrupted or uncertain, retain the raw files for later review. Never apply transaction cleanup to immutable PDF bank statements, which have their own verified storage workflow.
+
+### 5.2 Two scripts, two OCR responsibilities
+
+**Raw.py**: lightweight local PP-OCR (PP-OCRv5 mobile where configured). Scan all account Z-Raw folders, recognize available text, group related evidence safely, identify evidence type, reserve IDs and rename confidently identified files to final names *in place*. Preserve ambiguity for owner review; never merge unrelated receipts just because prices/times match. Re-running must be safe. Does not commit canonical financial transactions, edit their workbooks, move raw files out of Z-Raw or delete evidence.
+
+**Transaction.py**: full local PaddleOCR-VL-1.8 receipt/layout reasoning and accounting workflow. Use complete PDF page coverage. From first execution to completion:
+
+1. Discover raw evidence and perform OCR; group by transaction, use final evidence naming; leave files in raw. Allow the owner to split/merge/exclude groups when justified.
+2. Show each source and OCR result to the owner. Classify receipt, bank payment confirmation, SMS, invoice, transfer or other evidence; distinguish statement workflow.
+3. Present transaction-level fields, individual receipt items with quantities expanded, proposed tax, total, actual bank debit, currency, date/time/place, category/subcategory and account. Use unknown values explicitly, not invented ones.
+4. Owner chooses Continue or Make Corrections. Support numbered item selection (one or several) and correction of the name, price, tax, category or other applicable field. Recalculate and show verification again.
+5. For incoming money, ask what it represents. Only an explicitly confirmed new Regular Allowance initializes the next cycle. Ask about unresolved opening balances, cycles or ambiguous location instead of guessing.
+6. Stage a normalized proposal, present full accounting preview and persist exact-payload approval when the owner explicitly approves. Changes to approved input, canonical state or evidence invalidate stale approval.
+7. Commit with deterministic Python, generate the canonical account Excel block, resolve related obligations, generate evidence and JSON, synchronize the Master, verify all results and working proof hyperlinks. The implementation may stage files earlier for safe atomic publication; the committed result must adhere to the preservation contract.
+8. Open finalized proof for owner's inspection. Only after separate exact-proof deletion approval and verification of all safeguards may the script delete raw originals. Failed cleanup is resumable without recommitting. Remove temporary rollback data only after successful final verification.
+
+Manual mode, interactive CLI, and AI/script modes use the same engine. Structured CLI exposes status, categories, raw scan, prepare, review-proposal, owner-approve-commit, commit, retained evidence, owner-approve-delete, cleanup-evidence, resume-cleanup, verify, inspect-statement, sync-master, recover/rollback, and account actions. For concrete syntax, see README. The AI may run routine steps and prepare proposals autonomously; approval is not delegated to it. The current approval scheme provides workflow separation, not protection from a malicious process with the same unrestricted operating-system account.
+
+### 5.3 Local dependencies and external source archive
+
+Repository contains Windows and CachyOS dependency setup/specification directories, isolated local environments, model manifests and shared models folder. No cloud API should be necessary. Preserve local installer/wheel caches, necessary exact models and open-source licenses for offline reconstruction. Current documented versions: PaddleOCR 3.8.0 (source commit 5cf92330404ea5860077b488557bdce2268e980e), PaddlePaddle 3.4.0 CPU, PaddleX 3.8.0, PP-OCR fast model and PaddleOCR-VL-1.8-0.9B with layout detection. OpenPyXL, Pillow, PyMuPDF, PyYAML, pytest and LibreOffice Calc are part of the documented stack. Review license compatibility when reusing code or distributing a combined application.
+
+Owner requested full PaddleOCR source archives on the external drive:
+
+    Source Codes/
+      PaddleOCR/
+        PP-OCR/
+        PaddleOCR-VL/
+
+README reports external source archiving; the external drive and local model/wheel completeness were not independently verified in this repository review. Verify source commits, checksums, model manifests, dependency locks, licenses and offline reconstruction on both OSes. Large local binaries are not required to be GitHub tracked.
+
+## 6. Synchronization, recovery and data preservation
+
+- Individual Excel workbooks first; Master rebuilt one way from all active and closed registered accounts, sorted by actual time and transaction identity. Shared transfer legs consolidate as one event without losing account/currency information. Master never becomes an independent financial ledger, including for transactions manually authored in Excel.
+- Reconcile financial JSON from Excel as needed; do not require JSON to exist to discover transactions. Halt on unexplained invalid or missing canonical records rather than treating them as zero. Manual Master changes trigger fingerprint mismatch and explicit approval before overwrite.
+- Preserve spreadsheet formulas, transaction identity, obligation links, evidence hashes, verified accounting values and user-approved manual edits.
+- Use portable checkpoint records, project concurrency lock, atomic staging/replacement, temporary rollback snapshots only. No permanent internal backup-of-backup; Digital Brain has an external backup strategy. Do not discard recovery data while a failure is unresolved.
+- On interruption at transaction N, first verify N-1 (Excel, balances, HTML, JSON and Master consistency), then recover or roll back N. Example: crash at 25 -> validate 24 -> safely resume 25. Never reuse IDs or destroy the only verified evidence. If a raw original was already deleted, preserve its finalized HTML even during rollback.
+- Keep evidence deletion centralized, validate account/year/ID, path containment, original and embedded bytes, exact hashes, canonical and Master records, JSON, hyperlink, persisted owner approval and immediate pre-delete hash. Prevent accidental traversal, symlinks/junctions, duplicate deletion and time-of-check/time-of-use issues. Revisit remaining concurrency and power-loss gaps in reliability work.
+- Test restore from external backup, including original byte extraction, before relying on it for real evidence preservation. Do not add unnecessary permanent backups inside the project.
+
+## 7. What has been implemented so far
+
+The repository snapshot contains the accounting foundation below. Implemented means code/templates exist; it does **not** mean every possible edge case has been proven correct.
+
+| Area | Existing implementation |
+|---|---|
+| Project structure | Approved account/year folders, Z-Raw, statements/evidence directories, templates, 11 accounts seeded in Account Registry.xlsx, 2026 account and Master workbook scaffolds. No actual initialized opening balances assumed. |
+| Entry points | Scripts/Raw.py and Scripts/Transaction.py; manual workflow, structured commands, OS-specific environment detection, proposed/verified transaction processing. |
+| OCR and grouping | Local PP-OCR and PaddleOCR-VL integration, evidence type classification, grouping/reservations/rename, corrections, multiple evidence types, PDF pages and bank statement workflows. |
+| Accounting and Excel | Item blocks, receipt/bank reconciliation, Decimal calculations, taxes/rounding/FX, balance formulas, account registry, global IDs, income cycles, relationship and settlement rows. |
+| Transaction types | Purchases, incoming money, gifts, transfers, physical cash, FX, shared payments/advances/treats, loans, deposits, reimbursements, subscriptions and refunds, with partial settlements and links. |
+| Canonical synchronization | Read account Excel directly, rebuild Master, reconcile JSON, preserve supported non-financial metadata and detect Master edits. |
+| Evidence | Standalone immutable HTML proof with original byte extraction and complete PDF handling, JSON sidecars, separate persisted approval gates and delayed verified raw cleanup. |
+| Recovery | Number reservation state, project lock, temporary rollback data, checkpoint/recovery workflows including prior-transaction check. |
+| Testing | Accounting suite and three rounds of audit regression tests, synthetic fixtures, Windows LibreOffice visual verification report, real offline OCR reported on Windows. |
+| Dependencies | Platform-specific setup scripts, Windows lockfile, CachyOS requirements, OCR manifests; full dual-OS native and offline restoration testing remains pending. |
+
+Production implementation is split across the two entry points and the accounting_core modules: approvals, bank_statements, categories, constants, evidence_cleanup, excel_engine, formula_eval, grouping, html_proof, json_records, locking, models, money, numbering, ocr_engine, paths, recovery, registry, settlements, sync_master, transfers, travel and workflow_engine (plus package initialization). Keep related responsibilities clear; do not merge unrelated things to reduce file count.
+
+### 7.1 Development and test history
+
+- Functional Audit Rounds 1–3 introduced/strengthened the preservation contract, workflows, approval separation, statement processing, Excel reconciliation and other corrections.
+- Round 3 baseline: [81c03edc6790a0f166f426f39b864d76ba684bd5](https://github.com/mhyahya854/Money-and-Accounting/tree/81c03edc6790a0f166f426f39b864d76ba684bd5). The handover reported 37 regression tests passed, zero failed; Windows actual Calc and OCR included; live financial workbooks untouched.
+- Subsequent Ponytail simplification snapshot: [6c5b30ce3d570ec3d7239cec1f4e24371bf51a73](https://github.com/mhyahya854/Money-and-Accounting/tree/6c5b30ce3d570ec3d7239cec1f4e24371bf51a73). The handover reported 37/37 passing, functional-equivalence checks and 13 unchanged financial workbooks. Metrics below are handover measurements, not freshly run for this plan.
+
+| Metric | Before simplification (reported) | After (reported) |
+|---|---:|---:|
+| Production lines | 19,863 | 20,137 |
+| Production source lines | 17,822 | 18,144 |
+| Production modules | 26 | 26 |
+| Longest function | 1,169 lines | 477 lines |
+| Maximum cyclomatic complexity | 211 | 109 |
+| Six-line normalized duplication | 6.75% | 2.67% |
+| Baseline regression tests | 37/37 | 37/37 |
+| Regression run duration | 31m 25s | 19m 38s |
+| N=10 benchmark | 62.025s | 10.142s |
+| N=50 benchmark | Incomplete (timeout at 17/50 reported) | 83.292s |
+| N=200 benchmark | Incomplete (timeout at 81/200 reported) | About 181s |
+
+The code was reportedly simplified through reduced duplication, shorter functions and faster workflows, although total source lines increased. Do not equate test success, shorter functions or performance gains with a guarantee of correctness. Track actual comparable runs, commands, environment and whether results include OCR/verification. Windows LibreOffice Calc and real offline PP-OCR/PaddleOCR-VL were reported tested; native Microsoft Excel and booted CachyOS remain unverified. No 800,000-transaction stress test yet.
+
+## 8. Known issues and long-term reliability work
+
+Independent source inspection and small isolated checks of the snapshot identified the following problems. These are engineering tasks to verify, reproduce, correct and regress-test; do not change accounting policies to hide them.
+
+| Priority | Finding / risk | Required outcome |
+|---|---|---|
+| Critical | A missing account ledger with a committed reservation could return successful verification with zero records. | Detect missing expected records/workbooks and reconcile reservations, canonical records and all derived views; fail closed. |
+| Critical | Extra transactions in Master could be ignored by verification. | Bidirectional comparison of expected derived Master contents against actual contents, without making Master authoritative. |
+| Critical | Missing statement registry information could report success with zero statements despite files present. | Reconcile registry and on-disk statements; explicitly flag orphaned, missing or corrupt records. |
+| Critical | Corrupted Master handling could raise an unhandled BadZipFile or skip validation when canonical count is zero. | Report corruption distinctly; never return false success. |
+| High | Simulated external LibreOffice failure could still yield successful verification. | Distinguish verified calculation, unavailable independent evaluator and failed evaluation; never falsely certify failed checks. |
+| High | Decimal parser interpreted a comma decimal such as 1,50 as 150; non-finite values accepted. | Explicit locale interpretation or reject ambiguous numbers, reject NaN/Infinity, exact minor-unit checks. |
+| High | Income-cycle worksheet-title collision could cause ambiguity. | Unique, stable cycle identities and safe collision handling; owner chooses cross-year policy. |
+| High | Relative path helper accepted parent-directory escape in isolation. End-to-end exploitation was not established. | Validate complete workflow path containment, links, junctions and unexpected external paths. |
+| High | Invalid/corrupt lock PID and malformed UTC offsets. | Safe error handling, no improper lock removal, strict valid time offsets and full cross-platform tests. |
+| High | Atomic replacement does not by itself guarantee persistence after sudden power loss; explicit durability flushes were not established. | Review file/directory flush, multi-file commit boundaries, stale locks, crash and rollback resilience on actual file systems. |
+| Follow-up | Mixed write-off/forfeiture cases, zero-argument formula handling, CLI input edge cases, direction parsing without META, cross-year cycles. | Independently reproduce and correct only confirmed defects; extend regression fixtures. |
+
+Additional long-term risks to inspect: Excel external/manual edits while scripts run; formula injection from OCR or imported text; corrupted registry/JSON/manifests and orphaned proof detection; incompatible schema evolution; approval and cleanup race conditions; hard disk failure, archive restoration and hidden filesystem errors; file naming and Windows path limits; sorting beyond two-digit transaction IDs; unusual currencies, precision, historical time-zone rules and leap-year/calendar transitions; dependency obsolescence and reproducible offline environment. Do not claim these are all confirmed end-to-end defects.
+
+### Century-scale constraints
+
+- One hundred years does not justify speculative infrastructure today, but must be accounted for in design. XLSX worksheets have a finite row limit and transaction blocks consume several rows. The registry's single-sheet reservation history and full-workbook scans may become a major bottleneck. At a workload of 800,000 transactions over 30 years, the equivalent 100-year volume is about 2.67 million transactions; a single reservation worksheet could exhaust its capacity after roughly 39 years at that rate. Consider a verified, compatible partitioning strategy only after establishing actual requirements and owner approval.
+- Annual partitioning and deterministic rebuildable index/cache strategies are preferable to keeping all history open in memory or repeatedly scanning it on every transaction. Derived acceleration must not become a second financial authority.
+- Estimate storage for original images, PDFs, HTML Base64 overhead and recovery data; test bounded memory and large documents. Ensure naming, IDs and schemas stay portable. Preserve source archives, dependency manifests and offline restore instructions; periodically verify checksums and restorability rather than assuming hardware lasts 100 years.
+- Before live accounting, prevent actual personal financial data from entering the public development repository. Tracked blank Excel files and current ignore rules do not automatically protect future personal edits, so verify a clear code/template vs live-data synchronization boundary. This is an operational readiness requirement, not a request to upload real statements.
+
+## 9. Financial intelligence — future feature requirements
+
+**Approved direction for later implementation, not currently implemented as an intelligent analytics system.** Establish trustworthy canonical accounting first. Intelligence reads verified canonical transactions and derived summaries; it must not create predicted transactions, change balances, automatically reclassify financial records, silently revise goals or require internet/cloud AI. Show assumptions, currency, source period, evidence references, missing data and uncertainty. Distinguish actual figures from estimates. Use safe, deterministic calculations first, and more sophisticated statistics only where they improve proven results.
+
+| Feature | Purpose and key output |
+|---|---|
+| Spending analysis | Understand where money actually goes by income cycle, category, subcategory, item, country, account and currency. Show personal net cost, gross cash movement, shared spending and fees separately. |
+| Spending forecasts | Estimate upcoming expenses, expected recurring charges and projected remaining balances through the next income cycle and other selected periods. |
+| Subscription intelligence | Detect recurring payments, changes in billing amount/frequency, shared contributions, duplicate or overlapping subscriptions, missed expected charges and upcoming renewal candidates. |
+| Personal inflation and purchasing-power analysis | Compare verified historical prices with current equivalent prices; quantify changing actual cost of living, purchasing power and impact on personal financial goals. |
+| Budget recommendations | Suggest realistic income-cycle budgets from actual spending, country, needs and commitments. Prioritize essential expenses, savings goals and discretionary trade-offs without silently imposing limits. |
+| Anomaly detection | Flag unusual amounts, duplicate-looking charges, unfamiliar merchant/currency/category, unexpected fees or recurring-payment changes. Explain reasons and require review; an anomaly is not proof of fraud. |
+| Travel expenditure analysis | Compare costs while in Saudi Arabia, Malaysia, Pakistan and future locations; summarize trips and categories using actual local transaction date/country, not bank or merchant country. |
+| Financial forecasting | Estimate how long available money lasts, future cash position, potential shortfalls and goal/obligation impact using actual balances, anticipated income and planned spending. |
+| Debt intelligence | Track what others owe, what the owner owes, held advances, deposits, loans, partial repayments, shared subscriptions and due dates. |
+| Savings goals | Track allocated amounts, remaining target, target date, required contributions and realistic projected achievement. |
+| Natural language queries | Optional last phase: ask questions of the verified data and receive evidence-backed answers. Not currently needed. |
+
+### 9.1 Spending analysis, projections and budgeting
+
+Use the canonical 21 December 2026 boundary and confirmed income cycles. Keep historic pre-cutoff records explicitly separate. Analyze actual personal consumption as distinct from money moved between own accounts, money lent/borrowed, refunds, gifts, refundable deposits, friend advances and repayments. Account for friend shares and reimbursements without double-counting; show gross spending and net personal cost when useful. Account for incomplete cycles, refunds and insufficient observations.
+
+Spending forecasts estimate expected **expenses** (recurring costs plus patterns and approved planned events); broader financial forecasting combines expected expenses, income, obligations and current balances to estimate **cash runway** and goal feasibility. Use simple recurring schedules and transparent robust historical summaries first. Show base, lower-spend and higher-spend scenarios where useful, not false certainty. Irregular costs, missing history and unknown future allowances must be flagged. Compare forecasts with actual outcomes over time; revise estimates, never actual records. Budget recommendations are proposals based on real habits, basic commitments, actual income-cycle timing, owner priorities and savings goals.
+
+### 9.2 Subscription intelligence
+
+Identify recurring merchants/services from item and account history; infer likely billing cadence with an explainable confidence level. Track service, plan when verified, payer, currency, cadence, last amount, likely next amount/date, price changes, shared contribution and actual personal cost. Flag overlapping or apparently duplicate services for owner review rather than assuming they are wasteful. Distinguish promotional rates, renewal changes, FX conversion, taxes and changes in plan; never claim a subscription was cancelled or renewed without evidence.
+
+### 9.3 Personal inflation: what the owner actually wants
+
+This is **not** a general product-price tracker, shopping price comparison service, web scraper or national CPI dashboard. The intent is to understand how the owner's own purchasing power and financial objectives change over time:
+
+- What did the things I actually buy cost before, and what do comparable things cost now?
+- Does the same allowance buy the same food, transportation, subscriptions and other essentials in the country where I am living?
+- How much more (or less) money would I need to maintain a comparable lifestyle?
+- Are higher total grocery bills caused by actual price inflation, larger quantities, different brands, taxes, discounts, country changes or currency conversion?
+- Has the cost associated with a personal savings goal changed? What does that mean for the target amount, time to achieve it and required contributions?
+
+Use verified itemized receipts and actual paid unit prices, or a current owner-supplied comparable quote for a goal not yet purchased. Record brand, product, unit size/weight/volume, quantity, tax, discounts, merchant/location, actual date and purchase currency when available. Compare like-for-like unit prices (e.g. per kg or litre), in the same currency and relevant country. Different packaging can reveal shrinkflation; a quality/brand substitution is not automatically pure inflation. Distinguish merchant price from the bank conversion cost. Do not invent product identifiers, prices, quotes, currency rates or missing observations.
+
+A proposed minimal calculation is a personal fixed basket of representative recurring expenses drawn from verified baseline purchases. Compare the cost of that same basket in later comparable periods using fixed baseline quantities/weights; report coverage and age of prices. Show categories separately (food, rent, transportation, subscriptions, etc.) and country/currency separately. If comparable prices are sparse, report limited coverage rather than a misleading overall percentage. Do not combine distinct countries or currencies without a deliberate verified conversion method. Report actual spending changes separately from fixed-basket cost changes. National inflation data may be added as optional context later only if the owner specifically wants it; it is not the core feature.
+
+For goals, compare the previous verified target cost with an updated verified equivalent and estimate the resulting difference in contribution or projected completion. Example (hypothetical):
+
+| Example | Original | Revised |
+|---|---:|---:|
+| Cost of a planned purchase | MYR 3,000 | MYR 3,300 |
+| Price difference | — | MYR 300 (+10%) |
+| Contribution per income cycle | MYR 300 | MYR 300 |
+| Cycles needed assuming no existing allocated savings | 10 | 11 |
+
+A 10% rise in one target price does not imply that the entire personal basket has inflated by 10%. Show the change in real purchasing power, target shortfall and possible budget adjustments separately. The owner must approve any actual target or allocation changes. No external continuous product-price tracking.
+
+### 9.4 Travel, obligations and goals
+
+Travel analysis uses local transaction location/time and confirmed trip boundaries; costs are separated by currency, location and purpose. Compare comparable periods, per-day spending and travel-related costs while avoiding double-counting deposits, refunds and shared expenses. Unknown locations remain unknown.
+
+Debt intelligence is broader than a simple loan list: receivables/payables for friends, loans, advances, shared subscriptions, deposits, partial repayments, write-offs and refunds. Show original amount, remaining amount, currency, linked transactions, counterparty, status and due date when explicitly agreed. Mark overdue only when a verified due date exists; distinguish held funds from spendable money. Provide summaries without changing original records or counting repayments as income or spending.
+
+Savings goals are owner-defined targets for planned purchases or objectives. Keep goal name, target currency/amount, target date if any, genuinely allocated money, remaining amount, planned contribution and projected completion. Never count the same allocated money twice across goals; do not treat all account balances as available to spend when funds are held for others. Simulate target repricing and contributions; clearly label forecasts and let the owner approve adjustments. No speculative investing recommendations or autonomous financial transactions.
+
+## 10. Reuse existing open-source repositories before building
+
+Research candidates, not adopted dependencies. Do not install entire competing financial applications merely to obtain one feature; none is yet verified to reproduce the specific Excel-canonical, proof-preserving, owner-approved cross-platform workflow. Evaluate actual source, tests, license, recent maintenance, offline execution, dependencies, currency/precision handling, export and compatibility with this architecture. Prefer a few reviewed algorithms or existing Python libraries over a stack of services. Keep attribution and license obligations; pin source versions. Do not copy code with an unknown or incompatible license.
+
+| Project | Reuse investigation |
+|---|---|
+| [Actual Budget](https://github.com/actualbudget/actual) (MIT, TypeScript) | Budgeting, recurring schedules and forecasting patterns; [multi-currency limitation](https://actualbudget.org/docs/budgeting/multi-currency/) matters. Not a replacement ledger. |
+| [Firefly III](https://github.com/firefly-iii/firefly-iii) (AGPL, PHP) | Category reports, budgets, rules, recurring payments, liabilities, multi-currency concepts. |
+| [Beancount](https://github.com/beancount/beancount) (GPL, Python) and [Fava](https://github.com/beancount/fava) (MIT) | Accounting validation, balance assertions and financial reports; evaluate reusable logic, not a change of canonical storage. |
+| [hledger](https://github.com/simonmichael/hledger) (GPL, Haskell) | Reliable plain-text accounting, balance assertions and reporting concepts. |
+| [Paisa](https://github.com/ananthakumaran/paisa) (AGPL, Go) | Personal finance reporting, [savings goals](https://paisa.fyi/reference/goals/savings/) and recurring/forecasting concepts. |
+| [Wallos](https://github.com/ellite/Wallos) (GPL, PHP) | Subscription schedules, costs and tracking. |
+| [Sure](https://github.com/we-promise/sure) (AGPL, Ruby) | Broad personal finance application patterns, budgeting and financial overview. Verify exact capabilities before reuse. |
+| [Money Manager Ex](https://github.com/moneymanagerex/moneymanagerex) (GPL, C++) | Offline personal finance and cross-platform reporting reference. |
+| [Beangulp](https://github.com/beancount/beangulp) and [Smart Importer](https://github.com/beancount/smart_importer) | Python importer and local transaction-classification concepts; check current licenses/compatibility. |
+| [I Hate Money](https://github.com/spiral-project/ihatemoney) | Shared expenses/settlement algorithms; verify exact license and compatibility. |
+| [Paperless-ngx](https://github.com/paperless-ngx/paperless-ngx) (GPL, Python) | Document ingestion/OCR/preservation ideas; existing PaddleOCR/evidence architecture stays intact. |
+| [statsmodels](https://github.com/statsmodels/statsmodels), [scikit-learn](https://github.com/scikit-learn/scikit-learn), [numpy-financial](https://github.com/numpy/numpy-financial), [pandas](https://github.com/pandas-dev/pandas) | Optional numerical/reporting/statistical tooling if simple standard-library solutions cannot adequately handle the approved feature. Keep authoritative monetary calculation in exact decimals. |
+
+Use smaller niche repositories only after assessing source quality, actual functionality and licensing; low maturity, missing components, hardcoded currencies, binary floating-point monetary calculations and missing licenses are important warning signs. The personal inflation requirement is specific to the owner's itemized history and goals; no complete compatible implementation has yet been established. Reuse tested unit-price, index, budget and forecasting techniques where useful rather than importing another ledger. Research and evaluate candidates before feature development; no external package adoption has been authorized solely by inclusion here.
+
+## 11. Development order and acceptance criteria
+
+### A. Reliability loop — current priority
+
+Every implementation/audit prompt must invoke Ponytail. Repeat the following three tasks in order, using the same approved functionality and accounting architecture:
+
+1. **Ponytail simplification:** Load the official skill; inspect code and remove genuinely unnecessary complexity, duplication, dead code and repeated expensive operations. Preserve essential validation and guarantees. Compare before/after measures; no arbitrary reduction target.
+2. **Functional correction:** Independently inspect existing workflows, reproduce confirmed flaws, fix root causes, preserve prior regression assertions, add focused tests and verify financial equivalence. Document any intentional technical differences; no unrelated feature work.
+3. **Long-term reliability:** Inspect scale, failure, power loss, interruptions, concurrency, data corruption, precision, schema evolution, OS portability, dependency availability and restoration. Verify correctness and preservation under equivalent inputs and fault injection.
+
+Repeat with fresh independent review until no unresolved confirmed actionable defects or regressions remain in scope; a practical proposed exit criterion is two consecutive independent review passes with none. This is an evidence-based stopping point, not proof that software can never have a bug. Owner reviews the handover before proceeding. Report remaining limitations honestly; never keep generating needless refactors for their own sake.
+
+Before changes: establish clean local/remote Git baseline and preserve legitimate local changes; run all existing tests in isolated fixtures. During/after changes: preserve original tests and assertions; compare canonical Excel values/formulas, JSON financial content, original proof bytes, balances, obligations, Master content, approvals, error and recovery behavior. Track LOC, module/function/class counts, function lengths, complexity, duplication, dependencies, workbook reads/writes, scans, execution time and peak memory. Repeat comparable small N=10,50,200 benchmarks where useful. Avoid hours of idle waiting on a known quadratic workload; record time limits and incomplete results honestly, then investigate the bottleneck. Keep live financial workbooks unchanged. Local code changes go through meaningful commits and verified GitHub parity.
+
+### B. Scale and operating-system readiness — deferred until authorized
+
+The owner increased the planned synthetic stress test to **800,000 transactions**. Do not generate it yet. After simplification and independent functional/reliability audits, obtain owner authorization for isolated synthetic data, realistic transaction mixes, time zones, multiple currencies/accounts, years, shared obligations, refunds, statements, interruptions and storage/performance limits. No live data mutation. Establish native Windows and CachyOS tests, offline installation and reconstruction, Calc/Excel compatibility verification, backup restore and evidence extraction. Benchmark repeatably and retain conclusions, not enormous unnecessary datasets in GitHub. No claim of a 100-year lifetime proven by one stress test.
+
+### C. Financial intelligence — after the accounting foundation is stable
+
+Research reuse first. Then, after approval, implement read-only canonical analysis in manageable increments: spending analysis and summaries; subscriptions; debt/obligations and savings goals; personal inflation and goal repricing; travel; budget recommendations; spending forecasts and cash-runway forecasting; anomaly detection. Order can be refined with the owner. Use isolated fixtures and independent validation on each feature; repeat the Ponytail/function/reliability loop. No separate authoritative financial database, cloud subscription or AI-only dependency.
+
+### D. User interface — later, optional
+
+Keep Python as the accounting/OCR backend. A Rust desktop GUI/rendering layer is a proposed future option (separate from canonical storage and business logic), not a rewrite or current requirement. Evaluate cross-platform GUI choices only after core stability and analytics design. An HTML accounting dashboard is not required now and is deferred. Natural language financial queries come last if requested and must use verified data read-only with citations to records. Do not build these now.
+
+## 12. Owner decisions and readiness checklist
+
+- [ ] Verify final changes and actual local/remote Git HEAD consistency with the owner's Windows workspace.
+- [ ] Resolve the confirmed accounting and reliability defects using the three-step loop.
+- [ ] Verify native CachyOS, Microsoft Excel compatibility, local OCR/source archive, model/dependency reconstruction and external backup restoration.
+- [ ] Decide exact opening balances and dates for each existing account/currency. Initial consultation reported no outstanding debts; verify actual obligations at start rather than assuming a permanent zero.
+- [ ] Confirm initial income-cycle date/name and cross-year cycle policy.
+- [ ] Confirm historical pre-cutoff ID/storage convention separate from canonical numbering.
+- [ ] Confirm final Refundable Deposits category name.
+- [ ] Verify public-repository separation from future real financial records and proofs.
+- [ ] Obtain authorization for the 800,000-transaction isolated stress test after reliability work.
+- [ ] Review reuse candidates and obtain approval before introducing new analytics dependencies, policies or features.
+- [ ] Confirm personal inflation basket/comparability rules and the owner's actual savings goals when enough verified data is available.
+- [ ] Obtain explicit owner authorization to begin actual financial accounting, import real evidence and perform owner-approved raw cleanup.
+- [ ] Consider GUI/dashboard and natural language queries only later, if still needed.
+
+**Current instruction:** Maintain this one plan. Finish simplification, functional correction and long-term reliability in repeated verified cycles first. Do not start large synthetic generation, real accounting, a dashboard, a Rust rewrite, or new financial intelligence implementation without the owner's next authorization. Same functionality, same accounting accuracy, same safety, simpler implementation — and an evidence-based path toward long-term independence.
