@@ -17,7 +17,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .constants import SCHEMA_VERSION, validate_supported_schema_version
+from .constants import validate_supported_schema_version
 from .html_proof import extract_embedded_files, sha256_file
 from .models import (
     EvidenceItem,
@@ -27,7 +27,7 @@ from .models import (
 )
 from .money import ZERO, money_str, quantize_money, to_decimal
 from .numbering import build_transaction_artifact_stem, tx_ids_equivalent
-from .paths import ProjectPaths, atomic_write_json, atomic_write_text
+from .paths import ProjectPaths, atomic_write_json
 
 
 def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:

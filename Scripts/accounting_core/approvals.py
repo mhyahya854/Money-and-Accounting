@@ -38,7 +38,7 @@ from .html_proof import sha256_file
 from .models import EvidenceItem, TransactionRecord
 from .money import money_str, quantize_money
 from .numbering import normalize_tx_id, tx_ids_equivalent
-from .paths import ProjectPaths, atomic_write_json
+from .paths import ProjectPaths, atomic_write_json, validate_safe_id_token
 from .registry import AccountRegistry
 
 
@@ -49,11 +49,13 @@ def canonical_payload_digest(payload: Dict[str, Any]) -> str:
 
 
 def approval_file_path(paths: ProjectPaths, approval_id: str) -> Path:
-    return paths.temporary_dir / "approvals" / f"{approval_id}.json"
+    safe_id = validate_safe_id_token("approval_id", approval_id)
+    return paths.temporary_dir / "approvals" / f"{safe_id}.json"
 
 
 def proposal_file_path(paths: ProjectPaths, proposal_id: str) -> Path:
-    return paths.temporary_dir / "proposals" / f"{proposal_id}.json"
+    safe_id = validate_safe_id_token("proposal_id", proposal_id)
+    return paths.temporary_dir / "proposals" / f"{safe_id}.json"
 
 
 def _require_interactive_phrase(
@@ -194,7 +196,7 @@ def build_canonical_approval_document(
     ev_entries: List[Dict[str, Any]] = []
     ev_hashes: Dict[str, str] = {}
     for ev, src_path in source_evidence_files or []:
-        abs_p = src_path.resolve()
+        abs_p = paths.resolve_relative(src_path)
         if not abs_p.exists():
             raise FileNotFoundError(f"Evidence file not found for approval binding: {src_path}")
         rel_p = paths.to_relative_posix(abs_p)
@@ -399,7 +401,13 @@ def load_proposal(paths: ProjectPaths, proposal_id: str) -> Dict[str, Any]:
     target = proposal_file_path(paths, proposal_id)
     if not target.exists():
         raise FileNotFoundError(f"Commit proposal not found: {proposal_id}")
-    return json.loads(target.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Corrupted commit proposal '{proposal_id}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Malformed commit proposal '{proposal_id}': expected JSON object.")
+    return data
 
 
 def record_owner_commit_approval(
@@ -412,10 +420,6 @@ def record_owner_commit_approval(
     """Step 3 (Owner Approval for Commit): Persists a cryptographic approval binding to the
     COMPLETE normalized transaction, evidence hashes, and canonical state snapshot.
     """
-    if not interactive_confirmed:
-        raise PermissionError(
-            "Commit approval MUST be performed interactively by the owner after reviewing the proposal."
-        )
     proposal = load_proposal(paths, proposal_id)
     expected_phrase = f"APPROVE {proposal['payload_sha256'][:8].upper()}"
     _require_interactive_phrase(
@@ -606,7 +610,12 @@ def mark_approval_consumed(
 ) -> None:
     target = approval_file_path(paths, approval_id)
     if target.exists():
-        data = json.loads(target.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise PermissionError(f"Corrupted approval record '{approval_id}': {exc}") from exc
+        if not isinstance(data, dict):
+            raise PermissionError(f"Malformed approval record '{approval_id}': expected JSON object.")
         data["used"] = True
         data["consumed_at"] = datetime.now().isoformat(timespec="seconds")
         if committed_tx_id:
@@ -629,10 +638,6 @@ def record_owner_deletion_approval(
     Bound specifically to transaction_id, account_id, finalized html_proof_relative_path,
     html_proof_sha256, and every raw file's exact project-relative path and current SHA-256 hash.
     """
-    if not interactive_confirmed:
-        raise PermissionError(
-            "Raw evidence deletion approval MUST be granted interactively by the owner after inspecting HTML proof."
-        )
     if not raw_file_hashes:
         raise ValueError("Cannot create deletion approval for zero raw files.")
 

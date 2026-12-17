@@ -46,6 +46,7 @@ from .paths import (
     atomic_write_json,
     discover_account_workbooks,
     is_symlink_or_junction,
+    validate_safe_id_token,
 )
 from .recovery import (
     TemporaryRollbackSession,
@@ -314,9 +315,10 @@ def discover_retained_raw_evidence(
 def cleanup_journal_path(
     paths: ProjectPaths, transaction_id: str, account_id: str, approval_id: str
 ) -> Path:
-    norm_tx = normalize_tx_id(transaction_id)
-    safe_acc = account_id.strip().upper()
-    return paths.temporary_dir / f"cleanup_journal_{norm_tx}_{safe_acc}_{approval_id}.json"
+    norm_tx = validate_safe_id_token("transaction_id", normalize_tx_id(transaction_id))
+    safe_acc = validate_safe_id_token("account_id", account_id.strip().upper())
+    safe_appr = validate_safe_id_token("approval_id", approval_id)
+    return paths.temporary_dir / f"cleanup_journal_{norm_tx}_{safe_acc}_{safe_appr}.json"
 
 
 def list_pending_cleanup_journals(paths: ProjectPaths) -> List[Dict[str, Any]]:

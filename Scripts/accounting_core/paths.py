@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -17,9 +18,25 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_SAFE_ID_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def is_year_dir(path: Path) -> bool:
+    """Return True iff `path` is a directory named with exactly 4 ASCII digits (e.g. `2026`)."""
+    return path.is_dir() and len(path.name) == 4 and path.name.isascii() and path.name.isdigit()
+
+
+def validate_safe_id_token(label: str, raw: str) -> str:
+    """Validate an identifier used inside a filename (strictly `[A-Za-z0-9_-]+`, zero traversal)."""
+    token = str(raw or "").strip()
+    if not token or not _SAFE_ID_TOKEN_RE.fullmatch(token):
+        raise ValueError(
+            f"Invalid {label} {raw!r}: must contain only ASCII letters, digits, '-' or '_'."
+        )
+    return token
 
 
 def detect_os_family() -> str:
@@ -160,7 +177,7 @@ def discover_account_workbooks(
             )
             continue
         year_dirs = sorted(
-            (p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit() and len(p.name) == 4),
+            (p for p in acc_dir.iterdir() if is_year_dir(p)),
             key=lambda p: (int(p.name), p.name),
         )
         if not year_dirs:
@@ -182,14 +199,6 @@ def discover_account_workbooks(
                     f"({acc.account_id} {acc.display_name}, year {y_dir.name})."
                 )
     return found, errors
-
-
-def iter_account_workbooks(
-    paths: "ProjectPaths", accounts: Iterable[Any]
-) -> Iterator[Tuple[Any, int, Path, Path]]:
-    """Yield `(account, year, year_dir, workbook_path)` for every existing account yearly workbook."""
-    found, _ = discover_account_workbooks(paths, accounts)
-    yield from found
 
 
 def format_unreadable_wb_error(

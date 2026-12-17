@@ -25,7 +25,7 @@ from .excel_engine import create_blank_account_workbook
 from .html_proof import sha256_file
 from .locking import ExecutionLock
 from .ocr_engine import OCRRawResult, parse_evidence_text
-from .paths import ProjectPaths, atomic_copy_file, atomic_write_json
+from .paths import ProjectPaths, atomic_copy_file, atomic_write_json, is_year_dir
 from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
 from .registry import AccountRegistry, CanonicalIntegrityError
 
@@ -190,7 +190,7 @@ def inspect_bank_statement(
 
     if not insp.is_duplicate and acc_dir.exists():
         for y_dir in acc_dir.iterdir():
-            if y_dir.is_dir() and y_dir.name.isdigit():
+            if is_year_dir(y_dir):
                 bs_dir = y_dir / "Bank Statements"
                 if bs_dir.exists():
                     for existing in bs_dir.iterdir():
@@ -316,7 +316,6 @@ def finalize_bank_statement(
         assert_no_unresolved_recovery_state(
             paths, operation=f"finalize bank statement '{fname}' for {acc.account_id}"
         )
-        dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / fname
         if dest_path.exists():
             raise FileExistsError(
@@ -330,6 +329,18 @@ def finalize_bank_statement(
         year_wb_path = paths.account_workbook(acc.relative_folder, chosen_year)
         year_ev_dir = paths.account_evidence_dir(acc.relative_folder, chosen_year)
         needs_year_wb = not year_wb_path.exists()
+
+        # Record any directories that do not yet exist BEFORE mkdir so rollback removes empty new year folders
+        planned_new_dirs: List[Path] = []
+        for target_d in ([dest_dir, year_ev_dir] if needs_year_wb else [dest_dir]):
+            chain: List[Path] = []
+            cur = target_d
+            while not cur.exists() and cur != cur.parent:
+                chain.append(cur)
+                cur = cur.parent
+            for d in reversed(chain):
+                if d not in planned_new_dirs:
+                    planned_new_dirs.append(d)
 
         session = TemporaryRollbackSession(
             paths,
@@ -349,11 +360,14 @@ def finalize_bank_statement(
         try:
             session.snapshot_existing_file(paths.account_registry)
             session.snapshot_existing_file(reg_path)
+            for new_d in planned_new_dirs:
+                session.register_planned_created_dir(new_d)
             session.register_planned_created_file(dest_path)
             if needs_year_wb:
                 session.register_planned_created_file(year_wb_path)
             session.update_stage("STAGED")
 
+            dest_dir.mkdir(parents=True, exist_ok=True)
             if needs_year_wb:
                 year_ev_dir.mkdir(parents=True, exist_ok=True)
                 create_blank_account_workbook(
@@ -433,7 +447,7 @@ def verify_finalized_bank_statements(
         # Discover all non-hidden statement files currently on disk under <Account>/<YYYY>/Bank Statements/
         disk_files: Dict[Path, str] = {}
         if acc_dir.exists():
-            for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
+            for y_dir in sorted(p for p in acc_dir.iterdir() if is_year_dir(p)):
                 bs_dir = y_dir / "Bank Statements"
                 if bs_dir.exists():
                     for fp in sorted(bs_dir.iterdir()):

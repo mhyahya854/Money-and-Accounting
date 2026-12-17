@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import tempfile
 import uuid
 from datetime import datetime
 from decimal import Decimal
@@ -36,7 +35,6 @@ from .excel_engine import (
     collect_workbook_proof_hyperlinks,
     parse_canonical_workbook,
     parse_master_workbook,
-    resolve_cycle_sheet_name,
     sanitize_sheet_title,
     tx_record_to_canonical_occurrence,
     verify_transaction_math,
@@ -69,6 +67,7 @@ from .paths import (
     atomic_write_json,
     discover_account_workbooks,
     format_unreadable_wb_error,
+    is_year_dir,
 )
 from .registry import AccountRegistry, CanonicalIntegrityError
 from .transfers import validate_and_consolidate_same_id_legs
@@ -100,8 +99,6 @@ CHECKPOINT_STAGES = [
     "COMPLETED",
 ]
 
-
-_atomic_copy_file = atomic_copy_file
 
 _DERIVED_CACHE_FILENAME = ".canonical_index_cache.json"
 _DERIVED_CACHE_VERSION = 1
@@ -184,7 +181,7 @@ class TemporaryRollbackSession:
         if abs_target.exists():
             backup_name = f"{len(self.manifest_files):03d}_{abs_target.name}"
             backup_path = self.session_dir / backup_name
-            _atomic_copy_file(abs_target, backup_path)
+            atomic_copy_file(abs_target, backup_path)
             orig_sha = sha256_file(abs_target)
             if sha256_file(backup_path) != orig_sha:
                 raise RuntimeError(f"Snapshot integrity verification failed for {rel_target}")
@@ -446,7 +443,7 @@ def rollback_from_checkpoint(
                 exp_sha = entry.get("original_sha256")
                 if exp_sha and sha256_file(backup) != exp_sha:
                     raise RuntimeError(f"Snapshot backup corrupted for {t_key}")
-                _atomic_copy_file(backup, target)
+                atomic_copy_file(backup, target)
                 restored.append(paths.to_relative_posix(target))
             elif target.exists():
                 target.unlink()
@@ -1616,7 +1613,7 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
             continue
         if not acc_dir.exists():
             continue
-        for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit() and len(p.name) == 4):
+        for y_dir in sorted(p for p in acc_dir.iterdir() if is_year_dir(p)):
             ev_dir = y_dir / "Transaction Evidence"
             if not ev_dir.exists():
                 continue

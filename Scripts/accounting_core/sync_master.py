@@ -20,7 +20,6 @@ Audit Round 2 upgrades (Sections 1, 4, 8):
 
 from __future__ import annotations
 
-import os
 import re
 import uuid
 from datetime import date, datetime
@@ -58,6 +57,7 @@ from .paths import (
     atomic_replace_file,
     discover_account_workbooks,
     format_unreadable_wb_error,
+    is_year_dir,
 )
 from .recovery import (
     TemporaryRollbackSession,
@@ -174,7 +174,7 @@ def discover_available_years(paths: ProjectPaths, registry: AccountRegistry) -> 
         if not acc_dir.exists():
             continue
         for child in acc_dir.iterdir():
-            if child.is_dir() and child.name.isdigit() and len(child.name) == 4:
+            if is_year_dir(child):
                 years.add(int(child.name))
     return sorted(years) if years else [2026]
 
@@ -300,8 +300,8 @@ def synchronize_master_workbook(
                     else:
                         occs_yr = registry.scan_workbook_occurrences(acc, wb_year, wb_path)
                         all_occurrences.extend(occs_yr)
+                        # Fresh entry on SHA change so stale formula_ok/balances from an older SHA never leak
                         derived_cache.setdefault("workbooks", {})[wb_rel] = {
-                            **(c_entry if isinstance(c_entry, dict) else {}),
                             "sha256": wb_sha,
                             "occurrences": occs_yr,
                         }

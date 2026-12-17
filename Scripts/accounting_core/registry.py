@@ -252,7 +252,7 @@ RESERVATION_HEADERS = [
 ]
 
 DEFAULT_MAX_ACTIVE_RESERVATION_ROWS = 50_000
-MAX_YEARLY_ARCHIVE_ROWS = 500_000  # shortcut: splits yearly archive into _partN if single year exceeds 500k rows
+MAX_YEARLY_ARCHIVE_ROWS = 500_000  # shortcut: 500k rows per yearly reservation archive part before splitting into _partN, revisit if single-year volume approaches 500k transactions
 
 STATE_KEYS_DEFAULTS = [
     ("Last Assigned Canonical Transaction Number", "0", "Global monotonic counter; never resets or reuses IDs."),

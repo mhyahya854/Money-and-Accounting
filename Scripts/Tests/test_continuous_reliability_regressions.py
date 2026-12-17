@@ -1569,3 +1569,207 @@ def test_c1_section5_and_14_financial_interactions_and_approval_tampering(sandbo
         )
 
     assert verify_all_canonical_records(paths, registry)["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# Cycle 2 Regressions: ID Traversal, Single-Leg Transfer, Cache Coherence,
+# Unicode Digits, Unsafe Filenames, and Excel Cell/Row Capacity Guards
+# ---------------------------------------------------------------------------
+
+
+def test_c2_01_approval_proposal_journal_id_traversal_and_corrupt_proposal(sandbox):
+    from accounting_core.approvals import (
+        approval_file_path,
+        cleanup_proposal_and_approval,
+        load_proposal,
+        proposal_file_path,
+    )
+    from accounting_core.evidence_cleanup import cleanup_journal_path
+
+    paths, _, _ = sandbox
+    sentinel = paths.temporary_dir / "sentinel_keep.json"
+    sentinel.write_text('{"keep": true}', encoding="utf-8")
+
+    for bad_id in ("../sentinel_keep", "../../etc/passwd", "sub/id", r"sub\id", "", "bad id", "a\x00b"):
+        with pytest.raises(ValueError):
+            approval_file_path(paths, bad_id)
+        with pytest.raises(ValueError):
+            proposal_file_path(paths, bad_id)
+        with pytest.raises(ValueError):
+            cleanup_journal_path(paths, "01", "A006", bad_id)
+        if bad_id:
+            with pytest.raises(ValueError):
+                cleanup_proposal_and_approval(paths, proposal_id=bad_id)
+    assert sentinel.exists(), "Traversal attempt must NEVER delete sentinel file!"
+
+    # Corrupted proposal JSON raises clean ValueError (never raw JSONDecodeError)
+    bad_prop = proposal_file_path(paths, "PROP-CORRUPT-01")
+    bad_prop.parent.mkdir(parents=True, exist_ok=True)
+    bad_prop.write_text("{BROKEN_JSON", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupted commit proposal"):
+        load_proposal(paths, "PROP-CORRUPT-01")
+
+
+def test_c2_02_single_leg_transfer_nonfinite_fx_and_cache_coherence(sandbox):
+    from accounting_core.models import TransactionItem, TransactionRecord
+    from accounting_core.recovery import load_derived_index_cache, save_derived_index_cache
+    from accounting_core.sync_master import synchronize_master_workbook
+    from accounting_core.transfers import validate_and_consolidate_same_id_legs, validate_transfer_pair
+
+    paths, registry, catalog = sandbox
+
+    # 1. Single-leg transfer MUST be rejected by validate_and_consolidate_same_id_legs
+    leg = TransactionRecord(
+        transaction_id="01",
+        account_id="A006",
+        account_display_name="Maybank",
+        currency="MYR",
+        transaction_type="internal_transfer",
+        title="Half Transfer",
+        summary_description="Half Transfer",
+        primary_category="Transfers",
+        primary_subcategory="Internal Transfer",
+        local_date=date(2026, 12, 22),
+        local_time=time(10, 0, 0),
+        country="Malaysia",
+        income_cycle="Dec 2026",
+        items=[TransactionItem(description="Xfer", category="Transfers", subcategory="Internal Transfer", pre_tax_price=Decimal("50.00"), tax_amount=ZERO, final_price=Decimal("50.00"))],
+        verified_total=Decimal("50.00"),
+        balance_before=Decimal("100.00"),
+        balance_after=Decimal("50.00"),
+        flow_direction="outgoing",
+    )
+    with pytest.raises(ValueError, match="MISSING COUNTERPARTY LEG"):
+        validate_and_consolidate_same_id_legs("01", [leg])
+
+    # 2. Non-finite exchange_rate rejected cleanly by validate_transfer_pair (no InvalidOperation crash!)
+    leg_fx_a = TransactionRecord(
+        transaction_id="02", account_id="A006", account_display_name="Maybank", currency="MYR",
+        transaction_type="currency_exchange", title="FX", summary_description="FX",
+        primary_category="Transfers", primary_subcategory="Currency Exchange",
+        local_date=date(2026, 12, 22), local_time=time(10, 0, 0), country="Malaysia", income_cycle="Dec 2026",
+        items=[TransactionItem(description="FX", category="Transfers", subcategory="Currency Exchange", pre_tax_price=Decimal("100.00"), tax_amount=ZERO, final_price=Decimal("100.00"))],
+        verified_total=Decimal("100.00"), balance_before=Decimal("500.00"), balance_after=Decimal("400.00"),
+        flow_direction="outgoing", exchange_rate=Decimal("NaN"),
+        counterparty_account_id="A001", counterparty_currency="SAR", counterparty_amount=Decimal("85.00"),
+    )
+    leg_fx_b = TransactionRecord(
+        transaction_id="02", account_id="A001", account_display_name="D360 - Daily Purchases", currency="SAR",
+        transaction_type="currency_exchange", title="FX", summary_description="FX",
+        primary_category="Transfers", primary_subcategory="Currency Exchange",
+        local_date=date(2026, 12, 22), local_time=time(10, 0, 0), country="Malaysia", income_cycle="Dec 2026",
+        items=[TransactionItem(description="FX", category="Transfers", subcategory="Currency Exchange", pre_tax_price=Decimal("85.00"), tax_amount=ZERO, final_price=Decimal("85.00"))],
+        verified_total=Decimal("85.00"), balance_before=Decimal("0.00"), balance_after=Decimal("85.00"),
+        flow_direction="incoming", exchange_rate=Decimal("NaN"),
+        counterparty_account_id="A006", counterparty_currency="MYR", counterparty_amount=Decimal("100.00"),
+    )
+    errs = validate_transfer_pair(leg_fx_a, leg_fx_b, require_exchange_rate=False)
+    assert any("finite" in e.lower() for e in errs)
+
+    # 3. Stale cache-field spread protection in sync_master.py when prior-year SHA changes
+    _commit_payload(paths, registry, catalog, _purchase_payload(local_date="2026-12-22", opening_balance="1000.00"))
+    _commit_payload(paths, registry, catalog, _purchase_payload(local_date="2027-01-05", cycle="Jan 2027", opening_balance=None))
+    wb26_rel = "Accounts/Maybank/2026/2026.xlsx"
+    cache = load_derived_index_cache(paths)
+    cache["workbooks"][wb26_rel] = {
+        "sha256": "0" * 64,
+        "formula_ok": True,
+        "has_open_obligations": False,
+        "latest_balances": {"stale": True},
+        "occurrences": [],
+    }
+    save_derived_index_cache(paths, cache)
+    synchronize_master_workbook(paths, registry, 2027)
+    updated_entry = load_derived_index_cache(paths)["workbooks"][wb26_rel]
+    assert updated_entry["sha256"] != "0" * 64
+    assert "latest_balances" not in updated_entry and "formula_ok" not in updated_entry
+
+
+def test_c2_03_unicode_digits_unsafe_tx_filename_and_excel_cell_row_limits(tmp_path: Path):
+    from accounting_core.excel_engine import append_transaction_to_sheet, set_text_cell
+    from accounting_core.models import TransactionItem, TransactionRecord
+    from accounting_core.numbering import (
+        build_evidence_filename,
+        build_transaction_artifact_stem,
+        parse_canonical_tx_number,
+    )
+    from accounting_core.paths import is_year_dir
+
+    # 1. Non-ASCII Unicode digits rejected as canonical numbers & year dirs
+    assert parse_canonical_tx_number("01") == 1
+    assert parse_canonical_tx_number("٠١") is None
+    assert parse_canonical_tx_number("²") is None
+    unicode_dir = tmp_path / "٢٠٢٦"
+    unicode_dir.mkdir()
+    assert is_year_dir(unicode_dir) is False
+    ascii_dir = tmp_path / "2026"
+    ascii_dir.mkdir()
+    assert is_year_dir(ascii_dir) is True
+
+    # 2. Unsafe tx_id / sequence / extension rejected in filename builders
+    for bad_tx in ("../01", "01/02", "01:bad", "", "01\x00"):
+        with pytest.raises(ValueError):
+            build_transaction_artifact_stem(bad_tx, date(2026, 12, 22), time(10, 0, 0))
+        with pytest.raises(ValueError):
+            build_evidence_filename(bad_tx, date(2026, 12, 22), time(10, 0, 0), 1, "Receipt", ".jpg")
+    with pytest.raises(ValueError):
+        build_evidence_filename("01", date(2026, 12, 22), time(10, 0, 0), 0, "Receipt", ".jpg")
+
+    # 3. Excel 32,767-char cell ceiling & 1,048,576-row worksheet ceiling enforced cleanly
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    with pytest.raises(ValueError, match="32767|32,767"):
+        set_text_cell(ws, 1, 1, "X" * 32_768)
+
+    tx = TransactionRecord(
+        transaction_id="01", account_id="A006", account_display_name="Maybank", currency="MYR",
+        transaction_type="purchase", title="Overflow Test", summary_description="Overflow Test",
+        primary_category="Basic Needs", primary_subcategory="Groceries",
+        local_date=date(2026, 12, 22), local_time=time(10, 0, 0), country="Malaysia", income_cycle="Dec 2026",
+        items=[TransactionItem(description="Item", category="Basic Needs", subcategory="Groceries", pre_tax_price=Decimal("10.00"), tax_amount=ZERO, final_price=Decimal("10.00"))],
+        verified_total=Decimal("10.00"), balance_before=Decimal("100.00"), balance_after=Decimal("90.00"),
+    )
+    with pytest.raises(OverflowError, match="1,048,576"):
+        append_transaction_to_sheet(
+            ws,
+            tx,
+            _prev_block={"end_row": 1_048_570, "bal_after_row": 1_048_565},
+            _skip_block_scan=True,
+        )
+    wb.close()
+
+
+def test_c2_04_bank_statement_new_year_rollback_cleans_dirs(sandbox, monkeypatch):
+    import accounting_core.bank_statements as bs_mod
+
+    paths, registry, _ = sandbox
+    maybank = registry.get_account("A006")
+    assert maybank is not None
+    raw_dir = paths.account_raw_dir(maybank.relative_folder)
+    pdf_src = _make_pdf(raw_dir / "maybank_jan2027.pdf", "Maybank Statement 2027-01-01 to 2027-01-31")
+
+    insp = BankStatementInspection(
+        account_id="A006",
+        institution="Maybank",
+        account_display="Maybank",
+        source_path=pdf_src,
+        sha256=sha256_file(pdf_src),
+        file_valid=True,
+        total_pages=1,
+        period_start=date(2027, 1, 1),
+        period_end=date(2027, 1, 31),
+        covered_years=[2027],
+        spans_multiple_years=False,
+    )
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("Simulated disk failure during bank statement copy")
+
+    monkeypatch.setattr(bs_mod, "atomic_copy_file", _boom)
+    with pytest.raises(OSError, match="Simulated disk failure"):
+        finalize_bank_statement(paths, registry, insp, primary_year=2027, approved=True)
+
+    # Rollback MUST remove newly created 2027 directory completely so no orphan year dir trips verification!
+    assert not (paths.account_folder(maybank.relative_folder) / "2027").exists()
+    assert pdf_src.exists()
+    assert verify_all_canonical_records(paths, registry)["ok"] is True

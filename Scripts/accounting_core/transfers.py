@@ -165,10 +165,10 @@ def validate_transfer_pair(
                 f"(both are {out_ccy}). Use 'internal_transfer' for same-currency transfers."
             )
         rate = out_leg.exchange_rate if out_leg.exchange_rate is not None else in_leg.exchange_rate
-        if rate is None or rate <= ZERO:
-            if require_exchange_rate:
+        if rate is None or not rate.is_finite() or rate <= ZERO:
+            if require_exchange_rate or (rate is not None and not rate.is_finite()):
                 errors.append(
-                    "Currency exchange requires a verified positive exchange_rate "
+                    "Currency exchange requires a verified finite positive exchange_rate "
                     f"(destination {in_ccy} per 1 unit of source {out_ccy})."
                 )
         else:
@@ -257,6 +257,12 @@ def validate_and_consolidate_same_id_legs(
     NEVER consolidates unrelated transactions or >2 legs merely because one is a transfer!
     """
     if len(legs) == 1:
+        if legs[0].transaction_type in TRANSFER_TRANSACTION_TYPES:
+            raise ValueError(
+                f"MISSING COUNTERPARTY LEG FOR TRANSFER TX '{tx_id}': "
+                f"Account '{legs[0].account_id}' has a '{legs[0].transaction_type}' record "
+                "with no matching counterparty leg in the same cycle."
+            )
         return legs[0]
     if len(legs) != 2:
         desc = ", ".join(f"{l.account_id}({l.transaction_type}/{l.flow_direction})" for l in legs)

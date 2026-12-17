@@ -115,8 +115,65 @@ _FILL_TRANSFER_IN = PatternFill("solid", fgColor="E6F4EA")
 _FILL_TRANSFER_OUT = PatternFill("solid", fgColor="FBE9E7")
 _SIDE_NONE = Side(style=None)
 _FORMULA_INJECTION_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_EXCEL_MAX_CELL_CHARS = 32_767
+_EXCEL_MAX_SHEET_ROWS = 1_048_576
 _OB_FORFEITED_RE = re.compile(r"forfeited:\s*([0-9]+\.\d{2})", re.IGNORECASE)
 _OB_WRITTEN_OFF_RE = re.compile(r"written off:\s*([0-9]+\.\d{2})", re.IGNORECASE)
+_THEME_STYLE_CACHE: Dict[str, Dict[str, Any]] = {}
+_OB_STYLE_CACHE: Dict[str, Dict[str, Any]] = {}
+_SUB_FILL_OB = PatternFill("solid", fgColor="FAFBFD")
+_SUB_DATE_FONT_OB = Font(name="Calibri", size=8, color="486581")
+_SUB_CTRY_FONT_OB = Font(name="Calibri", size=8, bold=True, color=COUNTRY_TEXT_COLOR)
+_SUB_DESC_FONT_OB = Font(name="Calibri", size=8, color="334E68")
+_SUB_AMT_FONT_OB = Font(name="Calibri", size=9, bold=True, color="1B5E20")
+_SUB_LINK_FONT_OB = Font(name="Calibri", size=8, color=LINK_TEXT_COLOR, underline="single")
+
+
+def _get_theme_styles(theme_key: str) -> Dict[str, Any]:
+    cached = _THEME_STYLE_CACHE.get(theme_key)
+    if cached is not None:
+        return cached
+    theme = TABLE_THEMES.get(theme_key, TABLE_THEMES["outgoing"])
+    thin = Side(style="thin", color=theme["border"])
+    med = Side(style="medium", color=theme["border"])
+    cell_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    styles = {
+        "cell_border": cell_border,
+        "top_border": Border(left=thin, right=thin, top=med, bottom=thin),
+        "total_top_border": Border(left=thin, right=thin, top=med, bottom=thin),
+        "total_mid_border": Border(left=thin, right=thin),
+        "total_bot_border": Border(left=thin, right=thin, top=thin, bottom=med),
+        "item_r1_border": Border(left=thin, right=thin, top=thin, bottom=_SIDE_NONE),
+        "item_r2_border": Border(left=thin, right=thin, top=_SIDE_NONE, bottom=_SIDE_NONE),
+        "item_r3_border": Border(left=thin, right=thin, top=_SIDE_NONE, bottom=thin),
+        "title_fill": PatternFill("solid", fgColor=theme["title_fill"]),
+        "heading_fill": PatternFill("solid", fgColor=theme["heading_fill"]),
+        "col_hdr_fill": PatternFill("solid", fgColor=theme["col_header_fill"]),
+        "body_fill": PatternFill("solid", fgColor=theme["body_fill"]),
+        "total_fill": PatternFill("solid", fgColor=theme["total_fill"]),
+        "title_font": Font(name="Calibri", size=11, bold=True, color=theme["title_text"]),
+        "title_bold10_font": Font(name="Calibri", size=10, bold=True, color=theme["title_text"]),
+        "title_meta_font": Font(name="Calibri", size=9, italic=True, color=theme["title_text"]),
+    }
+    _THEME_STYLE_CACHE[theme_key] = styles
+    return styles
+
+
+def _get_obligation_styles(status: str) -> Dict[str, Any]:
+    cached = _OB_STYLE_CACHE.get(status)
+    if cached is not None:
+        return cached
+    palette = SETTLEMENT_COLORS.get(status, SETTLEMENT_COLORS["UNRESOLVED"])
+    side = Side(style="thin", color=palette["border"])
+    styles = {
+        "fill": PatternFill("solid", fgColor=palette["fill"]),
+        "border": Border(left=side, right=side, top=side, bottom=side),
+        "bold": Font(name="Calibri", size=9, bold=True, color=palette["text"]),
+        "plain": Font(name="Calibri", size=9, color=palette["text"]),
+        "italic": Font(name="Calibri", size=9, italic=True, color=palette["text"]),
+    }
+    _OB_STYLE_CACHE[status] = styles
+    return styles
 
 
 def set_text_cell(ws, row: int, col: int, value: Optional[str]) -> Any:
@@ -126,6 +183,10 @@ def set_text_cell(ws, row: int, col: int, value: Optional[str]) -> Any:
         cell.value = None
         return cell
     text = str(value)
+    if len(text) > _EXCEL_MAX_CELL_CHARS:
+        raise ValueError(
+            f"Text cell length ({len(text)}) exceeds Excel's hard {_EXCEL_MAX_CELL_CHARS}-character cell limit."
+        )
     cell.value = text
     if text and text[0] in _FORMULA_INJECTION_PREFIXES:
         cell.data_type = "s"
@@ -1241,29 +1302,17 @@ def append_transaction_to_sheet(
             start_row = 7
             prev_bal_ref = "=H4"
 
+    estimated_end_row = start_row + 8 + len(tx.items) * 3 + sum(1 + len(ob.settlements) for ob in tx.obligations) + 2
+    if estimated_end_row > _EXCEL_MAX_SHEET_ROWS:
+        raise OverflowError(
+            f"Worksheet '{ws.title}' would reach row {estimated_end_row}, exceeding Excel's "
+            f"{_EXCEL_MAX_SHEET_ROWS:,}-row worksheet limit. Start a new income-cycle worksheet."
+        )
+
     theme = TABLE_THEMES.get(tx.table_theme, TABLE_THEMES["outgoing"])
     curr_fmt = currency_number_format(tx.currency)
-    thin = Side(style="thin", color=theme["border"])
-    med = Side(style="medium", color=theme["border"])
-    cell_border = Border(left=thin, right=thin, top=thin, bottom=thin)
-    styles = {
-        "cell_border": cell_border,
-        "top_border": Border(left=thin, right=thin, top=med, bottom=thin),
-        "total_top_border": Border(left=thin, right=thin, top=med, bottom=thin),
-        "total_mid_border": Border(left=thin, right=thin),
-        "total_bot_border": Border(left=thin, right=thin, top=thin, bottom=med),
-        "item_r1_border": Border(left=thin, right=thin, top=thin, bottom=_SIDE_NONE),
-        "item_r2_border": Border(left=thin, right=thin, top=_SIDE_NONE, bottom=_SIDE_NONE),
-        "item_r3_border": Border(left=thin, right=thin, top=_SIDE_NONE, bottom=thin),
-        "title_fill": PatternFill("solid", fgColor=theme["title_fill"]),
-        "heading_fill": PatternFill("solid", fgColor=theme["heading_fill"]),
-        "col_hdr_fill": PatternFill("solid", fgColor=theme["col_header_fill"]),
-        "body_fill": PatternFill("solid", fgColor=theme["body_fill"]),
-        "total_fill": PatternFill("solid", fgColor=theme["total_fill"]),
-        "title_font": Font(name="Calibri", size=11, bold=True, color=theme["title_text"]),
-        "title_bold10_font": Font(name="Calibri", size=10, bold=True, color=theme["title_text"]),
-        "title_meta_font": Font(name="Calibri", size=9, italic=True, color=theme["title_text"]),
-    }
+    styles = _get_theme_styles(tx.table_theme)
+    cell_border = styles["cell_border"]
 
     r_title, r_before, r_after, r_hdr = _write_tx_heading_rows(
         ws, start_row, tx, prev_bal_ref, balance_before_formula_override,
@@ -1308,20 +1357,19 @@ def append_transaction_to_sheet(
 
 def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     ob.refresh_status()
-    palette = SETTLEMENT_COLORS.get(ob.status, SETTLEMENT_COLORS["UNRESOLVED"])
-    fill = PatternFill("solid", fgColor=palette["fill"])
-    sub_fill = PatternFill("solid", fgColor="FAFBFD")
-    side = Side(style="thin", color=palette["border"])
-    border = Border(left=side, right=side, top=side, bottom=side)
+    ob_st = _get_obligation_styles(ob.status)
+    fill = ob_st["fill"]
+    sub_fill = _SUB_FILL_OB
+    border = ob_st["border"]
     curr_fmt = currency_number_format(ob.currency)
-    ob_bold = Font(name="Calibri", size=9, bold=True, color=palette["text"])
-    ob_plain = Font(name="Calibri", size=9, color=palette["text"])
-    ob_italic = Font(name="Calibri", size=9, italic=True, color=palette["text"])
-    sub_date_font = Font(name="Calibri", size=8, color="486581")
-    sub_ctry_font = Font(name="Calibri", size=8, bold=True, color=COUNTRY_TEXT_COLOR)
-    sub_desc_font = Font(name="Calibri", size=8, color="334E68")
-    sub_amt_font = Font(name="Calibri", size=9, bold=True, color="1B5E20")
-    sub_link_font = Font(name="Calibri", size=8, color=LINK_TEXT_COLOR, underline="single")
+    ob_bold = ob_st["bold"]
+    ob_plain = ob_st["plain"]
+    ob_italic = ob_st["italic"]
+    sub_date_font = _SUB_DATE_FONT_OB
+    sub_ctry_font = _SUB_CTRY_FONT_OB
+    sub_desc_font = _SUB_DESC_FONT_OB
+    sub_amt_font = _SUB_AMT_FONT_OB
+    sub_link_font = _SUB_LINK_FONT_OB
 
     r = start_row
     c_oid = set_text_cell(ws, r, 2, ob.obligation_id)

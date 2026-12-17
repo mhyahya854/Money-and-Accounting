@@ -25,7 +25,6 @@ Audit Round 2 upgrades (Sections 1, 3, 4, 5, 10, 11):
 from __future__ import annotations
 
 import hashlib
-import os
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -85,6 +84,7 @@ from .paths import (
     atomic_replace_file,
     atomic_write_json,
     discover_account_workbooks,
+    is_year_dir,
 )
 from .recovery import (
     TemporaryRollbackSession,
@@ -213,7 +213,7 @@ def collect_existing_evidence_hashes_detailed(
         acc_dir = paths.account_folder(acc.relative_folder)
         if not acc_dir.exists():
             continue
-        for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
+        for y_dir in sorted(p for p in acc_dir.iterdir() if is_year_dir(p)):
             wb_path = y_dir / f"{y_dir.name}.xlsx"
             if wb_path.exists():
                 wb_entry = entry_by_wb.get(wb_path.resolve())

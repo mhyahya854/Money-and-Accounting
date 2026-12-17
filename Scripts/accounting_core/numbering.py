@@ -30,9 +30,9 @@ def format_canonical_tx_id(number: int) -> str:
 
 
 def parse_canonical_tx_number(tx_id: str) -> Optional[int]:
-    """Return integer canonical ID if `tx_id` is canonical numeric, else None."""
+    """Return integer canonical ID if `tx_id` is ASCII canonical numeric, else None."""
     text = str(tx_id).strip()
-    if re.fullmatch(r"\d+", text):
+    if re.fullmatch(r"[0-9]+", text):
         num = int(text)
         return num if num >= 1 else None
     return None
@@ -103,6 +103,17 @@ def assign_item_ids(tx_id: str, items: List[TransactionItem]) -> List[Transactio
     return items
 
 
+def _validate_filename_tx_id(tx_id: str) -> str:
+    cleaned = str(tx_id or "").strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or any(ch in cleaned for ch in ("/", "\\", ":", "*", "?", '"', "<", ">", "|", "\x00"))
+    ):
+        raise ValueError(f"Unsafe transaction ID for filename generation: {tx_id!r}")
+    return cleaned
+
+
 def build_evidence_filename(
     tx_id: str,
     local_date: date,
@@ -114,23 +125,29 @@ def build_evidence_filename(
     """Build exact Section 10 evidence filename:
     `<TxID>_<YYYY-MM-DD>_<HHMMSS>_Transaction<TxID>_<Seq>-<EvidenceType>.<ext>`
     """
+    safe_tx = _validate_filename_tx_id(tx_id)
+    if sequence < 1:
+        raise ValueError(f"Evidence sequence must be >= 1, got {sequence}")
     ev_meta = EVIDENCE_TYPES.get(evidence_type)
     if ev_meta is None:
         raise ValueError(f"Unsupported evidence type: {evidence_type!r}")
     token = ev_meta["filename_token"]
-    ext = extension.lower()
+    ext = extension.strip().lower()
+    if not ext or any(ch in ext for ch in ("/", "\\", ":", "\x00", "..")):
+        raise ValueError(f"Unsafe file extension: {extension!r}")
     if not ext.startswith("."):
         ext = f".{ext}"
     date_part = local_date.strftime("%Y-%m-%d")
     time_part = local_time.strftime("%H%M%S")
-    return f"{tx_id}_{date_part}_{time_part}_Transaction{tx_id}_{sequence:02d}-{token}{ext}"
+    return f"{safe_tx}_{date_part}_{time_part}_Transaction{safe_tx}_{sequence:02d}-{token}{ext}"
 
 
 def build_transaction_artifact_stem(tx_id: str, local_date: date, local_time: time) -> str:
     """Build stem for paired JSON & HTML proof files:
     `01_2026-12-26_163000_Transaction01`
     """
-    return f"{tx_id}_{local_date.strftime('%Y-%m-%d')}_{local_time.strftime('%H%M%S')}_Transaction{tx_id}"
+    safe_tx = _validate_filename_tx_id(tx_id)
+    return f"{safe_tx}_{local_date.strftime('%Y-%m-%d')}_{local_time.strftime('%H%M%S')}_Transaction{safe_tx}"
 
 
 def parse_evidence_filename(filename: str) -> Optional[Dict[str, str]]:
