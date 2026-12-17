@@ -36,7 +36,12 @@ from .numbering import (
     parse_canonical_tx_number,
     tx_ids_equivalent,
 )
-from .paths import ProjectPaths, is_symlink_or_junction, iter_account_workbooks
+from .paths import (
+    ProjectPaths,
+    format_unreadable_wb_error,
+    is_symlink_or_junction,
+    iter_account_workbooks,
+)
 
 
 class CanonicalIntegrityError(RuntimeError):
@@ -399,7 +404,7 @@ def _parse_counter_value(raw_val: Any) -> int:
 
 def _parse_filenames_json(raw_cell: Any, row_idx: int, tx_id: str) -> List[str]:
     raw_files = str(raw_cell).strip() if raw_cell is not None else ""
-    if not raw_files:
+    if not raw_files or raw_files == "[]":
         return []
     try:
         parsed = json.loads(raw_files)
@@ -453,6 +458,7 @@ class AccountRegistry:
         self._snap_accounts: List[AccountRecord] = []
         self._snap_state: Dict[str, str] = {}
         self._snap_res_raw: List[Tuple[int, Tuple[Any, ...]]] = []
+        self._snap_res_parsed: Optional[List[Dict[str, Any]]] = None
 
     def _load_wb(self) -> openpyxl.Workbook:
         if not self.registry_path.exists():
@@ -467,6 +473,7 @@ class AccountRegistry:
     def _save_wb(self, wb: openpyxl.Workbook) -> None:
         atomic_save_workbook(wb, self.registry_path)
         self._snap_sha = None
+        self._snap_res_parsed = None
 
     def _read_snapshot(self) -> None:
         """Refresh in-memory read snapshot only when `Account Registry.xlsx` bytes change."""
@@ -499,6 +506,7 @@ class AccountRegistry:
                 if vals[0] is not None and str(vals[0]).strip() != "":
                     raw_res.append((row_idx, vals))
             self._snap_res_raw = raw_res
+            self._snap_res_parsed = None
             self._snap_sha = sha
         finally:
             wb.close()
@@ -708,11 +716,7 @@ class AccountRegistry:
             try:
                 discovered.extend(self.scan_workbook_occurrences(acc, year_num, wb_path))
             except Exception as exc:
-                scan_errors.append(
-                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                    f"{type(exc).__name__}: {exc}"
-                )
+                scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
         return discovered, scan_errors
 
     def scan_all_canonical_transactions(
@@ -819,7 +823,9 @@ class AccountRegistry:
     def list_reservations(self, wb: Optional[openpyxl.Workbook] = None) -> List[Dict[str, Any]]:
         if wb is None:
             self._read_snapshot()
-            return self._reservation_rows_from_raw(self._snap_res_raw)
+            if self._snap_res_parsed is None:
+                self._snap_res_parsed = self._reservation_rows_from_raw(self._snap_res_raw)
+            return list(self._snap_res_parsed)
         ws_res = wb["Number Reservations"]
         raw_rows: List[Tuple[int, Tuple[Any, ...]]] = []
         for row_idx in range(3, ws_res.max_row + 1):

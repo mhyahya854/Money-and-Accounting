@@ -365,12 +365,116 @@ def reconcile_zraw_filenames_for_tx(
 # =============================================================================
 
 
+def _build_counterparty_tx_from_payload(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    payload: Dict[str, Any],
+    tx: TransactionRecord,
+    acc: AccountRecord,
+    *,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
+) -> Tuple[TransactionRecord, Optional[Decimal]]:
+    """Construct the mirror counterparty transfer leg from payload and wire cross-leg metadata."""
+    cp_acc = registry.get_account(str(payload["counterparty_account_id"]))
+    if cp_acc is None:
+        raise ValueError(f"Unknown counterparty_account_id: {payload['counterparty_account_id']!r}")
+    cp_amount = quantize_money(
+        payload["counterparty_amount"]
+        if payload.get("counterparty_amount") is not None
+        else tx.verified_total
+    )
+    cp_wb = paths.account_workbook(cp_acc.relative_folder, tx.local_date.year)
+    cp_opening: Optional[Decimal] = None
+    if payload.get("counterparty_balance_before") is not None:
+        cp_bal_before = quantize_money(payload["counterparty_balance_before"])
+    else:
+        cp_latest, _, _ = get_latest_account_balance(
+            cp_wb, tx.income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks
+        )
+        if cp_latest is not None:
+            cp_bal_before = cp_latest
+        elif payload.get("counterparty_opening_balance") is not None:
+            cp_bal_before = quantize_money(payload["counterparty_opening_balance"])
+            cp_opening = cp_bal_before
+        else:
+            raise ValueError(
+                f"Counterparty account {cp_acc.display_name} ({cp_acc.account_id}) opening balance "
+                "is uninitialized. Provide explicit 'counterparty_opening_balance' (never defaulted to 0.00)."
+            )
+
+    cp_flow = str(
+        payload.get("counterparty_flow_direction")
+        or ("incoming" if tx.flow_direction == "outgoing" else "outgoing")
+    )
+    cp_bal_after = (
+        quantize_money(cp_bal_before + cp_amount)
+        if cp_flow == "incoming"
+        else quantize_money(cp_bal_before - cp_amount)
+    )
+
+    tx.counterparty_account_id = cp_acc.account_id
+    tx.counterparty_account_display = cp_acc.display_name
+    tx.counterparty_currency = cp_acc.currency
+    tx.counterparty_amount = cp_amount
+
+    tx_label = TRANSACTION_TYPES[tx.transaction_type]["label"]
+    cp_desc = str(
+        payload.get("counterparty_item_description")
+        or f"{tx_label} from {acc.display_name} ({tx.verified_total:.2f} {acc.currency})"
+    )
+    cp_item = TransactionItem(
+        description=cp_desc,
+        category=tx.primary_category,
+        subcategory=tx.primary_subcategory,
+        pre_tax_price=cp_amount,
+        tax_amount=ZERO,
+        tax_mode="not_applicable",
+        final_price=cp_amount,
+    )
+    cp_tx = TransactionRecord(
+        transaction_id=tx.transaction_id,
+        account_id=cp_acc.account_id,
+        account_display_name=cp_acc.display_name,
+        currency=cp_acc.currency,
+        transaction_type=tx.transaction_type,
+        title=tx.title,
+        summary_description=f"{tx_label} received from {acc.display_name}",
+        primary_category=tx.primary_category,
+        primary_subcategory=tx.primary_subcategory,
+        local_date=tx.local_date,
+        local_time=tx.local_time,
+        country=tx.country,
+        income_cycle=tx.income_cycle,
+        items=[cp_item],
+        verified_total=cp_amount,
+        balance_before=cp_bal_before,
+        balance_after=cp_bal_after,
+        local_timezone=tx.local_timezone,
+        utc_offset=tx.utc_offset,
+        bank_timestamp=tx.bank_timestamp,
+        bank_timezone=tx.bank_timezone,
+        gps_coordinates=tx.gps_coordinates,
+        location_name=tx.location_name,
+        bank_reference=tx.bank_reference,
+        exchange_rate=tx.exchange_rate,
+        flow_direction=cp_flow,
+        counterparty_account_id=acc.account_id,
+        counterparty_account_display=acc.display_name,
+        counterparty_currency=acc.currency,
+        counterparty_amount=tx.verified_total,
+        canonical_evidence_account_id=acc.account_id,
+    )
+    assign_item_ids(cp_tx.transaction_id, cp_tx.items)
+    return cp_tx, cp_opening
+
+
 def build_transaction_from_payload(
     paths: ProjectPaths,
     registry: AccountRegistry,
     payload: Dict[str, Any],
     *,
     canonical_txs: Optional[List[Dict[str, Any]]] = None,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
 ) -> Tuple[
     TransactionRecord,
     List[Tuple[EvidenceItem, Path]],
@@ -535,7 +639,9 @@ def build_transaction_from_payload(
     if payload.get("balance_before") is not None:
         bal_before = quantize_money(payload["balance_before"])
     else:
-        latest_bal, _, _ = get_latest_account_balance(wb_path, income_cycle)
+        latest_bal, _, _ = get_latest_account_balance(
+            wb_path, income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks
+        )
         if latest_bal is not None:
             bal_before = latest_bal
         elif payload.get("opening_balance") is not None:
@@ -659,89 +765,14 @@ def build_transaction_from_payload(
     cp_tx: Optional[TransactionRecord] = None
     cp_opening: Optional[Decimal] = None
     if payload.get("counterparty_account_id"):
-        cp_acc = registry.get_account(str(payload["counterparty_account_id"]))
-        if cp_acc is None:
-            raise ValueError(f"Unknown counterparty_account_id: {payload['counterparty_account_id']!r}")
-        cp_amount = quantize_money(
-            payload["counterparty_amount"]
-            if payload.get("counterparty_amount") is not None
-            else verified_total
+        cp_tx, cp_opening = _build_counterparty_tx_from_payload(
+            paths,
+            registry,
+            payload,
+            tx,
+            acc,
+            _pre_scanned_workbooks=_pre_scanned_workbooks,
         )
-        cp_wb = paths.account_workbook(cp_acc.relative_folder, local_dt.year)
-        if payload.get("counterparty_balance_before") is not None:
-            cp_bal_before = quantize_money(payload["counterparty_balance_before"])
-        else:
-            cp_latest, _, _ = get_latest_account_balance(cp_wb, income_cycle)
-            if cp_latest is not None:
-                cp_bal_before = cp_latest
-            elif payload.get("counterparty_opening_balance") is not None:
-                cp_bal_before = quantize_money(payload["counterparty_opening_balance"])
-                cp_opening = cp_bal_before
-            else:
-                raise ValueError(
-                    f"Counterparty account {cp_acc.display_name} ({cp_acc.account_id}) opening balance "
-                    "is uninitialized. Provide explicit 'counterparty_opening_balance' (never defaulted to 0.00)."
-                )
-
-        cp_flow = str(payload.get("counterparty_flow_direction") or ("incoming" if flow == "outgoing" else "outgoing"))
-        cp_bal_after = (
-            quantize_money(cp_bal_before + cp_amount)
-            if cp_flow == "incoming"
-            else quantize_money(cp_bal_before - cp_amount)
-        )
-
-        tx.counterparty_account_id = cp_acc.account_id
-        tx.counterparty_account_display = cp_acc.display_name
-        tx.counterparty_currency = cp_acc.currency
-        tx.counterparty_amount = cp_amount
-
-        cp_desc = str(
-            payload.get("counterparty_item_description")
-            or f"{TRANSACTION_TYPES[tx_type]['label']} from {acc.display_name} ({verified_total:.2f} {acc.currency})"
-        )
-        cp_item = TransactionItem(
-            description=cp_desc,
-            category=tx.primary_category,
-            subcategory=tx.primary_subcategory,
-            pre_tax_price=cp_amount,
-            tax_amount=ZERO,
-            tax_mode="not_applicable",
-            final_price=cp_amount,
-        )
-        cp_tx = TransactionRecord(
-            transaction_id=tx_id,
-            account_id=cp_acc.account_id,
-            account_display_name=cp_acc.display_name,
-            currency=cp_acc.currency,
-            transaction_type=tx_type,
-            title=tx.title,
-            summary_description=f"{TRANSACTION_TYPES[tx_type]['label']} received from {acc.display_name}",
-            primary_category=tx.primary_category,
-            primary_subcategory=tx.primary_subcategory,
-            local_date=local_dt,
-            local_time=local_tm,
-            country=tx.country,
-            income_cycle=income_cycle,
-            items=[cp_item],
-            verified_total=cp_amount,
-            balance_before=cp_bal_before,
-            balance_after=cp_bal_after,
-            local_timezone=tx.local_timezone,
-            utc_offset=tx.utc_offset,
-            bank_timestamp=tx.bank_timestamp,
-            bank_timezone=tx.bank_timezone,
-            gps_coordinates=tx.gps_coordinates,
-            location_name=tx.location_name,
-            bank_reference=tx.bank_reference,
-            exchange_rate=tx.exchange_rate,
-            flow_direction=cp_flow,
-            counterparty_account_id=acc.account_id,
-            counterparty_account_display=acc.display_name,
-            counterparty_currency=acc.currency,
-            counterparty_amount=verified_total,
-            canonical_evidence_account_id=acc.account_id,
-        )
-        assign_item_ids(cp_tx.transaction_id, cp_tx.items)
 
     settlement_targets = list(payload.get("settlement_targets") or [])
     opts = {
@@ -3008,7 +3039,11 @@ def prepare_commit_proposal_from_payload(
             )
 
         tx, ev_pairs, cp_tx, settlements, opts = build_transaction_from_payload(
-            paths, registry, working_payload, canonical_txs=scan["occurrences"]
+            paths,
+            registry,
+            working_payload,
+            canonical_txs=scan["occurrences"],
+            _pre_scanned_workbooks=scan,
         )
         preview = _preview_built_tx(
             paths, registry, catalog, tx, ev_pairs, cp_tx, settlements, opts, canonical_scan=scan
@@ -3038,7 +3073,11 @@ def prepare_commit_proposal_from_payload(
             working_payload["transaction_id"] = reserved_id
             if reserved_id != tx.transaction_id:
                 tx, ev_pairs, cp_tx, settlements, opts = build_transaction_from_payload(
-                    paths, registry, working_payload, canonical_txs=scan["occurrences"]
+                    paths,
+                    registry,
+                    working_payload,
+                    canonical_txs=scan["occurrences"],
+                    _pre_scanned_workbooks=scan,
                 )
                 preview = _preview_built_tx(
                     paths, registry, catalog, tx, ev_pairs, cp_tx, settlements, opts, canonical_scan=scan

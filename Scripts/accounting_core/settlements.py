@@ -30,7 +30,7 @@ from .json_records import (
 )
 from .models import AccountRecord, ObligationRecord, SettlementPaymentRecord, TransactionRecord
 from .money import ZERO, quantize_money
-from .paths import ProjectPaths, iter_account_workbooks
+from .paths import ProjectPaths, format_unreadable_wb_error, iter_account_workbooks
 from .registry import AccountRegistry, CanonicalIntegrityError
 
 
@@ -57,11 +57,7 @@ def find_all_obligations_detailed(
             try:
                 txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
             except Exception as exc:
-                errors.append(
-                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                    f"{type(exc).__name__}: {exc}"
-                )
+                errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
                 continue
             wb_entries.append(
                 {

@@ -53,7 +53,7 @@ from .json_records import (
 from .locking import ExecutionLock
 from .models import TransactionRecord
 from .numbering import normalize_tx_id, parse_canonical_tx_number
-from .paths import ProjectPaths, iter_account_workbooks
+from .paths import ProjectPaths, format_unreadable_wb_error, iter_account_workbooks
 from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
 from .registry import AccountRegistry, CanonicalIntegrityError
 from .transfers import validate_and_consolidate_same_id_legs
@@ -179,6 +179,7 @@ def synchronize_master_workbook(
     master_overwrite_approval_id: Optional[str] = None,
     active_session: Optional[TemporaryRollbackSession] = None,
     on_sync_step: Optional[Callable[[str], None]] = None,
+    _pre_scan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Rebuild `Master Records/<year>/<year>.xlsx` transactionally & strictly one-way from
     canonical account Excel workbooks.
@@ -231,27 +232,63 @@ def synchronize_master_workbook(
         year_validation_errors: List[str] = []
         year_parsed: List[Tuple[Any, Path, List[TransactionRecord]]] = []
 
+        pre_shas = (_pre_scan or {}).get("wb_shas") or {}
+        pre_empty = (_pre_scan or {}).get("empty_wb_shas") or {}
+        pre_by_path = (_pre_scan or {}).get("wb_by_path") or {}
+        pre_occs_by_wb = (_pre_scan or {}).get("occurrences_by_wb") or {}
+
+        def _record_year_wb(acc_obj, ev_dir_path: Path, wb_p: Path, txs_list, f_validation, s_validation) -> None:
+            if not f_validation.ok:
+                year_validation_errors.append(
+                    f"Canonical workbook formula error in {wb_p}: {f_validation.errors}"
+                )
+            if not s_validation["ok"]:
+                year_validation_errors.append(
+                    f"Canonical workbook accounting error in {wb_p}: {s_validation['errors']}"
+                )
+            year_parsed.append((acc_obj, ev_dir_path, txs_list))
+
         for acc, wb_year, y_dir, wb_path in iter_account_workbooks(paths, accounts):
             wb_rel = paths.to_relative_posix(wb_path)
+            wb_key = wb_path.resolve()
+
+            # Reuse SHA-256-matched unchanged workbooks scanned milliseconds earlier under this ExecutionLock
+            if wb_key in pre_shas:
+                try:
+                    cur_sha = sha256_file(wb_path)
+                except Exception as exc:
+                    scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
+                    continue
+                if cur_sha == pre_shas[wb_key]:
+                    if wb_key in pre_empty:
+                        continue
+                    if wb_year != year:
+                        all_occurrences.extend(pre_occs_by_wb.get(wb_key, []))
+                        continue
+                    prev_entry = pre_by_path.get(wb_key)
+                    if prev_entry is not None and prev_entry.get("sem_res") is not None:
+                        all_occurrences.extend(pre_occs_by_wb.get(wb_key, []))
+                        _record_year_wb(
+                            acc,
+                            y_dir / "Transaction Evidence",
+                            wb_path,
+                            prev_entry["txs"],
+                            prev_entry["formula_res"],
+                            prev_entry["sem_res"],
+                        )
+                        continue
+
             if wb_year != year:
                 try:
                     all_occurrences.extend(registry.scan_workbook_occurrences(acc, wb_year, wb_path))
                 except Exception as exc:
-                    scan_errors.append(
-                        f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                        f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                        f"{type(exc).__name__}: {exc}"
-                    )
+                    scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
                 continue
 
             try:
                 has_content = workbook_has_content_or_formulas(wb_path)
             except Exception as exc:
-                scan_errors.append(
-                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                    f"{type(exc).__name__}: {exc}"
-                )
+                scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
                 continue
             if not has_content:
                 continue
@@ -269,11 +306,7 @@ def synchronize_master_workbook(
                     wb_path, is_master=False, _preloaded=preloaded
                 )
             except Exception as exc:
-                scan_errors.append(
-                    f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                    f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                    f"{type(exc).__name__}: {exc}"
-                )
+                scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
                 continue
             finally:
                 if acc_wb is not None:
@@ -281,15 +314,7 @@ def synchronize_master_workbook(
 
             for tx in excel_txs:
                 all_occurrences.append(tx_record_to_canonical_occurrence(tx, acc, wb_year, wb_rel))
-            if not f_res.ok:
-                year_validation_errors.append(
-                    f"Canonical workbook formula error in {wb_path}: {f_res.errors}"
-                )
-            if not sem_res["ok"]:
-                year_validation_errors.append(
-                    f"Canonical workbook accounting error in {wb_path}: {sem_res['errors']}"
-                )
-            year_parsed.append((acc, y_dir / "Transaction Evidence", excel_txs))
+            _record_year_wb(acc, y_dir / "Transaction Evidence", wb_path, excel_txs, f_res, sem_res)
 
         if scan_errors:
             raise CanonicalIntegrityError(

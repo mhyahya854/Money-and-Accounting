@@ -263,7 +263,9 @@ def capture_canonical_state_snapshot(
     if acc is None:
         raise ValueError(f"Unknown account_id: {tx.account_id}")
     wb_path = paths.account_workbook(acc.relative_folder, tx.year)
-    primary_bal, primary_sheet, _ = get_latest_account_balance(wb_path, tx.income_cycle)
+    primary_bal, primary_sheet, _ = get_latest_account_balance(
+        wb_path, tx.income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks
+    )
 
     cp_state: Optional[Dict[str, Any]] = None
     if counterparty_tx is not None:
@@ -271,7 +273,9 @@ def capture_canonical_state_snapshot(
         if cp_acc is None:
             raise ValueError(f"Unknown counterparty_account_id: {counterparty_tx.account_id}")
         cp_wb = paths.account_workbook(cp_acc.relative_folder, counterparty_tx.year)
-        cp_bal, cp_sheet, _ = get_latest_account_balance(cp_wb, counterparty_tx.income_cycle)
+        cp_bal, cp_sheet, _ = get_latest_account_balance(
+            cp_wb, counterparty_tx.income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks
+        )
         cp_state = {
             "account_id": cp_acc.account_id,
             "status": cp_acc.status,

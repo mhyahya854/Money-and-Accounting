@@ -89,6 +89,30 @@ REP_TX_RE = re.compile(r"Tx\s+([A-Za-z0-9\-]+)")
 _DETERMINISTIC_XLSX_DT = datetime(2026, 12, 21, 0, 0, 0)
 _DETERMINISTIC_ZIP_DT = (2026, 12, 21, 0, 0, 0)
 
+# Shared immutable cell styles reused across transaction rows (identical formatting, less allocation).
+_F_10_DARK = Font(name="Calibri", size=10, color="102A43")
+_F_10_BOLD_DARK = Font(name="Calibri", size=10, bold=True, color="102A43")
+_F_10_BOLD_COUNTRY = Font(name="Calibri", size=10, bold=True, color=COUNTRY_TEXT_COLOR)
+_F_9_SLATE = Font(name="Calibri", size=9, color="334E68")
+_F_9_BOLD_SLATE = Font(name="Calibri", size=9, bold=True, color="334E68")
+_F_9_MUTED = Font(name="Calibri", size=9, color="486581")
+_F_9_BOLD_MUTED = Font(name="Calibri", size=9, bold=True, color="486581")
+_F_9_LINK = Font(name="Calibri", size=9, color=LINK_TEXT_COLOR, underline="single")
+_F_9_BOLD_LINK = Font(name="Calibri", size=9, bold=True, color=LINK_TEXT_COLOR, underline="single")
+_F_8_ITALIC_MUTED = Font(name="Calibri", size=8, italic=True, color="627D98")
+_F_META = Font(name="Calibri", size=8, italic=True, color="486581")
+_AL_LEFT = Alignment(horizontal="left", vertical="center")
+_AL_LEFT_WRAP = Alignment(horizontal="left", vertical="center", wrap_text=True)
+_AL_RIGHT = Alignment(horizontal="right", vertical="center")
+_AL_CENTER = Alignment(horizontal="center", vertical="center")
+_AL_CENTER_WRAP = Alignment(horizontal="center", vertical="center", wrap_text=True)
+_AL_META_LEFT = Alignment(horizontal="left", vertical="center", shrink_to_fit=True)
+_AL_META_CENTER = Alignment(horizontal="center", vertical="center", shrink_to_fit=True)
+_FILL_META = PatternFill("solid", fgColor="F1F5F9")
+_FILL_TRANSFER_IN = PatternFill("solid", fgColor="E6F4EA")
+_FILL_TRANSFER_OUT = PatternFill("solid", fgColor="FBE9E7")
+_SIDE_NONE = Side(style=None)
+
 
 def _normalize_xlsx_zip_deterministically(src_xlsx: Path, dst_xlsx: Path) -> None:
     """Rewrite `.xlsx` ZIP entries with deterministic sorted order & fixed timestamps so identical
@@ -417,10 +441,29 @@ def ensure_cycle_worksheet(
 
 
 def get_latest_account_balance(
-    workbook_path: Path, cycle_title: Optional[str] = None
+    workbook_path: Path,
+    cycle_title: Optional[str] = None,
+    *,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Decimal], Optional[str], Optional[int]]:
     if not workbook_path.exists():
         return None, None, None
+    if _pre_scanned_workbooks is not None:
+        lb_map = _pre_scanned_workbooks.get("latest_balances") or {}
+        cached = lb_map.get(workbook_path.resolve())
+        if cached is not None:
+            sheets = cached["sheets"]
+            by_sheet = cached["by_sheet"]
+            target_sheet = None
+            if cycle_title:
+                s_name = sanitize_sheet_title(cycle_title)
+                if s_name in by_sheet:
+                    target_sheet = s_name
+            if target_sheet is None and sheets:
+                target_sheet = sheets[-1]
+            if target_sheet is not None and target_sheet in by_sheet:
+                bal, row = by_sheet[target_sheet]
+                return bal, target_sheet, row
     wb = openpyxl.load_workbook(workbook_path, data_only=False)
     try:
         evaluator = WorkbookFormulaEvaluator(wb)
@@ -681,13 +724,13 @@ def _write_tx_heading_rows(
 
     ws.merge_cells(start_row=r_title, start_column=2, end_row=r_title, end_column=6)
     t_cell = ws.cell(r_title, 2, f"TRANSACTION {tx.transaction_id} — {tx.title.upper()}")
-    t_cell.font = Font(name="Calibri", size=11, bold=True, color=theme["title_text"])
-    t_cell.alignment = Alignment(horizontal="left", vertical="center")
+    t_cell.font = styles["title_font"]
+    t_cell.alignment = _AL_LEFT
 
     amt_cell = ws.cell(r_title, 7, float(quantize_money(tx.verified_total)))
     amt_cell.number_format = curr_fmt
-    amt_cell.font = Font(name="Calibri", size=11, bold=True, color=theme["title_text"])
-    amt_cell.alignment = Alignment(horizontal="right", vertical="center")
+    amt_cell.font = styles["title_font"]
+    amt_cell.alignment = _AL_RIGHT
 
     ws.merge_cells(start_row=r_title, start_column=8, end_row=r_title, end_column=10)
     meta_parts: List[str] = []
@@ -706,18 +749,19 @@ def _write_tx_heading_rows(
     if tx.merchant:
         meta_parts.append(f"Merchant: {tx.merchant}")
     meta_cell = ws.cell(r_title, 8, " | ".join(meta_parts))
-    meta_cell.font = Font(name="Calibri", size=9, italic=True, color=theme["title_text"])
-    meta_cell.alignment = Alignment(horizontal="right", vertical="center")
+    meta_cell.font = styles["title_meta_font"]
+    meta_cell.alignment = _AL_RIGHT
 
     for c in range(2, 11):
-        ws.cell(r_title, c).fill = styles["title_fill"]
-        ws.cell(r_title, c).border = styles["top_border"]
+        cell = ws.cell(r_title, c)
+        cell.fill = styles["title_fill"]
+        cell.border = styles["top_border"]
     ws.row_dimensions[r_title].height = 23
 
     ws.merge_cells(start_row=r_before, start_column=2, end_row=r_before, end_column=7)
     b_lbl = ws.cell(r_before, 2, "Balance Before Transaction")
-    b_lbl.font = Font(name="Calibri", size=10, bold=True, color="102A43")
-    b_lbl.alignment = Alignment(horizontal="left", vertical="center")
+    b_lbl.font = _F_10_BOLD_DARK
+    b_lbl.alignment = _AL_LEFT
 
     b_cell = ws.cell(r_before, 8)
     if balance_before_formula_override:
@@ -728,22 +772,24 @@ def _write_tx_heading_rows(
     else:
         b_cell.value = prev_bal_ref
     b_cell.number_format = curr_fmt
-    b_cell.font = Font(name="Calibri", size=10, bold=True, color="102A43")
-    b_cell.alignment = Alignment(horizontal="right", vertical="center")
+    b_cell.font = _F_10_BOLD_DARK
+    b_cell.alignment = _AL_RIGHT
 
     ws.merge_cells(start_row=r_before, start_column=9, end_row=r_before, end_column=10)
-    ws.cell(r_before, 9, tx.account_display_name).font = Font(name="Calibri", size=9, color="486581")
-    ws.cell(r_before, 9).alignment = Alignment(horizontal="right", vertical="center")
+    b_acc = ws.cell(r_before, 9, tx.account_display_name)
+    b_acc.font = _F_9_MUTED
+    b_acc.alignment = _AL_RIGHT
 
     for c in range(2, 11):
-        ws.cell(r_before, c).fill = styles["heading_fill"]
-        ws.cell(r_before, c).border = styles["cell_border"]
+        cell = ws.cell(r_before, c)
+        cell.fill = styles["heading_fill"]
+        cell.border = styles["cell_border"]
     ws.row_dimensions[r_before].height = 20
 
     ws.merge_cells(start_row=r_after, start_column=2, end_row=r_after, end_column=7)
     a_lbl = ws.cell(r_after, 2, "Balance After Transaction")
-    a_lbl.font = Font(name="Calibri", size=10, bold=True, color="102A43")
-    a_lbl.alignment = Alignment(horizontal="left", vertical="center")
+    a_lbl.font = _F_10_BOLD_DARK
+    a_lbl.alignment = _AL_LEFT
 
     a_cell = ws.cell(r_after, 8)
     if tx.flow_direction == "outgoing":
@@ -753,8 +799,8 @@ def _write_tx_heading_rows(
     else:
         a_cell.value = f"=H{r_before}"
     a_cell.number_format = curr_fmt
-    a_cell.font = Font(name="Calibri", size=10, bold=True, color="102A43")
-    a_cell.alignment = Alignment(horizontal="right", vertical="center")
+    a_cell.font = _F_10_BOLD_DARK
+    a_cell.alignment = _AL_RIGHT
 
     ws.merge_cells(start_row=r_after, start_column=9, end_row=r_after, end_column=10)
     ref_note = (
@@ -762,12 +808,14 @@ def _write_tx_heading_rows(
         if tx.bank_reference
         else (f"Receipt: {tx.receipt_number}" if tx.receipt_number else "")
     )
-    ws.cell(r_after, 9, ref_note).font = Font(name="Calibri", size=9, color="486581")
-    ws.cell(r_after, 9).alignment = Alignment(horizontal="right", vertical="center")
+    a_ref = ws.cell(r_after, 9, ref_note)
+    a_ref.font = _F_9_MUTED
+    a_ref.alignment = _AL_RIGHT
 
     for c in range(2, 11):
-        ws.cell(r_after, c).fill = styles["heading_fill"]
-        ws.cell(r_after, c).border = styles["cell_border"]
+        cell = ws.cell(r_after, c)
+        cell.fill = styles["heading_fill"]
+        cell.border = styles["cell_border"]
     ws.row_dimensions[r_after].height = 20
 
     headers = list(COLUMN_HEADERS)
@@ -775,9 +823,9 @@ def _write_tx_heading_rows(
     for idx, text in enumerate(headers):
         col = 2 + idx
         c = ws.cell(r_hdr, col, text)
-        c.font = Font(name="Calibri", size=10, bold=True, color=theme["title_text"])
+        c.font = styles["title_bold10_font"]
         c.fill = styles["col_hdr_fill"]
-        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.alignment = _AL_CENTER_WRAP
         c.border = styles["cell_border"]
     ws.row_dimensions[r_hdr].height = 22
     return r_title, r_before, r_after, r_hdr
@@ -797,14 +845,16 @@ def _write_tx_item_rows(
     item_pretax_rows: List[int] = []
     item_tax_rows: List[int] = []
     proof_text = tx.proof_display_text
-    thin = styles["thin"]
 
     transfer_amt_fill = None
     if tx.table_theme == "transfer":
         if tx.flow_direction == "incoming":
-            transfer_amt_fill = PatternFill("solid", fgColor="E6F4EA")
+            transfer_amt_fill = _FILL_TRANSFER_IN
         elif tx.flow_direction == "outgoing":
-            transfer_amt_fill = PatternFill("solid", fgColor="FBE9E7")
+            transfer_amt_fill = _FILL_TRANSFER_OUT
+
+    item_row_borders = (styles["item_r1_border"], styles["item_r2_border"], styles["item_r3_border"])
+    body_fill = styles["body_fill"]
 
     for item_idx, item in enumerate(tx.items):
         r1, r2, r3 = curr_row, curr_row + 1, curr_row + 2
@@ -812,22 +862,20 @@ def _write_tx_item_rows(
         item_pretax_rows.append(r2)
         item_tax_rows.append(r3)
 
-        ws.cell(r1, 2, item.item_id).alignment = Alignment(horizontal="center", vertical="center")
-        ws.cell(r1, 2).font = Font(name="Calibri", size=10, color="102A43")
+        c_id = ws.cell(r1, 2, item.item_id)
+        c_id.alignment, c_id.font = _AL_CENTER, _F_10_DARK
 
         d_cell = ws.cell(r1, 3, tx.local_date)
-        d_cell.number_format = DATE_FMT
-        d_cell.alignment = Alignment(horizontal="center", vertical="center")
-        d_cell.font = Font(name="Calibri", size=10, color="102A43")
+        d_cell.number_format, d_cell.alignment, d_cell.font = DATE_FMT, _AL_CENTER, _F_10_DARK
 
-        ws.cell(r1, 4, tx.account_display_name).alignment = Alignment(horizontal="left", vertical="center")
-        ws.cell(r1, 4).font = Font(name="Calibri", size=10, color="102A43")
+        c_acc = ws.cell(r1, 4, tx.account_display_name)
+        c_acc.alignment, c_acc.font = _AL_LEFT, _F_10_DARK
 
-        ws.cell(r1, 5, item.category).alignment = Alignment(horizontal="left", vertical="center")
-        ws.cell(r1, 5).font = Font(name="Calibri", size=10, color="102A43")
+        c_cat = ws.cell(r1, 5, item.category)
+        c_cat.alignment, c_cat.font = _AL_LEFT, _F_10_DARK
 
-        ws.cell(r1, 6, item.description).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-        ws.cell(r1, 6).font = Font(name="Calibri", size=10, color="102A43")
+        c_desc = ws.cell(r1, 6, item.description)
+        c_desc.alignment, c_desc.font = _AL_LEFT_WRAP, _F_10_DARK
 
         p_final, p_pre, p_tax = ws.cell(r1, 7), ws.cell(r2, 7), ws.cell(r3, 7)
         if item.pre_tax_price is not None:
@@ -848,13 +896,9 @@ def _write_tx_item_rows(
         else:
             p_final.value = float(quantize_money(item.final_price))
 
-        p_final.number_format = curr_fmt
-        p_final.font = Font(name="Calibri", size=10, color="102A43")
-        p_final.alignment = Alignment(horizontal="right", vertical="center")
-        p_pre.font = Font(name="Calibri", size=9, color="486581")
-        p_pre.alignment = Alignment(horizontal="right", vertical="center")
-        p_tax.font = Font(name="Calibri", size=9, color="486581")
-        p_tax.alignment = Alignment(horizontal="right", vertical="center")
+        p_final.number_format, p_final.font, p_final.alignment = curr_fmt, _F_10_DARK, _AL_RIGHT
+        p_pre.font, p_pre.alignment = _F_9_MUTED, _AL_RIGHT
+        p_tax.font, p_tax.alignment = _F_9_MUTED, _AL_RIGHT
 
         bal_c = ws.cell(r1, 8)
         prev_h = f"H{r_before}" if item_idx == 0 else f"H{item_first_rows[item_idx - 1]}"
@@ -864,49 +908,43 @@ def _write_tx_item_rows(
             bal_c.value = f"={prev_h}+G{r1}"
         else:
             bal_c.value = f"={prev_h}"
-        bal_c.number_format = curr_fmt
-        bal_c.font = Font(name="Calibri", size=10, color="102A43")
-        bal_c.alignment = Alignment(horizontal="right", vertical="center")
+        bal_c.number_format, bal_c.font, bal_c.alignment = curr_fmt, _F_10_DARK, _AL_RIGHT
 
-        ws.cell(r1, 9, tx.gps_coordinates or "").alignment = Alignment(horizontal="left", vertical="center")
-        ws.cell(r1, 9).font = Font(name="Calibri", size=9, color="334E68")
-        ws.cell(r2, 9, tx.location_name or "").alignment = Alignment(horizontal="left", vertical="center")
-        ws.cell(r2, 9).font = Font(name="Calibri", size=9, color="486581")
+        c_gps = ws.cell(r1, 9, tx.gps_coordinates or "")
+        c_gps.alignment, c_gps.font = _AL_LEFT, _F_9_SLATE
+        c_loc = ws.cell(r2, 9, tx.location_name or "")
+        c_loc.alignment, c_loc.font = _AL_LEFT, _F_9_MUTED
 
         proof_c = ws.cell(r1, 10, proof_text)
-        proof_c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        proof_c.alignment = _AL_LEFT_WRAP
         if proof_hyperlink and proof_text:
             proof_c.hyperlink = proof_hyperlink
-            proof_c.font = Font(name="Calibri", size=9, color=LINK_TEXT_COLOR, underline="single")
+            proof_c.font = _F_9_LINK
         else:
-            proof_c.font = Font(name="Calibri", size=9, color="486581")
+            proof_c.font = _F_9_MUTED
 
         t_c = ws.cell(r2, 3, tx.local_time)
-        t_c.number_format = TIME_FMT
-        t_c.alignment = Alignment(horizontal="center", vertical="center")
-        t_c.font = Font(name="Calibri", size=9, color="334E68")
+        t_c.number_format, t_c.alignment, t_c.font = TIME_FMT, _AL_CENTER, _F_9_SLATE
 
-        ws.cell(r2, 5, item.subcategory).alignment = Alignment(horizontal="left", vertical="center")
-        ws.cell(r2, 5).font = Font(name="Calibri", size=9, color="486581")
+        c_sub = ws.cell(r2, 5, item.subcategory)
+        c_sub.alignment, c_sub.font = _AL_LEFT, _F_9_MUTED
 
         sec_note = _item_secondary_note(tx, item)
         if sec_note:
-            ws.cell(r2, 6, sec_note).font = Font(name="Calibri", size=8, italic=True, color="627D98")
-            ws.cell(r2, 6).alignment = Alignment(horizontal="left", vertical="center")
+            c_note = ws.cell(r2, 6, sec_note)
+            c_note.font, c_note.alignment = _F_8_ITALIC_MUTED, _AL_LEFT
 
         country_c = ws.cell(r3, 3, tx.country)
-        country_c.font = Font(name="Calibri", size=10, bold=True, color=COUNTRY_TEXT_COLOR)
-        country_c.alignment = Alignment(horizontal="center", vertical="center")
+        country_c.font, country_c.alignment = _F_10_BOLD_COUNTRY, _AL_CENTER
 
-        for rr in (r1, r2, r3):
-            ws.row_dimensions[rr].height = 19 if rr == r1 else 17
+        for idx_r, rr in enumerate((r1, r2, r3)):
+            ws.row_dimensions[rr].height = 19 if idx_r == 0 else 17
+            row_bdr = item_row_borders[idx_r]
             for cc in range(2, 11):
                 cell = ws.cell(rr, cc)
-                cell.fill = styles["body_fill"]
-                side_top = thin if rr == r1 else Side(style=None)
-                side_bot = thin if rr == r3 else Side(style=None)
-                cell.border = Border(left=thin, right=thin, top=side_top, bottom=side_bot)
-            if transfer_amt_fill and rr == r1:
+                cell.fill = body_fill
+                cell.border = row_bdr
+            if transfer_amt_fill and idx_r == 0:
                 ws.cell(rr, 7).fill = transfer_amt_fill
 
         curr_row += 3
@@ -929,37 +967,32 @@ def _write_tx_total_rows(
     """Write the bold 3-row transaction total block and return the third total row index."""
     tr2, tr3 = tr1 + 1, tr1 + 2
     proof_text = tx.proof_display_text
-    thin = styles["thin"]
+    t_bold10 = styles["title_bold10_font"]
 
-    ws.cell(tr1, 2, tx.transaction_id).alignment = Alignment(horizontal="center", vertical="center")
-    ws.cell(tr1, 2).font = Font(name="Calibri", size=10, bold=True, color=theme["title_text"])
+    c_tid = ws.cell(tr1, 2, tx.transaction_id)
+    c_tid.alignment, c_tid.font = _AL_CENTER, t_bold10
 
     td = ws.cell(tr1, 3, tx.local_date)
-    td.number_format = DATE_FMT
-    td.font = Font(name="Calibri", size=10, bold=True, color="102A43")
-    td.alignment = Alignment(horizontal="center", vertical="center")
+    td.number_format, td.font, td.alignment = DATE_FMT, _F_10_BOLD_DARK, _AL_CENTER
 
     tt = ws.cell(tr2, 3, tx.local_time)
-    tt.number_format = TIME_FMT
-    tt.font = Font(name="Calibri", size=9, bold=True, color="334E68")
-    tt.alignment = Alignment(horizontal="center", vertical="center")
+    tt.number_format, tt.font, tt.alignment = TIME_FMT, _F_9_BOLD_SLATE, _AL_CENTER
 
     tc = ws.cell(tr3, 3, tx.country)
-    tc.font = Font(name="Calibri", size=10, bold=True, color=COUNTRY_TEXT_COLOR)
-    tc.alignment = Alignment(horizontal="center", vertical="center")
+    tc.font, tc.alignment = _F_10_BOLD_COUNTRY, _AL_CENTER
 
-    ws.cell(tr1, 4, tx.account_display_name).font = Font(name="Calibri", size=10, bold=True, color="102A43")
-    ws.cell(tr1, 4).alignment = Alignment(horizontal="left", vertical="center")
+    c_tacc = ws.cell(tr1, 4, tx.account_display_name)
+    c_tacc.font, c_tacc.alignment = _F_10_BOLD_DARK, _AL_LEFT
 
-    ws.cell(tr1, 5, tx.primary_category).font = Font(name="Calibri", size=10, bold=True, color="102A43")
-    ws.cell(tr2, 5, tx.primary_subcategory).font = Font(name="Calibri", size=9, bold=True, color="486581")
+    ws.cell(tr1, 5, tx.primary_category).font = _F_10_BOLD_DARK
+    ws.cell(tr2, 5, tx.primary_subcategory).font = _F_9_BOLD_MUTED
 
-    ws.cell(tr1, 6, tx.summary_description).font = Font(name="Calibri", size=10, bold=True, color=theme["title_text"])
-    ws.cell(tr1, 6).alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    c_sum = ws.cell(tr1, 6, tx.summary_description)
+    c_sum.font, c_sum.alignment = t_bold10, _AL_LEFT_WRAP
     if tx.receipt_rounding_adjustment != ZERO:
         ws.cell(
             tr2, 6, f"Receipt rounding adjustment: {quantize_money(tx.receipt_rounding_adjustment):+.2f} {tx.currency}"
-        ).font = Font(name="Calibri", size=8, italic=True, color="627D98")
+        ).font = _F_8_ITALIC_MUTED
 
     final_refs = ",".join(f"G{r}" for r in item_first_rows)
     pre_refs = ",".join(f"G{r}" for r in item_pretax_rows)
@@ -971,60 +1004,46 @@ def _write_tx_total_rows(
         tot_final_formula += f"{sign}{quantize_money(tx.receipt_rounding_adjustment):.2f}"
 
     tf = ws.cell(tr1, 7, tot_final_formula)
-    tf.number_format = curr_fmt
-    tf.font = Font(name="Calibri", size=10, bold=True, color=theme["title_text"])
-    tf.alignment = Alignment(horizontal="right", vertical="center")
+    tf.number_format, tf.font, tf.alignment = curr_fmt, t_bold10, _AL_RIGHT
 
     tp = ws.cell(tr2, 7, f"=SUM({pre_refs})")
-    tp.number_format = curr_fmt
-    tp.font = Font(name="Calibri", size=9, bold=True, color="334E68")
-    tp.alignment = Alignment(horizontal="right", vertical="center")
+    tp.number_format, tp.font, tp.alignment = curr_fmt, _F_9_BOLD_SLATE, _AL_RIGHT
 
     txc = ws.cell(tr3, 7, f"=SUM({tax_refs})")
-    txc.number_format = curr_fmt
-    txc.font = Font(name="Calibri", size=9, bold=True, color="334E68")
-    txc.alignment = Alignment(horizontal="right", vertical="center")
+    txc.number_format, txc.font, txc.alignment = curr_fmt, _F_9_BOLD_SLATE, _AL_RIGHT
 
     tb = ws.cell(tr1, 8)
     tb.value = f"=H{item_first_rows[-1]}" if tx.receipt_rounding_adjustment == ZERO else f"=H{r_after}"
-    tb.number_format = curr_fmt
-    tb.font = Font(name="Calibri", size=10, bold=True, color=theme["title_text"])
-    tb.alignment = Alignment(horizontal="right", vertical="center")
+    tb.number_format, tb.font, tb.alignment = curr_fmt, t_bold10, _AL_RIGHT
 
-    ws.cell(tr1, 9, tx.gps_coordinates or "").font = Font(name="Calibri", size=9, color="334E68")
-    ws.cell(tr2, 9, tx.location_name or "").font = Font(name="Calibri", size=9, color="486581")
+    ws.cell(tr1, 9, tx.gps_coordinates or "").font = _F_9_SLATE
+    ws.cell(tr2, 9, tx.location_name or "").font = _F_9_MUTED
 
     tp_cell = ws.cell(tr1, 10, proof_text)
-    tp_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    tp_cell.alignment = _AL_LEFT_WRAP
     if proof_hyperlink and proof_text:
         tp_cell.hyperlink = proof_hyperlink
-        tp_cell.font = Font(name="Calibri", size=9, bold=True, color=LINK_TEXT_COLOR, underline="single")
+        tp_cell.font = _F_9_BOLD_LINK
     else:
-        tp_cell.font = Font(name="Calibri", size=9, bold=True, color="486581")
+        tp_cell.font = _F_9_BOLD_MUTED
 
-    for rr in (tr1, tr2, tr3):
-        ws.row_dimensions[rr].height = 20 if rr == tr1 else 18
+    total_fill = styles["total_fill"]
+    total_borders = (styles["total_top_border"], styles["total_mid_border"], styles["total_bot_border"])
+    for idx_r, rr in enumerate((tr1, tr2, tr3)):
+        ws.row_dimensions[rr].height = 20 if idx_r == 0 else 18
+        row_bdr = total_borders[idx_r]
         for cc in range(2, 11):
             c = ws.cell(rr, cc)
-            c.fill = styles["total_fill"]
-            if rr == tr1:
-                c.border = styles["total_top_border"]
-            elif rr == tr3:
-                c.border = styles["total_bot_border"]
-            else:
-                c.border = Border(left=thin, right=thin)
+            c.fill = total_fill
+            c.border = row_bdr
     return tr3
 
 
-def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, thin: Side) -> None:
+def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_border: Border) -> None:
     """Write compact structured supplementary META row making Excel 100% self-sufficient."""
-    meta_fill = PatternFill("solid", fgColor="F1F5F9")
-    meta_font = Font(name="Calibri", size=8, italic=True, color="486581")
-    meta_border = Border(left=thin, right=thin, top=thin, bottom=thin)
-
-    ws.cell(mr, 2, "META").alignment = Alignment(horizontal="center", vertical="center")
-    ws.cell(mr, 3, f"type:{tx.transaction_type}").alignment = Alignment(horizontal="center", vertical="center")
-    ws.cell(mr, 4, f"flow:{tx.flow_direction}").alignment = Alignment(horizontal="center", vertical="center")
+    ws.cell(mr, 2, "META").alignment = _AL_CENTER
+    ws.cell(mr, 3, f"type:{tx.transaction_type}").alignment = _AL_CENTER
+    ws.cell(mr, 4, f"flow:{tx.flow_direction}").alignment = _AL_CENTER
     rel_str = ",".join(tx.related_transaction_ids) if tx.related_transaction_ids else ""
     ws.cell(mr, 5, f"related:{rel_str}" if rel_str else f"canonical:{'yes' if tx.is_canonical else 'no'}")
 
@@ -1043,11 +1062,11 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, thin: 
     if tx.receipt_final_total is not None:
         rg = ws.cell(mr, 7, float(quantize_money(tx.receipt_final_total)))
         rg.number_format = currency_number_format(tx.purchase_currency or tx.currency)
-        rg.alignment = Alignment(horizontal="right", vertical="center")
+        rg.alignment = _AL_RIGHT
     if tx.bank_deduction is not None:
         rh = ws.cell(mr, 8, float(quantize_money(tx.bank_deduction)))
         rh.number_format = curr_fmt
-        rh.alignment = Alignment(horizontal="right", vertical="center")
+        rh.alignment = _AL_RIGHT
 
     i_parts: List[str] = []
     if tx.receipt_subtotal is not None:
@@ -1076,15 +1095,13 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, thin: 
 
     for cc in range(2, 11):
         cell = ws.cell(mr, cc)
-        cell.fill = meta_fill
-        cell.font = meta_font
+        cell.fill = _FILL_META
+        cell.font = _F_META
         cell.border = meta_border
-        if cc in (3, 4, 5, 6, 9, 10):
-            cell.alignment = Alignment(
-                horizontal="left" if cc in (5, 6, 9, 10) else "center",
-                vertical="center",
-                shrink_to_fit=True,
-            )
+        if cc in (3, 4):
+            cell.alignment = _AL_META_CENTER
+        elif cc in (5, 6, 9, 10):
+            cell.alignment = _AL_META_LEFT
     ws.row_dimensions[mr].height = 16
 
 
@@ -1125,17 +1142,24 @@ def append_transaction_to_sheet(
     curr_fmt = currency_number_format(tx.currency)
     thin = Side(style="thin", color=theme["border"])
     med = Side(style="medium", color=theme["border"])
+    cell_border = Border(left=thin, right=thin, top=thin, bottom=thin)
     styles = {
-        "thin": thin,
-        "cell_border": Border(left=thin, right=thin, top=thin, bottom=thin),
+        "cell_border": cell_border,
         "top_border": Border(left=thin, right=thin, top=med, bottom=thin),
         "total_top_border": Border(left=thin, right=thin, top=med, bottom=thin),
+        "total_mid_border": Border(left=thin, right=thin),
         "total_bot_border": Border(left=thin, right=thin, top=thin, bottom=med),
+        "item_r1_border": Border(left=thin, right=thin, top=thin, bottom=_SIDE_NONE),
+        "item_r2_border": Border(left=thin, right=thin, top=_SIDE_NONE, bottom=_SIDE_NONE),
+        "item_r3_border": Border(left=thin, right=thin, top=_SIDE_NONE, bottom=thin),
         "title_fill": PatternFill("solid", fgColor=theme["title_fill"]),
         "heading_fill": PatternFill("solid", fgColor=theme["heading_fill"]),
         "col_hdr_fill": PatternFill("solid", fgColor=theme["col_header_fill"]),
         "body_fill": PatternFill("solid", fgColor=theme["body_fill"]),
         "total_fill": PatternFill("solid", fgColor=theme["total_fill"]),
+        "title_font": Font(name="Calibri", size=11, bold=True, color=theme["title_text"]),
+        "title_bold10_font": Font(name="Calibri", size=10, bold=True, color=theme["title_text"]),
+        "title_meta_font": Font(name="Calibri", size=9, italic=True, color=theme["title_text"]),
     }
 
     r_title, r_before, r_after, r_hdr = _write_tx_heading_rows(
@@ -1150,7 +1174,7 @@ def append_transaction_to_sheet(
         proof_hyperlink, theme, curr_fmt, styles,
     )
     mr = tr3 + 1
-    _write_tx_meta_row(ws, mr, tx, curr_fmt, thin)
+    _write_tx_meta_row(ws, mr, tx, curr_fmt, cell_border)
 
     end_row = mr
     obligation_row_map: Dict[str, int] = {}
@@ -1844,6 +1868,7 @@ def parse_canonical_workbook(
     project_root: Optional[Path] = None,
     *,
     _preloaded: Optional[Tuple[openpyxl.Workbook, WorkbookFormulaEvaluator, FormulaValidationResult]] = None,
+    out_latest_balances: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[TransactionRecord], FormulaValidationResult]:
     """Parse ALL canonical financial transactions directly from an account's `.xlsx` workbook.
 
@@ -1861,12 +1886,27 @@ def parse_canonical_workbook(
         wb, evaluator, formula_res = _preloaded
 
     records: List[TransactionRecord] = []
+    lb_by_sheet: Optional[Dict[str, Tuple[Optional[Decimal], int]]] = None
+    if out_latest_balances is not None:
+        lb_by_sheet = {}
+        out_latest_balances["sheets"] = list(wb.sheetnames)
+        out_latest_balances["by_sheet"] = lb_by_sheet
     try:
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
             blocks = find_transaction_blocks(ws)
             if not blocks:
+                if lb_by_sheet is not None:
+                    h4 = evaluator.get_cell_value(sheet_name, "H4")
+                    lb_by_sheet[sheet_name] = (quantize_money(h4) if h4 is not None else None, 4)
                 continue
+            if lb_by_sheet is not None:
+                last_r = blocks[-1]["bal_after_row"]
+                last_v = evaluator.get_cell_value(sheet_name, f"H{last_r}")
+                lb_by_sheet[sheet_name] = (
+                    quantize_money(last_v) if last_v is not None else None,
+                    last_r,
+                )
 
             cycle_heading = str(ws["B2"].value or "").strip()
             if not cycle_heading or "Uninitialized" in cycle_heading:

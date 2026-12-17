@@ -143,16 +143,16 @@ def collect_existing_evidence_hashes_detailed(
     errors: List[str] = []
     visited_html: set[Path] = set()
 
-    if _pre_scanned_workbooks is not None:
-        errors.extend(_pre_scanned_workbooks.get("errors") or [])
-        accounts = _pre_scanned_workbooks.get("accounts") or registry.list_accounts(include_closed=True)
-        txs_by_wb: Dict[Path, List[TransactionRecord]] = {
-            e["workbook_path"].resolve(): e["txs"]
-            for e in (_pre_scanned_workbooks.get("workbooks") or [])
-        }
-    else:
-        accounts = registry.list_accounts(include_closed=True)
-        txs_by_wb = {}
+    scan = (
+        _pre_scanned_workbooks
+        if _pre_scanned_workbooks is not None
+        else scan_canonical_workbooks(paths, registry)
+    )
+    errors.extend(scan.get("errors") or [])
+    accounts = scan.get("accounts") or registry.list_accounts(include_closed=True)
+    txs_by_wb: Dict[Path, List[TransactionRecord]] = {
+        e["workbook_path"].resolve(): e["txs"] for e in (scan.get("workbooks") or [])
+    }
 
     for acc in accounts:
         acc_dir = paths.account_folder(acc.relative_folder)
@@ -161,20 +161,7 @@ def collect_existing_evidence_hashes_detailed(
         for y_dir in sorted(p for p in acc_dir.iterdir() if p.is_dir() and p.name.isdigit()):
             wb_path = y_dir / f"{y_dir.name}.xlsx"
             if wb_path.exists():
-                if _pre_scanned_workbooks is not None:
-                    txs = txs_by_wb.get(wb_path.resolve(), [])
-                else:
-                    wb_rel = paths.to_relative_posix(wb_path)
-                    try:
-                        txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
-                    except Exception as exc:
-                        errors.append(
-                            f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                            f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                            f"{type(exc).__name__}: {exc}"
-                        )
-                        txs = []
-                for tx in txs:
+                for tx in txs_by_wb.get(wb_path.resolve(), []):
                     if not tx.html_proof_relative_path:
                         continue
                     hp = paths.resolve_relative(tx.html_proof_relative_path)
@@ -448,7 +435,9 @@ def _validate_leg_preview(
     wb_path = paths.account_workbook(acc.relative_folder, leg_tx.year)
     if wb_path.exists():
         try:
-            latest_bal, _, _ = get_latest_account_balance(wb_path, leg_tx.income_cycle)
+            latest_bal, _, _ = get_latest_account_balance(
+                wb_path, leg_tx.income_cycle, _pre_scanned_workbooks=_canonical_scan
+            )
         except Exception as exc:
             report.add_error(
                 f"Cannot read {'counterparty ' if is_counterparty else ''}canonical workbook "
@@ -927,6 +916,96 @@ def _write_account_leg_workbook(
     return wb_path.resolve(), sha256_file(wb_path)
 
 
+def _plan_and_start_commit_session(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    tx: TransactionRecord,
+    *,
+    counterparty_tx: Optional[TransactionRecord],
+    settlement_targets: Optional[List[Dict[str, Any]]],
+    start_new_income_cycle: bool,
+    source_evidence_files: List[Tuple[EvidenceItem, Path]],
+    commit_approval_id: str,
+    wb_path: Path,
+    ev_dir: Path,
+    cp_wb_path: Optional[Path],
+    cp_ev_dir: Optional[Path],
+    pre_scan: Dict[str, Any],
+) -> Tuple[TemporaryRollbackSession, set[int], Optional[Path], List[Path], List[Path], Path, Optional[Path], Path]:
+    """Build complete pre-mutation target plan and start the crash-safe rollback session."""
+    affected_master_years = {tx.year}
+    if counterparty_tx is not None:
+        affected_master_years.add(counterparty_tx.year)
+
+    settlement_snapshot_paths: List[Path] = []
+    if settlement_targets:
+        all_obs = find_all_obligations(
+            paths, registry, only_open=False, _pre_scanned_workbooks=pre_scan
+        )
+        for st in settlement_targets:
+            matched_ob = next(
+                (
+                    ob_entry
+                    for ob_entry in all_obs
+                    if ob_entry["transaction_id"] == normalize_tx_id(str(st["original_tx_id"]))
+                    and ob_entry["obligation"].obligation_id == st["obligation_id"]
+                ),
+                None,
+            )
+            if matched_ob is None:
+                raise KeyError(
+                    f"Obligation '{st['obligation_id']}' on Transaction '{st['original_tx_id']}' "
+                    "not found in canonical Excel workbooks."
+                )
+            settlement_snapshot_paths.append(matched_ob["workbook_path"])
+            if matched_ob.get("json_path"):
+                settlement_snapshot_paths.append(matched_ob["json_path"])
+            affected_master_years.add(int(matched_ob["year"]))
+
+    cycle_provision_workbooks: List[Path] = []
+    if start_new_income_cycle:
+        skip_ids = {tx.account_id}
+        if counterparty_tx is not None:
+            skip_ids.add(counterparty_tx.account_id)
+        for other_acc in registry.list_accounts(include_closed=False):
+            if other_acc.account_id not in skip_ids:
+                o_wb = paths.account_workbook(other_acc.relative_folder, tx.year)
+                if o_wb.exists():
+                    cycle_provision_workbooks.append(o_wb)
+
+    planned_html_path: Optional[Path] = html_proof_path(ev_dir, tx) if source_evidence_files else None
+    planned_primary_json = transaction_json_path(ev_dir, tx)
+    planned_cp_json = (
+        transaction_json_path(cp_ev_dir, counterparty_tx)
+        if (counterparty_tx is not None and cp_ev_dir is not None)
+        else None
+    )
+    appr_path = approval_file_path(paths, commit_approval_id)
+
+    session = TemporaryRollbackSession(paths, tx.transaction_id, tx.account_id)
+    session.start(
+        extra_meta={
+            "account_id": tx.account_id,
+            "counterparty_account_id": counterparty_tx.account_id if counterparty_tx else None,
+            "year": tx.year,
+            "affected_master_years": sorted(affected_master_years),
+            "income_cycle": tx.income_cycle,
+            "commit_approval_id": commit_approval_id,
+            "raw_files_rel": [paths.to_relative_posix(p) for _, p in source_evidence_files],
+        }
+    )
+    return (
+        session,
+        affected_master_years,
+        planned_html_path,
+        cycle_provision_workbooks,
+        settlement_snapshot_paths,
+        planned_primary_json,
+        planned_cp_json,
+        appr_path,
+    )
+
+
 def commit_transaction(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -981,18 +1060,21 @@ def commit_transaction(
     assert_no_unresolved_recovery_state(paths, operation=f"commit Transaction {tx.transaction_id}")
 
     # Fast-fail pre-lock approval digest check (full canonical replay, state freshness & preview run inside ExecutionLock)
+    approval_kwargs: Dict[str, Any] = {
+        "registry": registry,
+        "tx": tx,
+        "source_evidence_files": source_evidence_files,
+        "counterparty_tx": counterparty_tx,
+        "settlement_targets": settlement_targets,
+        "opening_balance_if_uninitialized": opening_balance_if_uninitialized,
+        "counterparty_opening_balance": counterparty_opening_balance,
+        "start_new_income_cycle": start_new_income_cycle,
+        "previous_income_cycle": previous_income_cycle,
+    }
     verify_commit_approval(
         paths,
         commit_approval_id,
-        registry=registry,
-        tx=tx,
-        source_evidence_files=source_evidence_files,
-        counterparty_tx=counterparty_tx,
-        settlement_targets=settlement_targets,
-        opening_balance_if_uninitialized=opening_balance_if_uninitialized,
-        counterparty_opening_balance=counterparty_opening_balance,
-        start_new_income_cycle=start_new_income_cycle,
-        previous_income_cycle=previous_income_cycle,
+        **approval_kwargs,
         check_state_freshness=False,
         check_canonical_replay=False,
     )
@@ -1005,8 +1087,13 @@ def commit_transaction(
         # CRITICAL (Audit Round 3 Section 2): Re-verify zero unresolved recovery state INSIDE ExecutionLock!
         assert_no_unresolved_recovery_state(paths, operation=f"commit Transaction {tx.transaction_id}")
 
-        # Single locked canonical scan shared across approval replay, state freshness, preview, settlements & registration!
-        pre_scan = scan_canonical_workbooks(paths, registry)
+        # Single locked canonical scan shared across approval replay, state freshness, preview,
+        # settlements, registration, Master sync (unchanged workbooks), and final verification!
+        pre_scan = scan_canonical_workbooks(
+            paths,
+            registry,
+            validate_semantics_for_year=tx.year if sync_master else None,
+        )
         if pre_scan["errors"]:
             raise CanonicalIntegrityError(
                 f"Incomplete canonical transaction scan ({len(pre_scan['errors'])} unreadable workbook(s)): "
@@ -1020,15 +1107,7 @@ def commit_transaction(
         verify_commit_approval(
             paths,
             commit_approval_id,
-            registry=registry,
-            tx=tx,
-            source_evidence_files=source_evidence_files,
-            counterparty_tx=counterparty_tx,
-            settlement_targets=settlement_targets,
-            opening_balance_if_uninitialized=opening_balance_if_uninitialized,
-            counterparty_opening_balance=counterparty_opening_balance,
-            start_new_income_cycle=start_new_income_cycle,
-            previous_income_cycle=previous_income_cycle,
+            **approval_kwargs,
             check_state_freshness=True,
             canonical_txs=pre_scan["occurrences"],
             _pre_scanned_workbooks=pre_scan,
@@ -1070,68 +1149,29 @@ def commit_transaction(
             else None
         )
 
-        # Build COMPLETE Pre-Mutation Plan covering EVERY affected path (Audit Round 2 Section 5)!
-        affected_master_years = {tx.year}
-        if counterparty_tx is not None:
-            affected_master_years.add(counterparty_tx.year)
-
-        settlement_snapshot_paths: List[Path] = []
-        if settlement_targets:
-            all_obs = find_all_obligations(
-                paths, registry, only_open=False, _pre_scanned_workbooks=pre_scan
-            )
-            for st in settlement_targets:
-                matched_ob = None
-                for ob_entry in all_obs:
-                    if (
-                        ob_entry["transaction_id"] == normalize_tx_id(str(st["original_tx_id"]))
-                        and ob_entry["obligation"].obligation_id == st["obligation_id"]
-                    ):
-                        matched_ob = ob_entry
-                        break
-                if matched_ob is None:
-                    raise KeyError(
-                        f"Obligation '{st['obligation_id']}' on Transaction '{st['original_tx_id']}' "
-                        "not found in canonical Excel workbooks."
-                    )
-                settlement_snapshot_paths.append(matched_ob["workbook_path"])
-                if matched_ob.get("json_path"):
-                    settlement_snapshot_paths.append(matched_ob["json_path"])
-                affected_master_years.add(int(matched_ob["year"]))
-
-        cycle_provision_workbooks: List[Path] = []
-        if start_new_income_cycle:
-            skip_ids = {tx.account_id}
-            if counterparty_tx is not None:
-                skip_ids.add(counterparty_tx.account_id)
-            for other_acc in registry.list_accounts(include_closed=False):
-                if other_acc.account_id not in skip_ids:
-                    o_wb = paths.account_workbook(other_acc.relative_folder, tx.year)
-                    if o_wb.exists():
-                        cycle_provision_workbooks.append(o_wb)
-
-        planned_html_path: Optional[Path] = (
-            html_proof_path(ev_dir, tx) if source_evidence_files else None
-        )
-        planned_primary_json = transaction_json_path(ev_dir, tx)
-        planned_cp_json = (
-            transaction_json_path(cp_ev_dir, counterparty_tx)
-            if (counterparty_tx is not None and cp_ev_dir is not None)
-            else None
-        )
-        appr_path = approval_file_path(paths, commit_approval_id)
-
-        session = TemporaryRollbackSession(paths, tx.transaction_id, tx.account_id)
-        session.start(
-            extra_meta={
-                "account_id": tx.account_id,
-                "counterparty_account_id": counterparty_tx.account_id if counterparty_tx else None,
-                "year": tx.year,
-                "affected_master_years": sorted(affected_master_years),
-                "income_cycle": tx.income_cycle,
-                "commit_approval_id": commit_approval_id,
-                "raw_files_rel": [paths.to_relative_posix(p) for _, p in source_evidence_files],
-            }
+        (
+            session,
+            affected_master_years,
+            planned_html_path,
+            cycle_provision_workbooks,
+            settlement_snapshot_paths,
+            planned_primary_json,
+            planned_cp_json,
+            appr_path,
+        ) = _plan_and_start_commit_session(
+            paths,
+            registry,
+            tx,
+            counterparty_tx=counterparty_tx,
+            settlement_targets=settlement_targets,
+            start_new_income_cycle=start_new_income_cycle,
+            source_evidence_files=source_evidence_files,
+            commit_approval_id=commit_approval_id,
+            wb_path=wb_path,
+            ev_dir=ev_dir,
+            cp_wb_path=cp_wb_path,
+            cp_ev_dir=cp_ev_dir,
+            pre_scan=pre_scan,
         )
 
         try:
@@ -1349,6 +1389,7 @@ def commit_transaction(
                         m_year,
                         regenerate_json_from_excel=False,
                         active_session=session,
+                        _pre_scan=pre_scan,
                     )
                     synced_master_years[m_year] = m_res
                     verified_lo_shas.add((paths.master_workbook(m_year).resolve(), m_res["master_sha256"]))
@@ -1401,6 +1442,7 @@ def commit_transaction(
                 tx.transaction_id,
                 check_master=sync_master,
                 _skip_libreoffice_shas=verified_lo_shas,
+                _unchanged_scan=pre_scan,
             )
             if not final_verify["ok"]:
                 raise RuntimeError(

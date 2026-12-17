@@ -41,7 +41,11 @@ from .excel_engine import (
     verify_workbook_block_formula_semantics,
     workbook_has_content_or_formulas,
 )
-from .formula_eval import WorkbookFormulaEvaluator, validate_workbook_formulas
+from .formula_eval import (
+    FormulaValidationResult,
+    WorkbookFormulaEvaluator,
+    validate_workbook_formulas,
+)
 from .html_proof import sha256_file, verify_html_proof
 from .json_records import (
     compare_excel_vs_json,
@@ -52,7 +56,12 @@ from .locking import ConcurrencyLockError, ExecutionLock
 from .models import AccountRecord, TransactionRecord
 from .money import quantize_money
 from .numbering import normalize_tx_id, parse_canonical_tx_number, tx_ids_equivalent
-from .paths import ProjectPaths, atomic_write_json, iter_account_workbooks
+from .paths import (
+    ProjectPaths,
+    atomic_write_json,
+    format_unreadable_wb_error,
+    iter_account_workbooks,
+)
 from .registry import AccountRegistry, CanonicalIntegrityError
 from .transfers import validate_and_consolidate_same_id_legs
 
@@ -131,6 +140,7 @@ class TemporaryRollbackSession:
         self.html_proof_rel_path: Optional[str] = None
         self.stage: str = "DISCOVERED"
         self.operation_type: str = "transaction_commit"
+        self._meta: Dict[str, Any] = {}
 
     def start(self, extra_meta: Optional[Dict[str, Any]] = None) -> None:
         self.paths.temporary_dir.mkdir(parents=True, exist_ok=True)
@@ -201,14 +211,9 @@ class TemporaryRollbackSession:
         self._write_checkpoint(extra_meta=extra_meta)
 
     def _write_checkpoint(self, extra_meta: Optional[Dict[str, Any]] = None) -> None:
-        existing: Dict[str, Any] = {}
-        if self.checkpoint_path.exists():
-            try:
-                existing = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
-            except Exception:
-                existing = {}
-        data = {
-            **existing,
+        if extra_meta:
+            self._meta.update(extra_meta)
+        data: Dict[str, Any] = {
             "operation_type": self.operation_type,
             "session_id": self.session_id,
             "transaction_id": self.tx_id,
@@ -223,8 +228,8 @@ class TemporaryRollbackSession:
             "html_proof_rel_path": self.html_proof_rel_path,
             "deleted_raw_files": self.deleted_raw_files,
         }
-        if extra_meta:
-            data["meta"] = {**(existing.get("meta") or {}), **extra_meta}
+        if self._meta:
+            data["meta"] = dict(self._meta)
         atomic_write_json(self.checkpoint_path, data)
 
     def rollback(
@@ -504,32 +509,127 @@ def rollback_from_checkpoint(
 
 
 def scan_canonical_workbooks(
-    paths: ProjectPaths, registry: AccountRegistry
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    *,
+    validate_semantics_for_year: Optional[int] = None,
+    unchanged_scan: Optional[Dict[str, Any]] = None,
+    verify_tx_id: Optional[str] = None,
+    skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
 ) -> Dict[str, Any]:
     """Single-pass read-only scan of ALL canonical account workbooks across all accounts and years.
 
-    Shared across preview, commit pre-checks, obligations, duplicate checks, and verification so
-    one operation parses every canonical workbook at most ONCE.
+    Shared across preview, commit pre-checks, obligations, duplicate checks, Master sync, and
+    verification so one locked operation parses each unchanged canonical workbook at most ONCE.
+    When `unchanged_scan` is supplied, workbooks whose disk SHA-256 still matches (and which do
+    not hold `verify_tx_id`) are reused without re-opening. When `verify_tx_id` is supplied, any
+    workbook containing that ID runs full formula/semantic/hyperlink verification in the same open.
     """
     accounts = registry.list_accounts(include_closed=True)
     workbooks: List[Dict[str, Any]] = []
+    wb_by_path: Dict[Path, Dict[str, Any]] = {}
     by_account: Dict[str, List[Dict[str, Any]]] = {}
     occurrences: List[Dict[str, Any]] = []
+    occurrences_by_wb: Dict[Path, List[Dict[str, Any]]] = {}
+    wb_shas: Dict[Path, str] = {}
+    empty_wb_shas: Dict[Path, str] = {}
+    latest_balances: Dict[Path, Dict[str, Any]] = {}
+    wb_verified: Dict[Path, Dict[str, Any]] = {}
     unreadable_errors: List[str] = []
     formula_errors: List[str] = []
+
+    unch_shas = (unchanged_scan or {}).get("wb_shas") or {}
+    unch_empty = (unchanged_scan or {}).get("empty_wb_shas") or {}
+    unch_by_path = (unchanged_scan or {}).get("wb_by_path") or {}
+    unch_occs = (unchanged_scan or {}).get("occurrences_by_wb") or {}
+    unch_lbs = (unchanged_scan or {}).get("latest_balances") or {}
 
     for acc, year_num, y_dir, wb_path in iter_account_workbooks(paths, accounts):
         ev_dir = y_dir / "Transaction Evidence"
         wb_rel = paths.to_relative_posix(wb_path)
+        wb_key = wb_path.resolve()
+        sem_res: Optional[Dict[str, Any]] = None
         try:
-            txs, formula_res = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+            wb_sha = sha256_file(wb_path)
         except Exception as exc:
-            unreadable_errors.append(
-                f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                f"{type(exc).__name__}: {exc}"
-            )
+            unreadable_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
             continue
+
+        reused_entry: Optional[Dict[str, Any]] = None
+        if wb_key in unch_shas and wb_sha == unch_shas[wb_key]:
+            if wb_key in unch_empty:
+                reused_entry = unch_by_path.get(wb_key)
+                empty_wb_shas[wb_key] = wb_sha
+            else:
+                cand = unch_by_path.get(wb_key)
+                if cand is not None and (
+                    verify_tx_id is None
+                    or not any(normalize_tx_id(t.transaction_id) == verify_tx_id for t in cand["txs"])
+                ):
+                    reused_entry = cand
+
+        if reused_entry is not None:
+            txs = reused_entry["txs"]
+            formula_res = reused_entry["formula_res"]
+            sem_res = reused_entry.get("sem_res")
+            if wb_key in unch_lbs:
+                latest_balances[wb_key] = unch_lbs[wb_key]
+            wb_occs = unch_occs.get(wb_key, [])
+        else:
+            try:
+                has_content = workbook_has_content_or_formulas(wb_path)
+                if not has_content:
+                    txs = []
+                    formula_res = FormulaValidationResult(ok=True, formula_count=0)
+                    empty_wb_shas[wb_key] = wb_sha
+                else:
+                    wb = openpyxl.load_workbook(wb_path, data_only=False)
+                    try:
+                        ev = WorkbookFormulaEvaluator(wb)
+                        formula_res = ev.evaluate_all()
+                        preloaded = (wb, ev, formula_res)
+                        lb_info: Dict[str, Any] = {}
+                        txs, _ = parse_canonical_workbook(
+                            wb_path,
+                            acc,
+                            project_root=paths.root,
+                            _preloaded=preloaded,
+                            out_latest_balances=lb_info,
+                        )
+                        latest_balances[wb_key] = lb_info
+                        if validate_semantics_for_year == year_num:
+                            sem_res = verify_workbook_block_formula_semantics(
+                                wb_path, is_master=False, _preloaded=preloaded
+                            )
+                        if verify_tx_id is not None and any(
+                            normalize_tx_id(t.transaction_id) == verify_tx_id for t in txs
+                        ):
+                            skip_lo = bool(
+                                skip_libreoffice_shas and (wb_key, wb_sha) in skip_libreoffice_shas
+                            )
+                            wb_verified[wb_key] = {
+                                "eval_res": formula_res,
+                                "formula_res": validate_workbook_formulas(
+                                    wb_path,
+                                    use_libreoffice_if_available=not skip_lo,
+                                    pre_evaluated=formula_res,
+                                ),
+                                "sem_res": sem_res
+                                if sem_res is not None
+                                else verify_workbook_block_formula_semantics(
+                                    wb_path, is_master=False, _preloaded=preloaded
+                                ),
+                                "proof_links": collect_workbook_proof_hyperlinks(wb),
+                                "txs": txs,
+                            }
+                    finally:
+                        wb.close()
+            except Exception as exc:
+                unreadable_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
+                continue
+            wb_occs = [tx_record_to_canonical_occurrence(tx, acc, year_num, wb_rel) for tx in txs]
+
+        wb_shas[wb_key] = wb_sha
         if not formula_res.ok:
             formula_errors.append(
                 f"Formula error(s) in canonical workbook '{wb_rel}' "
@@ -543,17 +643,26 @@ def scan_canonical_workbooks(
             "evidence_dir": ev_dir,
             "txs": txs,
             "formula_res": formula_res,
+            "sem_res": sem_res,
+            "wb_sha": wb_sha,
         }
         workbooks.append(entry)
+        wb_by_path[wb_key] = entry
         by_account.setdefault(acc.account_id, []).append(entry)
-        for tx in txs:
-            occurrences.append(tx_record_to_canonical_occurrence(tx, acc, year_num, wb_rel))
+        occurrences_by_wb[wb_key] = wb_occs
+        occurrences.extend(wb_occs)
 
     return {
         "accounts": accounts,
         "workbooks": workbooks,
+        "wb_by_path": wb_by_path,
         "by_account": by_account,
         "occurrences": occurrences,
+        "occurrences_by_wb": occurrences_by_wb,
+        "wb_shas": wb_shas,
+        "empty_wb_shas": empty_wb_shas,
+        "latest_balances": latest_balances,
+        "wb_verified": wb_verified,
         "errors": unreadable_errors,
         "formula_errors": formula_errors,
     }
@@ -613,139 +722,73 @@ def _compare_expected_vs_master_record(
 ) -> List[str]:
     """Compare expected canonical consolidation against actual Master workbook block record."""
     diffs: List[str] = []
-    if sanitize_sheet_title(expected.income_cycle) != master_rec["sheet_name"]:
-        diffs.append(
-            f"Master sheet mismatch: expected '{sanitize_sheet_title(expected.income_cycle)}', "
-            f"found '{master_rec['sheet_name']}'."
-        )
-    if expected.account_display_name != master_rec["account_display_name"]:
-        diffs.append(
-            f"Master account_display mismatch: expected '{expected.account_display_name}', "
-            f"found '{master_rec['account_display_name']}'."
-        )
-    if expected.currency.upper() != (master_rec["currency"] or "").upper():
-        diffs.append(
-            f"Master currency mismatch: expected '{expected.currency}', found '{master_rec['currency']}'."
-        )
-    if expected.flow_direction != master_rec["flow_direction"]:
-        diffs.append(
-            f"Master flow_direction mismatch: expected '{expected.flow_direction}', "
-            f"found '{master_rec['flow_direction']}'."
-        )
-    if expected.local_date.isoformat() != master_rec["local_date"]:
-        diffs.append(
-            f"Master date mismatch: expected '{expected.local_date.isoformat()}', found '{master_rec['local_date']}'."
-        )
+    exp_bal_after = f"{quantize_money(expected.balance_after):.2f}"
+    header_checks = [
+        ("sheet", sanitize_sheet_title(expected.income_cycle), master_rec["sheet_name"]),
+        ("account_display", expected.account_display_name, master_rec["account_display_name"]),
+        ("currency", expected.currency.upper(), (master_rec["currency"] or "").upper()),
+        ("flow_direction", expected.flow_direction, master_rec["flow_direction"]),
+        ("date", expected.local_date.isoformat(), master_rec["local_date"]),
+        ("country", expected.country, master_rec["country"]),
+        ("verified_total", f"{quantize_money(expected.verified_total):.2f}", master_rec["verified_total"]),
+        ("balance_before", f"{quantize_money(expected.balance_before):.2f}", master_rec["balance_before"]),
+        ("balance_after", exp_bal_after, master_rec["balance_after"]),
+        ("total_row_balance", exp_bal_after, master_rec["total_row_balance"]),
+        ("proof hyperlink", expected.html_proof_relative_path or None, master_rec["html_proof_relative_path"] or None),
+    ]
+    for label, exp_v, got_v in header_checks:
+        if exp_v != got_v:
+            diffs.append(f"Master {label} mismatch: expected {exp_v!r}, found {got_v!r}.")
     if expected.local_time.strftime("%H:%M") != (master_rec["local_time"] or "")[:5]:
         diffs.append(
             f"Master time mismatch: expected '{expected.local_time.strftime('%H:%M:%S')}', found '{master_rec['local_time']}'."
         )
-    if expected.country != master_rec["country"]:
-        diffs.append(
-            f"Master country mismatch: expected '{expected.country}', found '{master_rec['country']}'."
-        )
-    if expected.primary_category != master_rec["primary_category"] or expected.primary_subcategory != master_rec["primary_subcategory"]:
+    if (expected.primary_category, expected.primary_subcategory) != (
+        master_rec["primary_category"],
+        master_rec["primary_subcategory"],
+    ):
         diffs.append(
             f"Master category mismatch: expected ({expected.primary_category}/{expected.primary_subcategory}), "
             f"found ({master_rec['primary_category']}/{master_rec['primary_subcategory']})."
         )
-    if f"{quantize_money(expected.verified_total):.2f}" != master_rec["verified_total"]:
-        diffs.append(
-            f"Master verified_total mismatch: expected {quantize_money(expected.verified_total):.2f}, "
-            f"found {master_rec['verified_total']}."
-        )
-    if f"{quantize_money(expected.balance_before):.2f}" != master_rec["balance_before"]:
-        diffs.append(
-            f"Master balance_before mismatch: expected {quantize_money(expected.balance_before):.2f}, "
-            f"found {master_rec['balance_before']}."
-        )
-    if f"{quantize_money(expected.balance_after):.2f}" != master_rec["balance_after"]:
-        diffs.append(
-            f"Master balance_after mismatch: expected {quantize_money(expected.balance_after):.2f}, "
-            f"found {master_rec['balance_after']}."
-        )
-    if master_rec["total_row_balance"] != f"{quantize_money(expected.balance_after):.2f}":
-        diffs.append(
-            f"Master total_row_balance ({master_rec['total_row_balance']}) != "
-            f"expected balance_after ({quantize_money(expected.balance_after):.2f})."
-        )
-    if (expected.html_proof_relative_path or None) != (master_rec["html_proof_relative_path"] or None):
-        diffs.append(
-            f"Master proof hyperlink mismatch: expected '{expected.html_proof_relative_path}', "
-            f"found '{master_rec['html_proof_relative_path']}'."
-        )
 
-    # Compare every item in Master
     m_items = master_rec.get("items") or []
     if len(expected.items) != len(m_items):
         diffs.append(f"Master item count mismatch: expected {len(expected.items)}, found {len(m_items)}.")
     else:
         for ei, mi in zip(expected.items, m_items):
-            if ei.item_id != mi["item_id"]:
-                diffs.append(f"Master item_id mismatch: expected {ei.item_id}, found {mi['item_id']}.")
-            if ei.description != mi["description"]:
-                diffs.append(
-                    f"Master item {ei.item_id} description mismatch: expected {ei.description!r}, found {mi['description']!r}."
-                )
-            if ei.category != mi["category"] or ei.subcategory != mi["subcategory"]:
-                diffs.append(
-                    f"Master item {ei.item_id} category mismatch: expected ({ei.category}/{ei.subcategory}), "
-                    f"found ({mi['category']}/{mi['subcategory']})."
-                )
-            if f"{quantize_money(ei.final_price):.2f}" != mi["final_price"]:
-                diffs.append(
-                    f"Master item {ei.item_id} final_price mismatch: expected {quantize_money(ei.final_price):.2f}, "
-                    f"found {mi['final_price']}."
-                )
-            exp_pre = f"{quantize_money(ei.pre_tax_price):.2f}" if ei.pre_tax_price is not None else None
-            if exp_pre != mi["pre_tax_price"]:
-                diffs.append(
-                    f"Master item {ei.item_id} pre_tax_price mismatch: expected {exp_pre}, found {mi['pre_tax_price']}."
-                )
-            exp_tax = f"{quantize_money(ei.tax_amount):.2f}" if ei.tax_amount is not None else None
-            if exp_tax != mi["tax_amount"]:
-                diffs.append(
-                    f"Master item {ei.item_id} tax_amount mismatch: expected {exp_tax}, found {mi['tax_amount']}."
-                )
-            if ei.running_balance is not None and f"{quantize_money(ei.running_balance):.2f}" != mi["running_balance"]:
-                diffs.append(
-                    f"Master item {ei.item_id} running_balance mismatch: "
-                    f"expected {quantize_money(ei.running_balance):.2f}, found {mi['running_balance']}."
-                )
+            item_checks = [
+                ("item_id", ei.item_id, mi["item_id"]),
+                ("description", ei.description, mi["description"]),
+                ("category", (ei.category, ei.subcategory), (mi["category"], mi["subcategory"])),
+                ("final_price", f"{quantize_money(ei.final_price):.2f}", mi["final_price"]),
+                ("pre_tax_price", f"{quantize_money(ei.pre_tax_price):.2f}" if ei.pre_tax_price is not None else None, mi["pre_tax_price"]),
+                ("tax_amount", f"{quantize_money(ei.tax_amount):.2f}" if ei.tax_amount is not None else None, mi["tax_amount"]),
+            ]
+            if ei.running_balance is not None:
+                item_checks.append(("running_balance", f"{quantize_money(ei.running_balance):.2f}", mi["running_balance"]))
+            for label, exp_v, got_v in item_checks:
+                if exp_v != got_v:
+                    diffs.append(f"Master item {ei.item_id} {label} mismatch: expected {exp_v!r}, found {got_v!r}.")
 
-    # Compare every obligation & settlement in Master
     m_obs = master_rec.get("obligations") or []
     if len(expected.obligations) != len(m_obs):
         diffs.append(f"Master obligations count mismatch: expected {len(expected.obligations)}, found {len(m_obs)}.")
     else:
         for eo, mo in zip(expected.obligations, m_obs):
             eo.refresh_status()
-            if eo.obligation_id != mo["obligation_id"]:
-                diffs.append(f"Master obligation_id mismatch: expected {eo.obligation_id}, found {mo['obligation_id']}.")
-            if eo.status != mo["status"]:
-                diffs.append(f"Master obligation {eo.obligation_id} status mismatch: expected {eo.status}, found {mo['status']}.")
-            if f"{quantize_money(eo.original_amount):.2f}" != mo["original_amount"]:
-                diffs.append(f"Master obligation {eo.obligation_id} original_amount mismatch.")
-            if f"{quantize_money(eo.settled_amount):.2f}" != mo["settled_amount"]:
-                diffs.append(
-                    f"Master obligation {eo.obligation_id} settled_amount mismatch: "
-                    f"expected {quantize_money(eo.settled_amount):.2f}, found {mo['settled_amount']}."
-                )
-            if f"{quantize_money(eo.forfeited_amount):.2f}" != mo.get("forfeited_amount", "0.00"):
-                diffs.append(
-                    f"Master obligation {eo.obligation_id} forfeited_amount mismatch: "
-                    f"expected {quantize_money(eo.forfeited_amount):.2f}, found {mo.get('forfeited_amount', '0.00')}."
-                )
-            if f"{quantize_money(eo.written_off_amount):.2f}" != mo.get("written_off_amount", "0.00"):
-                diffs.append(
-                    f"Master obligation {eo.obligation_id} written_off_amount mismatch: "
-                    f"expected {quantize_money(eo.written_off_amount):.2f}, found {mo.get('written_off_amount', '0.00')}."
-                )
-            if f"{quantize_money(eo.remaining_amount):.2f}" != mo["remaining_amount"]:
-                diffs.append(
-                    f"Master obligation {eo.obligation_id} remaining_amount mismatch: "
-                    f"expected {quantize_money(eo.remaining_amount):.2f}, found {mo['remaining_amount']}."
-                )
+            ob_checks = [
+                ("obligation_id", eo.obligation_id, mo["obligation_id"]),
+                ("status", eo.status, mo["status"]),
+                ("original_amount", f"{quantize_money(eo.original_amount):.2f}", mo["original_amount"]),
+                ("settled_amount", f"{quantize_money(eo.settled_amount):.2f}", mo["settled_amount"]),
+                ("forfeited_amount", f"{quantize_money(eo.forfeited_amount):.2f}", mo.get("forfeited_amount", "0.00")),
+                ("written_off_amount", f"{quantize_money(eo.written_off_amount):.2f}", mo.get("written_off_amount", "0.00")),
+                ("remaining_amount", f"{quantize_money(eo.remaining_amount):.2f}", mo["remaining_amount"]),
+            ]
+            for label, exp_v, got_v in ob_checks:
+                if exp_v != got_v:
+                    diffs.append(f"Master obligation {eo.obligation_id} {label} mismatch: expected {exp_v!r}, found {got_v!r}.")
 
     return diffs
 
@@ -842,6 +885,7 @@ def verify_transaction_integrity(
     *,
     _preloaded_context: Optional[Dict[str, Any]] = None,
     _skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
+    _unchanged_scan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Complete read-only record-level verification anchored to canonical Excel (Audit Round 2 Section 7)."""
     errors: List[str] = []
@@ -854,9 +898,32 @@ def verify_transaction_integrity(
         wb_verified_map = _preloaded_context["wb_verified"]
         master_verified_map = _preloaded_context["master_verified"]
     else:
-        all_txs, scan_errors = scan_all_committed_transactions_detailed(paths, registry)
-        accounts_by_id = {a.account_id: a for a in registry.list_accounts(include_closed=True)}
-        wb_verified_map = {}
+        scan = scan_canonical_workbooks(
+            paths,
+            registry,
+            unchanged_scan=_unchanged_scan,
+            verify_tx_id=norm_id,
+            skip_libreoffice_shas=_skip_libreoffice_shas,
+        )
+        accounts_by_id = {a.account_id: a for a in scan["accounts"]}
+        scan_errors = list(scan["errors"]) + list(scan["formula_errors"])
+        wb_verified_map = scan["wb_verified"]
+        all_txs: Dict[str, List[Dict[str, Any]]] = {}
+        for wb_entry in scan["workbooks"]:
+            matching = [t for t in wb_entry["txs"] if normalize_tx_id(t.transaction_id) == norm_id]
+            if not matching:
+                continue
+            json_idx = index_transaction_jsons_in_dir(wb_entry["evidence_dir"])
+            for tx in matching:
+                all_txs.setdefault(norm_id, []).append(
+                    {
+                        "tx": tx,
+                        "account": wb_entry["account"],
+                        "year": wb_entry["year"],
+                        "json_path": json_idx.get(tx.transaction_id),
+                        "workbook_path": wb_entry["workbook_path"],
+                    }
+                )
         master_verified_map = {}
 
     if scan_errors:
@@ -1108,11 +1175,7 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
         try:
             has_content = workbook_has_content_or_formulas(wb_path)
         except Exception as exc:
-            err_msg = (
-                f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                f"{type(exc).__name__}: {exc}"
-            )
+            err_msg = format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc)
             workbook_errors.append(err_msg)
             scan_errors.append(err_msg)
             all_ok = False
@@ -1125,11 +1188,7 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
                 wb_path, account=acc, project_root=paths.root, parse_txs=True
             )
         except Exception as exc:
-            err_msg = (
-                f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                f"{type(exc).__name__}: {exc}"
-            )
+            err_msg = format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc)
             workbook_errors.append(err_msg)
             scan_errors.append(err_msg)
             all_ok = False

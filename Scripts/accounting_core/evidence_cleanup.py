@@ -49,6 +49,7 @@ from .paths import (
 from .recovery import (
     TemporaryRollbackSession,
     assert_no_unresolved_recovery_state,
+    scan_canonical_workbooks,
     verify_transaction_integrity,
 )
 from .registry import AccountRegistry, CanonicalIntegrityError
@@ -125,20 +126,13 @@ def discover_retained_raw_evidence_detailed(
     instead of silently skipping them.
     """
     committed_by_hash: Dict[str, Dict[str, Any]] = {}
-    errors: List[str] = []
-    accounts = registry.list_accounts(include_closed=True)
-    for acc, year_num, y_dir, wb_path in iter_account_workbooks(paths, accounts):
-        wb_rel = paths.to_relative_posix(wb_path)
-        try:
-            txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
-        except Exception as exc:
-            errors.append(
-                f"Unreadable/corrupted canonical workbook '{wb_rel}' "
-                f"({acc.account_id} {acc.display_name}, year {y_dir.name}): "
-                f"{type(exc).__name__}: {exc}"
-            )
-            continue
-        for tx in txs:
+    scan = scan_canonical_workbooks(paths, registry)
+    accounts = scan["accounts"]
+    errors: List[str] = list(scan["errors"])
+    for wb_entry in scan["workbooks"]:
+        acc = wb_entry["account"]
+        year_num = wb_entry["year"]
+        for tx in wb_entry["txs"]:
             if not tx.html_proof_relative_path:
                 continue
             hp = paths.resolve_relative(tx.html_proof_relative_path)

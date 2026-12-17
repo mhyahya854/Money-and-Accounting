@@ -109,6 +109,17 @@ def iter_account_workbooks(
                 yield acc, int(y_dir.name), y_dir, wb_path
 
 
+def format_unreadable_wb_error(
+    wb_rel: str, acc: Any, year_label: Any, exc: Exception
+) -> str:
+    """Format canonical unreadable/corrupted workbook error message consistently."""
+    return (
+        f"Unreadable/corrupted canonical workbook '{wb_rel}' "
+        f"({acc.account_id} {acc.display_name}, year {year_label}): "
+        f"{type(exc).__name__}: {exc}"
+    )
+
+
 @dataclass(frozen=True)
 class ProjectPaths:
     """All resolved paths anchored strictly to a project root directory."""
