@@ -3651,6 +3651,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 horizon_cycles=args.horizon_cycles,
                 delayed_income_days=args.delayed_income_days,
                 interval=args.interval,
+                forecast_days_override=args.forecast_days,
             )
             if args.export_dir:
                 out_dir = paths.resolve_relative(args.export_dir)
@@ -3672,7 +3673,13 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 ),
             }
         if feat == "spending-forecast":
-            return {"ok": True, **forecast_spending(ds, currency=args.currency, target_cycle=args.income_cycle)}
+            sf_res = forecast_spending(
+                ds,
+                currency=args.currency,
+                target_cycle=args.income_cycle,
+                forecast_days_override=args.forecast_days,
+            )
+            return {"ok": sf_res.get("status") != "target_cycle_not_found", **sf_res}
         if feat == "subscriptions":
             return {"ok": True, **analyze_subscriptions(ds, currency=args.currency, account_id=args.account_id)}
         if feat == "inflation":
@@ -3805,6 +3812,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--country", default=None, help="Optional verified physical country filter.")
     p.add_argument("--as-of-date", default=None, help="Optional ISO YYYY-MM-DD as-of date for reports/aging.")
+    p.add_argument("--forecast-days", type=int, default=None, help="Optional explicit income-cycle duration override in days for Spending Forecasts.")
     p.add_argument("--horizon-cycles", type=int, default=6, help="Projection horizon in income cycles.")
     p.add_argument("--delayed-income-days", type=int, default=0, help="What-if delayed income days for runway stress test.")
     p.add_argument("--export-dir", default=None, help="Optional project-relative directory to export JSON/HTML/XLSX intelligence reports.")

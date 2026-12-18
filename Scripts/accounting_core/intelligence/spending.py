@@ -7,16 +7,35 @@ and separates actual expenditure from predicted expenditure.
 
 from __future__ import annotations
 
+from bisect import bisect_right
+import calendar
 from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..money import allocate_proportional, money_str
+from .actual_forecast_primitives import (
+    DEFAULT_POSTED_LOOKBACK_DAYS,
+    MAX_SCHEDULE_OCCURRENCES,
+    ForecastDateContext,
+    ForecastScheduleOccurrence,
+    PostedScheduleTransaction,
+    RecurConfig,
+    ScheduleSpec,
+    build_forecast_date_context,
+    build_future_schedule_occurrences,
+    get_schedule_dates,
+    index_posted_schedule_transactions,
+    index_schedule_occurrences,
+    is_schedule_occurrence_posted,
+)
 from .dataset import (
     D_ZERO,
+    REFUND_TRANSACTION_TYPES,
     IntelligenceDataset,
     TxEntry,
+    classify_tx_spending,
     infer_income_cycles,
     median_decimal,
     normalize_key,
@@ -36,6 +55,7 @@ from .fava_primitives import (
     dateranges,
     get_interval,
     join_category_path,
+    slice_entry_dates,
 )
 
 
@@ -813,6 +833,767 @@ def analyze_spending(
     }
 
 
+MAX_FORECAST_HORIZON_DAYS = 3_660  # ~10 years; prevents runaway forecast workloads on extreme overrides
+_CADENCE_MONTH_STEPS: Dict[str, Tuple[str, int]] = {
+    "monthly": ("monthly", 1),
+    "quarterly": ("monthly", 3),
+    "semiannual": ("monthly", 6),
+    "annual": ("yearly", 1),
+}
+_COMPLETED_COMMITMENT_STATUSES = frozenset({"paid", "completed", "cancelled", "canceled", "settled"})
+
+
+def _parse_optional_money(value: Any) -> Optional[Decimal]:
+    """Parse an optional monetary amount, preserving genuine zero while treating None/blank as missing."""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return q2(value)
+
+
+def _resolve_personal_amount(item: Dict[str, Any]) -> Optional[Decimal]:
+    """Resolve owner's personal share from a config schedule/commitment, preserving genuine zero."""
+    raw_personal = _parse_optional_money(item.get("personal_amount"))
+    if raw_personal is not None:
+        return raw_personal
+    raw_gross = _parse_optional_money(item.get("amount"))
+    if raw_gross is None:
+        return None
+    reimb = _parse_optional_money(item.get("reimbursable_amount") or item.get("friend_share")) or D_ZERO
+    return max(D_ZERO, q2(raw_gross - reimb))
+
+
+def _serialize_schedule_occurrence(occ: ForecastScheduleOccurrence) -> Dict[str, Any]:
+    return {
+        "schedule_id": occ.schedule_id,
+        "service": occ.schedule_name,
+        "expected_date": occ.occurrence_date.isoformat(),
+        "amount": money_str(occ.amount),
+        "cadence": occ.cadence,
+        "rule_kind": occ.rule_kind,
+        "source": occ.source,
+    }
+
+
+def _parse_optional_iso_date(value: Any) -> Optional[date]:
+    if value is None:
+        return None
+    if isinstance(value, date):
+        return value
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _slice_dataset_as_of(dataset: IntelligenceDataset, cutoff: date) -> IntelligenceDataset:
+    """Create a fast read-only point-in-time view of `dataset` restricted strictly to `<= cutoff`."""
+    if cutoff >= dataset.as_of_date:
+        return dataset
+    end_excl = cutoff + ONE_DAY if cutoff < date.max else None
+    canon = list(slice_entry_dates(dataset.canonical_entries, None, end_excl))
+    hist = list(slice_entry_dates(dataset.historical_entries, None, end_excl))
+    canon_ids = {e.tx.transaction_id for e in canon}
+    refunds_by_orig: Dict[str, List[TxEntry]] = {}
+    unlinked_refunds: List[TxEntry] = []
+    for e in canon:
+        if e.tx.transaction_type in REFUND_TRANSACTION_TYPES:
+            linked = [rid for rid in e.tx.related_transaction_ids if rid in canon_ids and rid != e.tx.transaction_id]
+            if linked:
+                refunds_by_orig.setdefault(linked[0], []).append(e)
+            else:
+                unlinked_refunds.append(e)
+    return IntelligenceDataset(
+        project_root=dataset.project_root,
+        as_of_date=cutoff,
+        accounts=dataset.accounts,
+        accounts_by_id=dataset.accounts_by_id,
+        canonical_entries=canon,
+        historical_entries=hist,
+        account_balances=dataset.account_balances,
+        refunds_by_original_tx=refunds_by_orig,
+        unlinked_refunds=unlinked_refunds,
+        config=dataset.config,
+        travel_timeline=dataset.travel_timeline,
+        scan_errors=dataset.scan_errors,
+        future_excluded_count=dataset.future_excluded_count + (len(dataset.canonical_entries) - len(canon)),
+    )
+
+
+def _compute_seasonal_factor(
+    month_totals: Dict[Tuple[int, int], Decimal],
+    target_month: int,
+) -> Tuple[Decimal, Dict[str, Any]]:
+    """Compute conservative multi-year seasonal multiplier strictly from observed `month_totals`."""
+    same_month_vals = [v for (_yr, mo), v in month_totals.items() if mo == target_month and v > D_ZERO]
+    all_month_vals = [v for v in month_totals.values() if v > D_ZERO]
+    if len(same_month_vals) >= 2 and len(all_month_vals) >= 6:
+        sm_med = median_decimal(same_month_vals)
+        all_med = median_decimal(all_month_vals)
+        if sm_med and all_med and all_med > D_ZERO:
+            raw_ratio = (sm_med / all_med).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            factor = min(Decimal("1.4000"), max(Decimal("0.7000"), raw_ratio))
+            return factor, {
+                "applied": True,
+                "factor": str(factor),
+                "observations_in_month": len(same_month_vals),
+                "reason": f"Empirical median ratio across {len(same_month_vals)} years for month {target_month:02d}.",
+            }
+    return Decimal("1.0000"), {
+        "applied": False,
+        "factor": "1.0000",
+        "reason": "Insufficient multi-year observations for target calendar month (requires >= 2 years).",
+    }
+
+
+def _detect_confirmed_calendar_anchor(dates: Sequence[date], cadence: str) -> Optional[Tuple[str, int, int]]:
+    """Verify whether observed charge dates genuinely follow a consistent calendar anchor day.
+
+    Returns `(frequency, interval, anchor_day)` ONLY when all observed dates match the
+    exact calendar month/year step and day-of-month clamping (`min(anchor_day, last_dom)`).
+    Returns `None` for uncertain/drifting inferred cadences so calendar rules are never invented.
+    """
+    spec = _CADENCE_MONTH_STEPS.get(cadence)
+    if spec is None or len(dates) < 2:
+        return None
+    freq, interval = spec
+    expected_month_step = 12 if freq == "yearly" else interval
+
+    for idx in range(1, len(dates)):
+        m_diff = (dates[idx].year - dates[idx - 1].year) * 12 + (dates[idx].month - dates[idx - 1].month)
+        if m_diff <= 0 or m_diff % expected_month_step != 0:
+            return None
+
+    candidate_anchor = max(d.day for d in dates)
+    for d in dates:
+        last_dom = calendar.monthrange(d.year, d.month)[1]
+        if d.day != min(candidate_anchor, last_dom):
+            return None
+    return freq, interval, candidate_anchor
+
+
+def _build_cadence_recur_config(
+    cadence: str,
+    charge_dates: Sequence[date],
+    *,
+    cadence_days: Optional[int] = None,
+    observed_intervals: Sequence[int] = (),
+    fallback_anchor: Optional[date] = None,
+) -> Tuple[Optional[RecurConfig], str]:
+    """Resolve `(RecurConfig, rule_kind)` for a recurring series without inventing calendar rules.
+
+    Shared by both live forecast projection and out-of-sample backtesting so both paths
+    execute identical recurrence logic.
+    """
+    last_d = charge_dates[-1] if charge_dates else None
+    anchor_start = last_d or fallback_anchor
+    if cadence == "weekly":
+        return (RecurConfig("weekly", start=anchor_start, interval=1), "confirmed_calendar_rule") if anchor_start else (None, "unverified")
+    if cadence == "biweekly":
+        return (RecurConfig("weekly", start=anchor_start, interval=2), "confirmed_calendar_rule") if anchor_start else (None, "unverified")
+    if cadence == "daily":
+        return (RecurConfig("daily", start=anchor_start, interval=1), "confirmed_calendar_rule") if anchor_start else (None, "unverified")
+    if cadence in _CADENCE_MONTH_STEPS:
+        confirmed = _detect_confirmed_calendar_anchor(charge_dates, cadence)
+        if confirmed is not None:
+            freq, iv, anchor_day = confirmed
+            return RecurConfig(freq, start=charge_dates[0], interval=iv, day_of_month=anchor_day), "confirmed_calendar_rule"
+        obs_ivs = [int(x) for x in observed_intervals if int(x) > 0]
+        if obs_ivs:
+            med_iv = median_decimal([Decimal(x) for x in obs_ivs])
+            step_days = max(1, int(med_iv.quantize(Decimal("1"), rounding=ROUND_HALF_UP))) if med_iv else 0
+        else:
+            step_days = int(cadence_days or 0)
+        start_for_iv = fallback_anchor or last_d
+        if step_days > 0 and start_for_iv is not None:
+            return RecurConfig("daily", start=start_for_iv, interval=step_days), "inferred_interval_days"
+        return None, "unverified"
+    step_days = int(cadence_days or 0)
+    start_for_iv = fallback_anchor or last_d
+    if step_days > 0 and start_for_iv is not None:
+        return RecurConfig("daily", start=start_for_iv, interval=step_days), "inferred_interval_days"
+    return None, "unverified"
+
+
+def _variable_rate_scenarios(rates: Sequence[Decimal]) -> Tuple[Decimal, Decimal, Decimal]:
+    """Compute `(base, lower_scenario, higher_scenario)` daily variable spending rates."""
+    base = median_decimal(rates) or D_ZERO
+    if len(rates) >= 3:
+        q1 = percentile_decimal(rates, Decimal("25")) or base
+        q3 = percentile_decimal(rates, Decimal("75")) or base
+        return base, min(base, q1), max(base, q3)
+    return (
+        base,
+        (base * Decimal("0.85")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP),
+        (base * Decimal("1.15")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP),
+    )
+
+
+def _parse_configured_recur_config(raw: Any) -> Optional[RecurConfig]:
+    """Safely parse an optional owner-configured recurrence dict into a `RecurConfig`."""
+    if not isinstance(raw, dict):
+        return None
+    freq = str(raw.get("frequency") or "").strip().lower()
+    if freq == "quarterly":
+        freq, default_iv = "monthly", 3
+    elif freq == "semiannual":
+        freq, default_iv = "monthly", 6
+    elif freq == "biweekly":
+        freq, default_iv = "weekly", 2
+    elif freq == "annual":
+        freq, default_iv = "yearly", 1
+    else:
+        default_iv = 1
+
+    start_d = _parse_optional_iso_date(raw.get("start"))
+    if start_d is None:
+        return None
+    try:
+        raw_iv = raw.get("interval")
+        iv = int(raw_iv) if raw_iv not in (None, "") else default_iv
+        dom_raw = raw.get("day_of_month")
+        dom = int(dom_raw) if dom_raw not in (None, "") else None
+        end_mode = str(raw.get("end_mode") or "never").strip().lower()
+        end_d = _parse_optional_iso_date(raw.get("end_date"))
+        end_occ_raw = raw.get("end_occurrences")
+        end_occ = int(end_occ_raw) if end_occ_raw not in (None, "") else None
+        skip_wknd = bool(raw.get("skip_weekend", False))
+        wknd_mode = raw.get("weekend_solve_mode")
+        return RecurConfig(
+            frequency=freq,
+            start=start_d,
+            interval=iv,
+            day_of_month=dom,
+            end_mode=end_mode,
+            end_date=end_d,
+            end_occurrences=end_occ,
+            skip_weekend=skip_wknd,
+            weekend_solve_mode=str(wknd_mode).strip().lower() if wknd_mode else None,
+        )
+    except (ValueError, TypeError):
+        return None
+
+
+def _resolve_global_income_cycles(dataset: IntelligenceDataset) -> List[Dict[str, Any]]:
+    """Build verified chronological income cycles across all accounts with optional config boundaries."""
+    base_cycles = infer_income_cycles(dataset.canonical_entries)
+    if not base_cycles:
+        return []
+
+    cfg_by_name: Dict[str, Dict[str, Any]] = {}
+    for item in dataset.config.get("income_cycles") or []:
+        if isinstance(item, dict) and str(item.get("income_cycle") or "").strip():
+            cfg_by_name[str(item["income_cycle"]).strip().lower()] = item
+
+    any_regular_after_first = any(c["has_regular_allowance"] for c in base_cycles[1:])
+    enriched: List[Dict[str, Any]] = []
+    for idx, c in enumerate(base_cycles):
+        rec = dict(c)
+        cfg = cfg_by_name.get(c["income_cycle"].strip().lower())
+        cfg_start = _parse_optional_iso_date(cfg.get("start_date")) if cfg else None
+        cfg_end = _parse_optional_iso_date(cfg.get("end_date")) if cfg else None
+        if cfg_start is not None:
+            rec["start_date"] = min(cfg_start, rec["first_date"])
+        rec["confirmed_config_end_date"] = cfg_end
+        if cfg_end is not None and not rec["is_complete"]:
+            if cfg and cfg.get("is_complete") is True:
+                rec["is_complete"] = True
+                rec["end_date"] = max(rec["last_date"], cfg_end)
+                rec["observed_days"] = max(1, (rec["end_date"] - rec["start_date"]).days + 1)
+        if cfg and "is_partial" in cfg:
+            is_incomplete_first = bool(cfg["is_partial"])
+        else:
+            is_incomplete_first = (
+                idx == 0
+                and len(base_cycles) > 1
+                and not rec["has_regular_allowance"]
+                and any_regular_after_first
+            )
+        rec["is_incomplete_first_cycle"] = is_incomplete_first
+        enriched.append(rec)
+    return enriched
+
+
+def _build_recurring_schedules_for_currency(
+    ccy: str,
+    ccy_subs: Sequence[Dict[str, Any]],
+    tx_by_id: Dict[str, TxEntry],
+    configured_schedules: Sequence[Dict[str, Any]],
+    effective_as_of: date,
+) -> Tuple[List[ScheduleSpec], Dict[str, List[PostedScheduleTransaction]], Dict[str, int], set[str]]:
+    """Convert point-in-time subscriptions and optional configured schedules into `ScheduleSpec`s.
+
+    Returns `(schedules, posted_by_schedule_id, rule_counts, extra_recurring_tx_ids)`.
+    Preserves genuine zero personal costs without falling back to gross amounts, distinguishes
+    confirmed calendar rules from interval-inferred cadences, and builds Actual Budget style
+    posted-transaction indices by stable schedule identity.
+    """
+    schedules: List[ScheduleSpec] = []
+    posted_txs: List[PostedScheduleTransaction] = []
+    extra_recurring_tx_ids: set[str] = set()
+    configured_service_keys: set[str] = set()
+    rule_counts = {
+        "confirmed_calendar_schedules": 0,
+        "inferred_interval_schedules": 0,
+        "unverified_cadence_subscriptions": 0,
+    }
+
+    # 1. Owner-configured explicit recurring schedules (take precedence over inferred series for same service_key)
+    for idx, cfg in enumerate(configured_schedules):
+        if not isinstance(cfg, dict) or str(cfg.get("currency") or "").upper() != ccy:
+            continue
+        if cfg.get("completed") is True or str(cfg.get("status") or "").strip().lower() in _COMPLETED_COMMITMENT_STATUSES:
+            continue
+        added_d = _parse_optional_iso_date(cfg.get("confirmed_on") or cfg.get("added_date"))
+        if added_d is not None and added_d > effective_as_of:
+            continue
+
+        recur = _parse_configured_recur_config(cfg.get("recurrence") or cfg)
+        if recur is None:
+            continue
+
+        try:
+            amt = _resolve_personal_amount(cfg)
+            if amt is None:
+                continue
+        except Exception:
+            continue
+
+        try:
+            raw_lb = cfg.get("lookback_days", DEFAULT_POSTED_LOOKBACK_DAYS)
+            lb_days = max(0, min(30, int(raw_lb))) if raw_lb is not None else DEFAULT_POSTED_LOOKBACK_DAYS
+        except (TypeError, ValueError):
+            lb_days = DEFAULT_POSTED_LOOKBACK_DAYS
+
+        sid = str(cfg.get("schedule_id") or f"cfg:{ccy}:{idx + 1}").strip()
+        skey = normalize_key(cfg.get("service_key")) if cfg.get("service_key") else None
+        if skey:
+            configured_service_keys.add(skey)
+        for tid in cfg.get("posted_transaction_ids") or cfg.get("transaction_ids") or ():
+            tid_s = str(tid)
+            ent = tx_by_id.get(tid_s)
+            if ent is not None:
+                extra_recurring_tx_ids.add(tid_s)
+                posted_txs.append(
+                    PostedScheduleTransaction(
+                        schedule_id=sid,
+                        tx_date=ent.tx.local_date,
+                        transaction_id=tid_s,
+                        amount=q2(ent.tx.verified_total),
+                    )
+                )
+
+        if amt > D_ZERO:
+            schedules.append(
+                ScheduleSpec(
+                    schedule_id=sid,
+                    name=str(cfg.get("name") or cfg.get("service") or sid),
+                    currency=ccy,
+                    amount=amt,
+                    date_rule=recur,
+                    cadence=str(cfg.get("cadence") or recur.frequency),
+                    exact_date=bool(cfg.get("exact_date", False)),
+                    lookback_days=lb_days,
+                    service_key=skey,
+                    rule_kind="confirmed_calendar_rule",
+                    category=cfg.get("category"),
+                    source="configured_schedule",
+                )
+            )
+            rule_counts["confirmed_calendar_schedules"] += 1
+
+    # 2. Canonical detected subscriptions as of `effective_as_of`
+    for sub in ccy_subs:
+        skey = str(sub.get("service_key") or normalize_key(sub.get("service")) or "").strip()
+        if skey and skey in configured_service_keys:
+            continue
+        if sub.get("status") == "missing_expected_renewal":
+            continue
+
+        cadence = str(sub.get("cadence") or "unknown").strip().lower()
+        if cadence in ("unknown", "irregular"):
+            rule_counts["unverified_cadence_subscriptions"] += 1
+            continue
+
+        # Preserve genuine 0.00 personal cost; fall back to latest_amount ONLY when personal cost is genuinely missing
+        try:
+            raw_personal = _parse_optional_money(sub.get("personal_net_cost_per_cycle"))
+            if raw_personal is not None:
+                personal_amt = raw_personal
+            else:
+                raw_latest = _parse_optional_money(sub.get("latest_amount"))
+                personal_amt = raw_latest if raw_latest is not None else D_ZERO
+        except Exception:
+            continue
+
+        sid = f"sub:{ccy}:{skey or normalize_key(sub.get('service')) or 'unnamed'}"
+        charge_dates: List[date] = []
+        for tid in sub.get("transaction_ids") or ():
+            ent = tx_by_id.get(str(tid))
+            if ent is not None and ent.tx.local_date <= effective_as_of:
+                charge_dates.append(ent.tx.local_date)
+                posted_txs.append(
+                    PostedScheduleTransaction(
+                        schedule_id=sid,
+                        tx_date=ent.tx.local_date,
+                        transaction_id=ent.tx.transaction_id,
+                        amount=personal_amt,
+                    )
+                )
+        charge_dates.sort()
+        last_d = charge_dates[-1] if charge_dates else _parse_optional_iso_date(sub.get("last_charge_date"))
+        nxt_d = _parse_optional_iso_date(sub.get("expected_next_renewal_date"))
+
+        if personal_amt <= D_ZERO:
+            continue
+
+        cad_days_val = int(sub["cadence_days"]) if sub.get("cadence_days") else None
+        date_rule, rule_kind = _build_cadence_recur_config(
+            cadence,
+            charge_dates,
+            cadence_days=cad_days_val,
+            observed_intervals=sub.get("observed_intervals_days") or (),
+            fallback_anchor=nxt_d or last_d,
+        )
+        if date_rule is None:
+            rule_counts["unverified_cadence_subscriptions"] += 1
+            continue
+
+        if rule_kind == "confirmed_calendar_rule":
+            rule_counts["confirmed_calendar_schedules"] += 1
+        else:
+            rule_counts["inferred_interval_schedules"] += 1
+
+        schedules.append(
+            ScheduleSpec(
+                schedule_id=sid,
+                name=str(sub.get("service") or skey or sid),
+                currency=ccy,
+                amount=personal_amt,
+                date_rule=date_rule,
+                cadence=cadence,
+                exact_date=False,
+                lookback_days=DEFAULT_POSTED_LOOKBACK_DAYS,
+                service_key=skey or None,
+                rule_kind=rule_kind,
+                category=sub.get("category"),
+                source="subscription",
+            )
+        )
+
+    return schedules, index_posted_schedule_transactions(posted_txs), rule_counts, extra_recurring_tx_ids
+
+
+def _collect_commitments_for_window(
+    commitments: Sequence[Any],
+    *,
+    ccy: str,
+    window_start: Optional[date],
+    window_end: date,
+    effective_as_of: date,
+    canonical_tx_ids_as_of: set[str],
+    posted_by_schedule_id: Dict[str, List[PostedScheduleTransaction]],
+    schedules_by_id: Dict[str, ScheduleSpec],
+    schedule_id_by_service_key: Dict[str, str],
+    recurring_occurrences: List[ForecastScheduleOccurrence],
+) -> Tuple[List[Dict[str, Any]], Dict[date, Decimal], List[ForecastScheduleOccurrence], List[Dict[str, str]], List[Dict[str, str]]]:
+    """Collect deduplicated, unposted owner-confirmed future commitments inside `[window_start, window_end]`.
+
+    Resolves identity-based overlap with projected recurring occurrences (via `schedule_id` or
+    `service_key`, never fragile merchant-name guessing), preserves explicit zero personal cost,
+    and excludes reimbursable portions and already-paid commitments.
+    """
+    if window_start is None or window_end < window_start:
+        return [], {}, list(recurring_occurrences), [], []
+
+    kept_commitments: List[Dict[str, Any]] = []
+    commitments_by_date: Dict[date, Decimal] = defaultdict(lambda: D_ZERO)
+    skipped_commitments: List[Dict[str, str]] = []
+    seen_commitment_ids: set[str] = set()
+    seen_fingerprints: set[Tuple[str, date, str, Decimal]] = set()
+    confirmed_schedule_dates: List[Tuple[str, date]] = []
+
+    for idx, cm in enumerate(commitments):
+        if not isinstance(cm, dict) or str(cm.get("currency") or "").upper() != ccy:
+            continue
+        # Skip recurring entries handled via configured_schedules
+        if isinstance(cm.get("recurrence"), dict):
+            continue
+
+        cm_name = str(cm.get("name") or "Commitment").strip() or "Commitment"
+        cm_id = str(cm.get("commitment_id") or "").strip() or None
+        confirmed_on = _parse_optional_iso_date(cm.get("confirmed_on") or cm.get("added_date"))
+        if confirmed_on is not None and confirmed_on > effective_as_of:
+            continue
+
+        exp_d = _parse_optional_iso_date(cm.get("expected_date"))
+        if exp_d is None:
+            continue
+
+        # Parse personal share cleanly (preserving genuine zero and deducting reimbursable share)
+        try:
+            amt = _resolve_personal_amount(cm)
+            if amt is None:
+                continue
+        except Exception:
+            continue
+
+        if not (window_start <= exp_d <= window_end) or amt <= D_ZERO:
+            continue
+
+        # Check explicit completion / already-paid transaction identity
+        status_lo = str(cm.get("status") or "").strip().lower()
+        paid_tid = str(cm.get("paid_transaction_id") or cm.get("transaction_id") or "").strip()
+        if cm.get("completed") is True or status_lo in _COMPLETED_COMMITMENT_STATUSES:
+            skipped_commitments.append(
+                {"name": cm_name, "expected_date": exp_d.isoformat(), "reason": f"status_{status_lo or 'completed'}"}
+            )
+            continue
+        if paid_tid and paid_tid in canonical_tx_ids_as_of:
+            skipped_commitments.append(
+                {
+                    "name": cm_name,
+                    "expected_date": exp_d.isoformat(),
+                    "reason": f"already_paid_transaction_{paid_tid}",
+                }
+            )
+            continue
+
+        # Resolve optional explicit schedule identity
+        linked_sid = str(cm.get("schedule_id") or "").strip() or None
+        cm_skey = normalize_key(cm.get("service_key")) if cm.get("service_key") else None
+        if linked_sid is None and cm_skey:
+            linked_sid = schedule_id_by_service_key.get(cm_skey) or f"sub:{ccy}:{cm_skey}"
+
+        if linked_sid and linked_sid in posted_by_schedule_id:
+            sched_obj = schedules_by_id.get(linked_sid) or ScheduleSpec(
+                schedule_id=linked_sid,
+                name=cm_name,
+                currency=ccy,
+                amount=amt,
+                date_rule=exp_d,
+                cadence="one_time",
+                exact_date=False,
+                lookback_days=DEFAULT_POSTED_LOOKBACK_DAYS,
+            )
+            if is_schedule_occurrence_posted(sched_obj, exp_d, posted_by_schedule_id[linked_sid]):
+                skipped_commitments.append(
+                    {
+                        "name": cm_name,
+                        "expected_date": exp_d.isoformat(),
+                        "reason": f"schedule_already_posted_{linked_sid}",
+                    }
+                )
+                continue
+
+        # Deduplicate duplicate commitment entries by explicit commitment_id or exact tuple
+        fp = (ccy, exp_d, normalize_key(cm_name), amt)
+        if cm_id and cm_id in seen_commitment_ids:
+            skipped_commitments.append(
+                {"name": cm_name, "expected_date": exp_d.isoformat(), "reason": f"duplicate_commitment_id_{cm_id}"}
+            )
+            continue
+        if fp in seen_fingerprints:
+            skipped_commitments.append(
+                {"name": cm_name, "expected_date": exp_d.isoformat(), "reason": "duplicate_commitment_entry"}
+            )
+            continue
+        if cm_id:
+            seen_commitment_ids.add(cm_id)
+        seen_fingerprints.add(fp)
+
+        commitments_by_date[exp_d] += amt
+        kept_commitments.append(
+            {
+                "commitment_id": cm_id or f"cm_{ccy.lower()}_{idx + 1}",
+                "name": cm_name,
+                "expected_date": exp_d.isoformat(),
+                "amount": money_str(amt),
+                "category": cm.get("category"),
+                "schedule_id": linked_sid,
+            }
+        )
+        if linked_sid:
+            confirmed_schedule_dates.append((linked_sid, exp_d))
+
+    # Suppress recurring projections that collide by explicit schedule_id with an owner-confirmed commitment
+    filtered_recurring: List[ForecastScheduleOccurrence] = []
+    suppressed_recurring: List[Dict[str, str]] = []
+    for occ in recurring_occurrences:
+        overlaps = any(
+            sid == occ.schedule_id and abs((cm_d - occ.occurrence_date).days) <= DEFAULT_POSTED_LOOKBACK_DAYS
+            for sid, cm_d in confirmed_schedule_dates
+        )
+        if overlaps:
+            suppressed_recurring.append(
+                {
+                    "schedule_id": occ.schedule_id,
+                    "service": occ.schedule_name,
+                    "occurrence_date": occ.occurrence_date.isoformat(),
+                    "reason": "superseded_by_owner_confirmed_commitment",
+                }
+            )
+            continue
+        filtered_recurring.append(occ)
+
+    kept_commitments.sort(key=lambda c: (c["expected_date"], c["name"]))
+    return kept_commitments, commitments_by_date, filtered_recurring, skipped_commitments, suppressed_recurring
+
+
+def _run_out_of_sample_backtest(
+    completed_prior_full: Sequence[Dict[str, Any]],
+    *,
+    series_histories: Sequence[Tuple[str, Optional[int], int, List[date], List[Decimal]]],
+    cross_cycle_refund_events: Sequence[Tuple[date, str, Decimal, bool]],
+    monthly_totals_by_cycle: Dict[str, Dict[Tuple[int, int], Decimal]],
+) -> Dict[str, Any]:
+    """Expanding-window strictly out-of-sample evaluation of BOTH the actual forecast model
+    and the simple historical median baseline over `completed_prior_full`.
+
+    At step `idx`, predictions for cycle `completed_prior_full[idx]` strictly use ONLY data
+    available on or before `cutoff = cycle.start_date - 1 day` (zero future-cycle, future-refund,
+    future-subscription, or future-seasonal leakage).
+    """
+    comparisons: List[Dict[str, Any]] = []
+    model_abs_errors: List[Decimal] = []
+    model_pct_errors: List[Decimal] = []
+    base_abs_errors: List[Decimal] = []
+    base_pct_errors: List[Decimal] = []
+
+    running_month_totals: Dict[Tuple[int, int], Decimal] = defaultdict(lambda: D_ZERO)
+
+    for idx in range(len(completed_prior_full)):
+        cur_c = completed_prior_full[idx]
+        if idx == 0:
+            for ym, amt in monthly_totals_by_cycle.get(cur_c["income_cycle"], {}).items():
+                running_month_totals[ym] += amt
+            continue
+
+        cutoff = cur_c["start_date"] - ONE_DAY
+        prior_slice = completed_prior_full[:idx]
+
+        # Reconstruct prior cycles' exact totals as known at `cutoff` (adding back cross-cycle refund impact > cutoff)
+        refund_addback_tot: Dict[str, Decimal] = defaultdict(lambda: D_ZERO)
+        refund_addback_var: Dict[str, Decimal] = defaultdict(lambda: D_ZERO)
+        if cross_cycle_refund_events:
+            for ref_d, orig_cyc, ref_impact, is_rec in cross_cycle_refund_events:
+                if ref_d > cutoff:
+                    refund_addback_tot[orig_cyc] += ref_impact
+                    if not is_rec:
+                        refund_addback_var[orig_cyc] += ref_impact
+
+        prior_totals: List[Decimal] = []
+        prior_days: List[Decimal] = []
+        prior_var_rates: List[Decimal] = []
+        for p in prior_slice:
+            p_name = p["income_cycle"]
+            p_tot = q2(p["total_net_spend"] + refund_addback_tot.get(p_name, D_ZERO))
+            p_var = max(D_ZERO, q2(p["variable_net_spend"] + refund_addback_var.get(p_name, D_ZERO)))
+            obs_d = p["observed_days"]
+            prior_totals.append(p_tot)
+            prior_days.append(Decimal(obs_d))
+            prior_var_rates.append(safe_div(p_var, Decimal(obs_d), scale="0.0001") or D_ZERO)
+
+        # Model 2: Simple historical median baseline (out-of-sample)
+        base_pred = q2(median_decimal(prior_totals) or D_ZERO)
+
+        # Model 1: Actual forecast model (out-of-sample variable rate * seasonal * predicted days + recurring)
+        med_d = median_decimal(prior_days)
+        pred_days = max(1, int(med_d.quantize(Decimal("1"), rounding=ROUND_HALF_UP))) if med_d else 30
+        pred_var_rate = median_decimal(prior_var_rates) or D_ZERO
+        seas_factor, _ = _compute_seasonal_factor(running_month_totals, cur_c["start_date"].month)
+        adj_var_rate = (pred_var_rate * seas_factor).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+        # Point-in-time recurring projection for [cur_c.start_date, cur_c.start_date + pred_days - 1] strictly <= cutoff
+        win_start = cur_c["start_date"]
+        win_end = win_start + timedelta(days=pred_days - 1)
+        pred_rec = D_ZERO
+        for cadence_name, cad_days, min_obs, ch_dates, ch_amts in series_histories:
+            pos = bisect_right(ch_dates, cutoff)
+            if pos < min_obs:
+                continue
+            hist_dates = ch_dates[:pos]
+            last_amt = ch_amts[pos - 1]
+            if last_amt <= D_ZERO:
+                continue
+            last_ch = hist_dates[-1]
+            grace = max(5, int((cad_days or 30) * 0.20))
+            rule, _ = _build_cadence_recur_config(cadence_name, hist_dates, cadence_days=cad_days, fallback_anchor=last_ch)
+            if rule is None:
+                continue
+            nxt_after_last = get_schedule_dates(rule, start=last_ch + ONE_DAY, count=1)
+            if nxt_after_last and cutoff > nxt_after_last[0] + timedelta(days=grace):
+                continue
+            occ_dates = get_schedule_dates(rule, start=win_start, end=win_end)
+            if occ_dates:
+                pred_rec += last_amt * Decimal(len(occ_dates))
+
+        model_pred = q2(adj_var_rate * Decimal(pred_days) + pred_rec)
+        act_v = q2(cur_c["total_net_spend"])
+
+        m_err = q2(act_v - model_pred)
+        m_abs = abs(m_err)
+        m_ape = pct(m_abs, act_v) if act_v > D_ZERO else None
+        model_abs_errors.append(m_abs)
+        if m_ape is not None:
+            model_pct_errors.append(m_ape)
+
+        b_err = q2(act_v - base_pred)
+        b_abs = abs(b_err)
+        b_ape = pct(b_abs, act_v) if act_v > D_ZERO else None
+        base_abs_errors.append(b_abs)
+        if b_ape is not None:
+            base_pct_errors.append(b_ape)
+
+        comparisons.append(
+            {
+                "income_cycle": cur_c["income_cycle"],
+                "forecast_date_cutoff": cutoff.isoformat(),
+                "forecast_amount": money_str(model_pred),
+                "baseline_median_amount": money_str(base_pred),
+                "actual_amount": money_str(act_v),
+                "error": money_str(m_err),
+                "abs_error_pct": str(m_ape) if m_ape is not None else None,
+                "baseline_error": money_str(b_err),
+                "baseline_abs_error_pct": str(b_ape) if b_ape is not None else None,
+            }
+        )
+
+        # Incorporate current cycle's months AFTER evaluating it (strictly out-of-sample)
+        for ym, amt in monthly_totals_by_cycle.get(cur_c["income_cycle"], {}).items():
+            running_month_totals[ym] += amt
+
+    n_eval = len(comparisons)
+    m_mae = q2(sum(model_abs_errors, D_ZERO) / Decimal(n_eval)) if n_eval else None
+    m_mape = q2(sum(model_pct_errors, D_ZERO) / Decimal(len(model_pct_errors))) if model_pct_errors else None
+    b_mae = q2(sum(base_abs_errors, D_ZERO) / Decimal(n_eval)) if n_eval else None
+    b_mape = q2(sum(base_pct_errors, D_ZERO) / Decimal(len(base_pct_errors))) if base_pct_errors else None
+
+    return {
+        "evaluation_method": "out_of_sample_expanding_window",
+        "cycles_evaluated": n_eval,
+        "mae": money_str(m_mae) if m_mae is not None else None,
+        "mape_pct": str(m_mape) if m_mape is not None else None,
+        "forecast_model": {
+            "method": "out_of_sample_variable_rate_plus_recurring_and_seasonality",
+            "cycles_evaluated": n_eval,
+            "mae": money_str(m_mae) if m_mae is not None else None,
+            "mape_pct": str(m_mape) if m_mape is not None else None,
+        },
+        "median_baseline": {
+            "method": "out_of_sample_prior_completed_cycle_median",
+            "cycles_evaluated": n_eval,
+            "mae": money_str(b_mae) if b_mae is not None else None,
+            "mape_pct": str(b_mape) if b_mape is not None else None,
+        },
+        "comparisons": comparisons,
+    }
+
+
 def forecast_spending(
     dataset: IntelligenceDataset,
     *,
@@ -823,30 +1604,114 @@ def forecast_spending(
 ) -> Dict[str, Any]:
     """Feature 2 — Explainable, deterministic Spending Forecasts separated by currency.
 
-    Strictly separates `actual_to_date` from `predicted_remaining`, incorporates
-    previous income cycles, recurring expenses, optional seasonal factors (only with
-    adequate multi-year data), known future commitments, explicit uncertainty bounds,
-    and historical forecast-vs-actual accuracy backtesting.
+    Adapts Actual Budget's bounded recurrence expansion (`get_schedule_dates`),
+    posted-occurrence deduplication (`is_schedule_occurrence_posted`), and date-indexed
+    actual-vs-forecast boundary projection (`build_forecast_date_context`,
+    `index_schedule_occurrences`) to Money and Accounting's irregular income cycles and
+    exact `Decimal` multi-currency ledger.
+
+    Strictly enforces point-in-time historical isolation (zero future-cycle, future-refund,
+    future-subscription, or future-seasonal leakage), honors verified completed-cycle
+    ending dates, rejects unknown target cycles explicitly, preserves zero personal
+    subscription costs, prevents duplicate projections, and evaluates genuinely
+    out-of-sample forecast-model vs median-baseline accuracy.
     """
     from .subscriptions import analyze_subscriptions
 
-    entries = dataset.filter_entries(currency=currency, include_historical=False)
-    subs_data = subscription_report or analyze_subscriptions(dataset, currency=currency)
-    commitments = dataset.config.get("future_commitments") or []
-    as_of = dataset.as_of_date
+    if forecast_days_override is not None:
+        if isinstance(forecast_days_override, bool) or not isinstance(forecast_days_override, int) or forecast_days_override <= 0:
+            raise ValueError(f"forecast_days_override must be a positive integer, got {forecast_days_override!r}.")
+        if forecast_days_override > MAX_FORECAST_HORIZON_DAYS:
+            raise ValueError(
+                f"forecast_days_override ({forecast_days_override}) exceeds maximum supported horizon of "
+                f"{MAX_FORECAST_HORIZON_DAYS} days."
+            )
 
-    # Group canonical spending transactions by currency
+    entries = dataset.filter_entries(currency=currency, include_historical=False)
+    global_cycles = _resolve_global_income_cycles(dataset)
+    commitments = dataset.config.get("future_commitments") or []
+    configured_schedules = list(dataset.config.get("recurring_schedules") or []) + [
+        cm for cm in commitments if isinstance(cm, dict) and isinstance(cm.get("recurrence"), dict)
+    ]
+    as_of = dataset.as_of_date
+    essential_cats = dataset.essential_categories()
+    unlinked_refund_ids_global = {e.tx.transaction_id for e in dataset.unlinked_refunds}
+
+    # Group canonical entries by currency in a single pass
     by_ccy_entries: Dict[str, List[TxEntry]] = defaultdict(list)
     for e in entries:
         by_ccy_entries[e.tx.currency.upper()].append(e)
 
+    # Validate explicit whitespace-only target_cycle
+    target_cycle_clean: Optional[str] = None
+    if target_cycle is not None:
+        target_cycle_clean = str(target_cycle).strip()
+        if not target_cycle_clean:
+            return {
+                "feature": "spending_forecasts",
+                "status": "target_cycle_not_found",
+                "error": "Target income cycle cannot be blank.",
+                "as_of_date": as_of.isoformat(),
+                "method": "actual_budget_schedule_projection_plus_robust_variable_rate",
+                "currencies": {},
+                "charts": {},
+            }
+
+    # Lazy point-in-time dataset & subscription caches keyed by cutoff date (never slice/scan twice)
+    sliced_ds_by_cutoff: Dict[date, IntelligenceDataset] = {as_of: dataset}
+    subs_by_cutoff: Dict[date, Dict[str, Any]] = {}
+    if subscription_report is not None and subscription_report.get("as_of_date") == as_of.isoformat():
+        subs_by_cutoff[as_of] = subscription_report
+
+    def _get_dataset_as_of(cutoff: date) -> IntelligenceDataset:
+        ds_view = sliced_ds_by_cutoff.get(cutoff)
+        if ds_view is None:
+            ds_view = _slice_dataset_as_of(dataset, cutoff)
+            sliced_ds_by_cutoff[cutoff] = ds_view
+        return ds_view
+
+    def _get_subs_as_of(cutoff: date, ccy_code: str) -> List[Dict[str, Any]]:
+        rep = subs_by_cutoff.get(cutoff)
+        if rep is None:
+            rep = analyze_subscriptions(_get_dataset_as_of(cutoff), currency=currency, as_of_date=cutoff)
+            subs_by_cutoff[cutoff] = rep
+        return ((rep.get("currencies") or {}).get(ccy_code) or {}).get("subscriptions") or []
+
     forecasts_out: Dict[str, Any] = {}
     charts_out: Dict[str, Any] = {}
+    matched_any_currency = False
 
     for ccy in sorted(by_ccy_entries):
         ccy_entries = by_ccy_entries[ccy]
-        cycles = infer_income_cycles(ccy_entries)
-        if not cycles:
+        by_cyc_entries: Dict[str, List[TxEntry]] = defaultdict(list)
+        for e in ccy_entries:
+            cyc_key = e.tx.income_cycle.strip()
+            if cyc_key:
+                by_cyc_entries[cyc_key].append(e)
+
+        # Align this currency's cycles with verified global boundaries from its first active cycle onward
+        if global_cycles:
+            first_idx = next(
+                (i for i, gc in enumerate(global_cycles) if gc["income_cycle"] in by_cyc_entries),
+                None,
+            )
+            if first_idx is None:
+                ccy_cycles: List[Dict[str, Any]] = []
+            else:
+                ccy_cycles = [dict(gc) for gc in global_cycles[first_idx:]]
+                for c in ccy_cycles:
+                    c_ents = by_cyc_entries.get(c["income_cycle"], [])
+                    c["ccy_tx_count"] = len(c_ents)
+                    c["ccy_last_date"] = max((e.tx.local_date for e in c_ents), default=c["start_date"])
+        else:
+            ccy_cycles = infer_income_cycles(ccy_entries)
+            for c in ccy_cycles:
+                c["confirmed_config_end_date"] = None
+                c["is_incomplete_first_cycle"] = False
+                c["ccy_tx_count"] = c["tx_count"]
+                c["ccy_last_date"] = c["last_date"]
+
+        if not ccy_cycles:
             forecasts_out[ccy] = {
                 "currency": ccy,
                 "status": "insufficient_data",
@@ -854,260 +1719,425 @@ def forecast_spending(
             }
             continue
 
-        # Build exact partition of recurring/subscription tx_ids so neither explicit nor inferred
-        # recurring expenses are ever double-counted across variable_net_spend + recurring projections.
-        ccy_subs = (subs_data.get("currencies") or {}).get(ccy, {}).get("subscriptions") or []
-        recurring_tx_ids: set[str] = set()
+        # Target cycle selection: unknown target cycle returns explicit error instead of silent fallback
+        if target_cycle_clean is not None:
+            active_idx = next(
+                (i for i, c in enumerate(ccy_cycles) if c["income_cycle"].lower() == target_cycle_clean.lower()),
+                None,
+            )
+            if active_idx is None:
+                forecasts_out[ccy] = {
+                    "currency": ccy,
+                    "status": "target_cycle_not_found",
+                    "target_cycle": target_cycle_clean,
+                    "available_cycles": [c["income_cycle"] for c in ccy_cycles],
+                    "message": (
+                        f"Target income cycle '{target_cycle_clean}' was not found in {ccy} canonical history."
+                    ),
+                }
+                continue
+        else:
+            active_idx = len(ccy_cycles) - 1
+
+        matched_any_currency = True
+        active_meta = ccy_cycles[active_idx]
+
+        # Strictly prior completed cycles (NEVER includes cycles occurring after `active_idx`)
+        prior_completed_all = [c for c in ccy_cycles[:active_idx] if c["is_complete"]]
+        prior_completed_full = [c for c in prior_completed_all if not c.get("is_incomplete_first_cycle")]
+        excluded_incomplete_first = len(prior_completed_all) > len(prior_completed_full)
+
+        # Resolve target cycle duration & actual-vs-forecast boundaries (Actual Budget ForecastDateContext)
+        is_completed = bool(active_meta["is_complete"])
+        confirmed_cfg_end: Optional[date] = active_meta.get("confirmed_config_end_date")
+        if is_completed:
+            est_cycle_days = active_meta["observed_days"]
+            duration_source = "verified_completed_cycle_boundary"
+            boundary_status = "confirmed_completed_cycle"
+            verified_end_for_ctx: Optional[date] = active_meta["end_date"]
+        elif forecast_days_override is not None:
+            est_cycle_days = int(forecast_days_override)
+            duration_source = "caller_override"
+            boundary_status = "owner_override"
+            verified_end_for_ctx = None
+        elif confirmed_cfg_end is not None:
+            est_cycle_days = max(1, (confirmed_cfg_end - active_meta["start_date"]).days + 1)
+            duration_source = "owner_confirmed_cycle_config"
+            boundary_status = "confirmed_config_end"
+            verified_end_for_ctx = confirmed_cfg_end
+        elif prior_completed_full:
+            med_days = median_decimal([Decimal(c["observed_days"]) for c in prior_completed_full])
+            est_cycle_days = max(1, int(med_days.quantize(Decimal("1"), rounding=ROUND_HALF_UP))) if med_days else 30
+            duration_source = f"median_of_{len(prior_completed_full)}_completed_cycles"
+            boundary_status = "estimated_from_history"
+            verified_end_for_ctx = None
+        else:
+            active_elapsed_now = max(1, (max(as_of, active_meta["last_date"]) - active_meta["start_date"]).days + 1)
+            est_cycle_days = max(30, active_elapsed_now)
+            duration_source = "default_30d_no_completed_prior_cycle"
+            boundary_status = "estimated_default_30d"
+            verified_end_for_ctx = None
+
+        date_ctx: ForecastDateContext = build_forecast_date_context(
+            cycle_start_date=active_meta["start_date"],
+            actual_as_of_date=as_of,
+            cycle_last_tx_date=active_meta["ccy_last_date"],
+            is_completed_cycle=is_completed,
+            verified_cycle_end_date=verified_end_for_ctx,
+            estimated_cycle_days=est_cycle_days,
+            boundary_status=boundary_status,
+            allow_override_on_active=forecast_days_override is not None,
+        )
+        effective_as_of = date_ctx.actual_end_date
+        cycle_start = date_ctx.cycle_start_date
+        projected_end = date_ctx.forecast_end_date
+        elapsed_days = date_ctx.elapsed_days
+        remaining_days = date_ctx.remaining_days
+
+        # Point-in-time entries & subscriptions strictly <= effective_as_of (zero future leakage)
+        use_fast_effect = effective_as_of == as_of
+        if use_fast_effect:
+            ccy_entries_as_of: Sequence[TxEntry] = ccy_entries
+        else:
+            end_excl = effective_as_of + ONE_DAY if effective_as_of < date.max else None
+            ccy_entries_as_of = slice_entry_dates(ccy_entries, None, end_excl)
+        ccy_subs = _get_subs_as_of(effective_as_of, ccy)
+
+        # Index ONLY the transaction IDs actually referenced by subscriptions, schedules, or commitments
+        # (avoids building full 50k-entry hash tables multiple times per currency).
+        needed_tx_ids: set[str] = set()
+        for sub in ccy_subs:
+            for tid in sub.get("transaction_ids") or ():
+                needed_tx_ids.add(str(tid))
+        for cfg in configured_schedules:
+            if isinstance(cfg, dict) and str(cfg.get("currency") or "").upper() == ccy:
+                for tid in cfg.get("posted_transaction_ids") or cfg.get("transaction_ids") or ():
+                    needed_tx_ids.add(str(tid))
+        for cm in commitments:
+            if isinstance(cm, dict) and str(cm.get("currency") or "").upper() == ccy:
+                pid = str(cm.get("paid_transaction_id") or cm.get("transaction_id") or "").strip()
+                if pid:
+                    needed_tx_ids.add(pid)
+        needed_tx_by_id: Dict[str, TxEntry] = (
+            {e.tx.transaction_id: e for e in ccy_entries_as_of if e.tx.transaction_id in needed_tx_ids}
+            if needed_tx_ids
+            else {}
+        )
+        canonical_tx_ids_as_of = set(needed_tx_by_id.keys())
+
+        # Build recurring schedules & posted-transaction index as of effective_as_of
+        schedules, posted_by_sid, rule_counts, cfg_recurring_tx_ids = _build_recurring_schedules_for_currency(
+            ccy,
+            ccy_subs,
+            needed_tx_by_id,
+            configured_schedules,
+            effective_as_of,
+        )
+        schedules_by_id = {s.schedule_id: s for s in schedules}
+        schedule_id_by_skey = {s.service_key: s.schedule_id for s in schedules if s.service_key}
+
+        recurring_tx_ids: set[str] = set(cfg_recurring_tx_ids)
         for sub in ccy_subs:
             if sub.get("personal_monthly_equivalent") is not None:
                 recurring_tx_ids.update(str(tid) for tid in (sub.get("transaction_ids") or ()))
 
-        def _is_recurring_entry(e: TxEntry) -> bool:
+        def _is_recurring_entry(ent: TxEntry) -> bool:
             return (
-                e.tx.transaction_id in recurring_tx_ids
-                or e.tx.transaction_type in ("subscription_individual", "subscription_shared")
-                or e.tx.primary_category == "Subscriptions"
+                ent.tx.transaction_id in recurring_tx_ids
+                or ent.tx.transaction_type in ("subscription_individual", "subscription_shared")
+                or ent.tx.primary_category == "Subscriptions"
             )
 
-        # Aggregate per-cycle personal net spend, variable spend (non-recurring), daily spend
-        cycle_stats: List[Dict[str, Any]] = []
-        month_totals: Dict[Tuple[int, int], Decimal] = defaultdict(lambda: D_ZERO)  # (year, month) -> spend
-        by_cyc_entries: Dict[str, List[TxEntry]] = defaultdict(list)
-        for e in ccy_entries:
-            by_cyc_entries[e.tx.income_cycle.strip()].append(e)
+        def _entry_effect(ent: TxEntry):
+            if use_fast_effect:
+                return dataset.spending_effect(ent)
+            return classify_tx_spending(
+                ent.tx,
+                refunds_by_original_tx=dataset.refunds_by_original_tx,
+                essential_cats=essential_cats,
+                as_of_date=effective_as_of,
+            )
 
-        for c in cycles:
-            cname = c["income_cycle"]
+        # Aggregate strictly up to `active_idx` and `effective_as_of` (fast exact Decimal accumulation; no per-tx q2)
+        unlinked_refund_ids_as_of = (
+            unlinked_refund_ids_global
+            if use_fast_effect
+            else {e.tx.transaction_id for e in _get_dataset_as_of(effective_as_of).unlinked_refunds}
+        )
+        cycle_stats: List[Dict[str, Any]] = []
+        month_totals: Dict[Tuple[int, int], Decimal] = defaultdict(lambda: D_ZERO)
+        monthly_totals_by_cycle: Dict[str, Dict[Tuple[int, int], Decimal]] = {}
+        cross_cycle_refund_events: List[Tuple[date, str, Decimal, bool]] = []
+
+        for c_meta in ccy_cycles[: active_idx + 1]:
+            cname = c_meta["income_cycle"]
             c_entries = by_cyc_entries.get(cname, [])
             tot_net = D_ZERO
             sub_net = D_ZERO
             var_net = D_ZERO
             daily_map: Dict[date, Decimal] = defaultdict(lambda: D_ZERO)
+            cyc_months: Dict[Tuple[int, int], Decimal] = defaultdict(lambda: D_ZERO)
+
             for e in c_entries:
-                eff = dataset.spending_effect(e)
+                if e.tx.local_date > effective_as_of:
+                    continue
+                eff = _entry_effect(e)
+                if eff.movement_class == "refund":
+                    # Reconcile unlinked refunds identically with Feature 1 analyze_spending()
+                    if e.tx.transaction_id in unlinked_refund_ids_as_of:
+                        ref_amt = eff.refunded_amount
+                        tot_net -= ref_amt
+                        var_net -= ref_amt
+                        daily_map[e.tx.local_date] -= ref_amt
+                        ym = (e.tx.local_date.year, e.tx.local_date.month)
+                        month_totals[ym] -= ref_amt
+                        cyc_months[ym] -= ref_amt
+                    continue
                 if eff.movement_class != "spending":
                     continue
-                net = eff.personal_net_spend
-                tot_net = q2(tot_net + net)
-                daily_map[e.tx.local_date] = q2(daily_map[e.tx.local_date] + net)
-                month_totals[(e.tx.local_date.year, e.tx.local_date.month)] = q2(
-                    month_totals[(e.tx.local_date.year, e.tx.local_date.month)] + net
-                )
-                if _is_recurring_entry(e):
-                    sub_net = q2(sub_net + net)
-                else:
-                    var_net = q2(var_net + net)
 
-            obs_days = c["observed_days"]
-            daily_var = safe_div(var_net, Decimal(obs_days), scale="0.0001") or D_ZERO
-            daily_tot = safe_div(tot_net, Decimal(obs_days), scale="0.0001") or D_ZERO
+                net = eff.personal_net_spend
+                is_rec = _is_recurring_entry(e)
+                tot_net += net
+                daily_map[e.tx.local_date] += net
+                ym = (e.tx.local_date.year, e.tx.local_date.month)
+                month_totals[ym] += net
+                cyc_months[ym] += net
+                if is_rec:
+                    sub_net += net
+                else:
+                    var_net += net
+
+                # Record exact personal-net impact of cross-cycle linked refunds for zero-leakage backtesting
+                if e.tx.transaction_id in dataset.refunds_by_original_tx:
+                    late_refs = [
+                        ref_ent
+                        for ref_ent in dataset.refunds_by_original_tx[e.tx.transaction_id]
+                        if ref_ent.tx.local_date <= effective_as_of
+                        and ref_ent.tx.currency.upper() == ccy
+                        and ref_ent.tx.local_date > c_meta["end_date"]
+                    ]
+                    if late_refs:
+                        # Compute exact pre-late-refund personal net impact (never over-restoring on shared tx!)
+                        net_at_cycle_end = classify_tx_spending(
+                            e.tx,
+                            refunds_by_original_tx=dataset.refunds_by_original_tx,
+                            essential_cats=essential_cats,
+                            as_of_date=c_meta["end_date"],
+                        ).personal_net_spend
+                        remaining_impact = max(D_ZERO, q2(net_at_cycle_end - net))
+                        for ref_ent in sorted(late_refs, key=lambda r: r.tx.local_date):
+                            if remaining_impact <= D_ZERO:
+                                break
+                            chunk = min(remaining_impact, q2(ref_ent.tx.verified_total))
+                            cross_cycle_refund_events.append((ref_ent.tx.local_date, cname, chunk, is_rec))
+                            remaining_impact = q2(remaining_impact - chunk)
+
+            tot_net = q2(tot_net)
+            sub_net = q2(sub_net)
+            var_net = q2(var_net)
+            obs_days = c_meta["observed_days"]
+            nonneg_var = max(D_ZERO, var_net)
+            daily_var = safe_div(nonneg_var, Decimal(obs_days), scale="0.0001") or D_ZERO
+            daily_tot = safe_div(max(D_ZERO, tot_net), Decimal(obs_days), scale="0.0001") or D_ZERO
+            monthly_totals_by_cycle[cname] = {k: q2(v) for k, v in cyc_months.items()}
             cycle_stats.append(
                 {
-                    **c,
+                    **c_meta,
                     "total_net_spend": tot_net,
                     "subscription_net_spend": sub_net,
                     "variable_net_spend": var_net,
                     "daily_variable_rate": daily_var,
                     "daily_total_rate": daily_tot,
-                    "daily_map": daily_map,
+                    "daily_map": {k: q2(v) for k, v in daily_map.items()},
                 }
             )
 
-        # Pick active/target cycle (defaults to latest cycle)
         active = cycle_stats[-1]
-        if target_cycle:
-            matched = [c for c in cycle_stats if c["income_cycle"].lower() == target_cycle.strip().lower()]
-            if matched:
-                active = matched[0]
-
-        completed_prior = [c for c in cycle_stats if c["is_complete"] and c["income_cycle"] != active["income_cycle"]]
-
-        # Estimate full cycle length
-        if forecast_days_override is not None and forecast_days_override > 0:
-            est_cycle_days = int(forecast_days_override)
-            duration_source = "caller_override"
-        elif completed_prior:
-            med_days = median_decimal([Decimal(c["observed_days"]) for c in completed_prior])
-            est_cycle_days = max(1, int(med_days.quantize(Decimal("1"), rounding=ROUND_HALF_UP))) if med_days else 30
-            duration_source = f"median_of_{len(completed_prior)}_completed_cycles"
-        else:
-            est_cycle_days = max(30, active["observed_days"])
-            duration_source = "default_30d_no_completed_prior_cycle"
-
-        cycle_start: date = active["start_date"]
-        raw_projected_end: date = cycle_start + timedelta(days=est_cycle_days - 1)
-        projected_end: date = max(raw_projected_end, active["last_date"])
-        if not active["is_complete"]:
-            projected_end = max(projected_end, as_of)
-        effective_as_of: date = min(max(as_of, active["last_date"]), projected_end)
-        elapsed_days = max(1, (effective_as_of - cycle_start).days + 1)
-        remaining_days = max(0, (projected_end - effective_as_of).days)
+        completed_prior = [c for c in cycle_stats[:-1] if c["is_complete"]]
+        completed_prior_full = [c for c in completed_prior if not c.get("is_incomplete_first_cycle")]
+        # For next-cycle forecasting after a completed target cycle, include the completed target itself
+        completed_through_target = (
+            [*completed_prior_full, active]
+            if (is_completed and not active.get("is_incomplete_first_cycle"))
+            else list(completed_prior_full)
+        )
 
         # Actual spending through effective_as_of (strictly ACTUAL)
-        actual_to_date = D_ZERO
-        for d_key, amt in active["daily_map"].items():
-            if cycle_start <= d_key <= effective_as_of:
-                actual_to_date = q2(actual_to_date + amt)
+        actual_to_date = q2(
+            sum(
+                (amt for d_key, amt in active["daily_map"].items() if cycle_start <= d_key <= effective_as_of),
+                D_ZERO,
+            )
+        )
 
-        # Seasonal factor: ONLY apply if >= 2 distinct years exist for target month
-        target_month = effective_as_of.month
-        same_month_vals = [v for (yr, mo), v in month_totals.items() if mo == target_month and v > D_ZERO]
-        all_month_vals = [v for v in month_totals.values() if v > D_ZERO]
-        seasonal_factor = Decimal("1.0000")
-        seasonal_info: Dict[str, Any] = {
-            "applied": False,
-            "factor": "1.0000",
-            "reason": "Insufficient multi-year observations for target calendar month (requires >= 2 years).",
-        }
-        if len(same_month_vals) >= 2 and len(all_month_vals) >= 6:
-            sm_med = median_decimal(same_month_vals)
-            all_med = median_decimal(all_month_vals)
-            if sm_med and all_med and all_med > D_ZERO:
-                raw_ratio = (sm_med / all_med).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-                # Clamp conservatively to [0.70, 1.40] so outliers never destabilize forecasts
-                seasonal_factor = min(Decimal("1.4000"), max(Decimal("0.7000"), raw_ratio))
-                seasonal_info = {
-                    "applied": True,
-                    "factor": str(seasonal_factor),
-                    "observations_in_month": len(same_month_vals),
-                    "reason": f"Empirical median ratio across {len(same_month_vals)} years for month {target_month:02d}.",
-                }
+        # Multi-year seasonal adjustment strictly from months <= effective_as_of
+        seasonal_factor, seasonal_info = _compute_seasonal_factor(month_totals, effective_as_of.month)
 
-        # Robust daily variable spending rate & uncertainty spread
+        # Robust daily variable spending rate & lower/higher spending scenario spreads
         uncertainty_notes: List[str] = []
-        if completed_prior:
-            var_rates = [c["daily_variable_rate"] for c in completed_prior]
-            base_daily_var = median_decimal(var_rates) or D_ZERO
-            if len(var_rates) >= 3:
-                q1_rate = percentile_decimal(var_rates, Decimal("25")) or base_daily_var
-                q3_rate = percentile_decimal(var_rates, Decimal("75")) or base_daily_var
-                low_daily_var = min(base_daily_var, q1_rate)
-                high_daily_var = max(base_daily_var, q3_rate)
-                uncertainty_source = f"empirical_IQR_of_{len(var_rates)}_completed_cycles"
-            else:
-                low_daily_var = (base_daily_var * Decimal("0.85")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-                high_daily_var = (base_daily_var * Decimal("1.15")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-                uncertainty_source = "symmetric_15pct_band_limited_history"
-                uncertainty_notes.append(
-                    f"Only {len(completed_prior)} completed prior cycle(s); using +/-15% uncertainty band."
-                )
-            confidence = "high" if len(completed_prior) >= 4 else ("medium" if len(completed_prior) >= 2 else "low")
+        assumptions: List[str] = []
+        if excluded_incomplete_first:
+            assumptions.append(
+                "Excluded incomplete initial cycle (preceding first confirmed regular allowance) from full-cycle duration and spending-rate history."
+            )
+        if is_completed:
+            assumptions.append(
+                f"Target cycle '{active['income_cycle']}' is completed; verified actual ending date {projected_end.isoformat()} ({elapsed_days} days) is used."
+            )
+        elif date_ctx.cycle_overrun:
+            note_over = (
+                f"Active cycle exceeded its estimated {est_cycle_days}-day duration by {date_ctx.overrun_days} day(s); "
+                "all overrun actuals are retained and no synthetic future allowance date is invented."
+            )
+            uncertainty_notes.append(note_over)
+            assumptions.append(note_over)
+        elif boundary_status == "owner_override":
+            assumptions.append(
+                f"Cycle duration uses explicit caller/owner override of {est_cycle_days} days (projected end {projected_end.isoformat()})."
+            )
+        elif boundary_status == "confirmed_config_end":
+            assumptions.append(
+                f"Cycle end date {projected_end.isoformat()} comes from owner-confirmed cycle configuration."
+            )
         else:
-            # No completed prior cycles: use current cycle observed variable rate with wide uncertainty
-            obs_var_to_date = D_ZERO
-            for e in by_cyc_entries.get(active["income_cycle"], []):
-                if e.tx.local_date > effective_as_of:
-                    continue
-                eff = dataset.spending_effect(e)
-                if eff.movement_class == "spending" and not _is_recurring_entry(e):
-                    obs_var_to_date = q2(obs_var_to_date + eff.personal_net_spend)
+            assumptions.append(
+                f"Cycle end date {projected_end.isoformat()} is estimated ({duration_source}); actual cycle ends upon owner-confirmed regular allowance."
+            )
+
+        if completed_prior_full:
+            var_rates = [c["daily_variable_rate"] for c in completed_prior_full]
+            base_daily_var, low_daily_var, high_daily_var = _variable_rate_scenarios(var_rates)
+            if len(var_rates) >= 3:
+                uncertainty_source = f"empirical_IQR_of_{len(var_rates)}_completed_cycles"
+                scenario_note = (
+                    "Lower-spending and higher-spending scenarios reflect empirical 25th/75th percentile "
+                    "variable spending rates across completed prior cycles (not a statistically validated confidence interval)."
+                )
+            else:
+                uncertainty_source = "heuristic_plus_minus_15pct_scenario_band"
+                scenario_note = (
+                    "Heuristic +/-15% lower/higher-spending scenario band due to limited completed history "
+                    "(not a statistically validated confidence interval)."
+                )
+                uncertainty_notes.append(
+                    f"Only {len(completed_prior_full)} completed prior full cycle(s); using heuristic +/-15% scenario spread (not a validated confidence interval)."
+                )
+            confidence = "high" if len(completed_prior_full) >= 4 else ("medium" if len(completed_prior_full) >= 2 else "low")
+        else:
+            obs_var_to_date = max(D_ZERO, active["variable_net_spend"])
             base_daily_var = safe_div(obs_var_to_date, Decimal(elapsed_days), scale="0.0001") or D_ZERO
             low_daily_var = (base_daily_var * Decimal("0.75")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
             high_daily_var = (base_daily_var * Decimal("1.25")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-            uncertainty_source = "current_cycle_run_rate_plus_minus_25pct"
+            uncertainty_source = "heuristic_current_cycle_run_rate_plus_minus_25pct"
+            scenario_note = (
+                "Heuristic +/-25% lower/higher-spending scenario band derived from current-cycle run-rate "
+                "(not a statistically validated confidence interval)."
+            )
             confidence = "low"
             uncertainty_notes.append(
-                "No completed prior income cycles in this currency; forecast uses current-cycle run-rate with +/-25% uncertainty."
+                "No completed prior full income cycles in this currency; forecast uses current-cycle variable run-rate with heuristic +/-25% scenario band (not a validated confidence interval)."
+            )
+
+        if rule_counts["inferred_interval_schedules"] > 0:
+            assumptions.append(
+                f"{rule_counts['inferred_interval_schedules']} recurring series lacked a confirmed calendar anchor day and uses empirical median interval days."
+            )
+        if rule_counts["unverified_cadence_subscriptions"] > 0:
+            assumptions.append(
+                f"{rule_counts['unverified_cadence_subscriptions']} subscription(s) with unverified/irregular cadence were excluded from recurring date projections."
             )
 
         adj_base_daily = (base_daily_var * seasonal_factor).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
         adj_low_daily = (low_daily_var * seasonal_factor).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
         adj_high_daily = (high_daily_var * seasonal_factor).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
-        # Upcoming recurring subscription charges within (effective_as_of, projected_end]
-        # Skip lapsed (`missing_expected_renewal`) subscriptions so phantom renewals are never projected.
-        upcoming_recurring: List[Dict[str, Any]] = []
-        recurring_by_date: Dict[date, Decimal] = defaultdict(lambda: D_ZERO)
-        active_monthly_subs_eq = D_ZERO
-        for sub in ccy_subs:
-            if sub.get("status") == "missing_expected_renewal":
-                continue
-            if sub.get("personal_monthly_equivalent") is not None:
-                active_monthly_subs_eq = q2(active_monthly_subs_eq + q2(sub["personal_monthly_equivalent"]))
-            nxt_str = sub.get("expected_next_renewal_date")
-            if not nxt_str:
-                continue
-            nxt_d = date.fromisoformat(nxt_str)
-            # Project all expected occurrences inside the remaining window
-            cadence_days = sub.get("cadence_days")
-            personal_amt = q2(sub.get("personal_net_cost_per_cycle") or sub.get("latest_amount") or D_ZERO)
-            if personal_amt <= D_ZERO:
-                continue
-            cur_d = nxt_d
-            guard = 0
-            while cur_d <= projected_end and guard < 12:
-                if cur_d > effective_as_of:
-                    recurring_by_date[cur_d] = q2(recurring_by_date[cur_d] + personal_amt)
-                    upcoming_recurring.append(
-                        {
-                            "service": sub["service"],
-                            "expected_date": cur_d.isoformat(),
-                            "amount": money_str(personal_amt),
-                            "cadence": sub.get("cadence"),
-                        }
-                    )
-                if not cadence_days or int(cadence_days) <= 0:
-                    break
-                cur_d = cur_d + timedelta(days=int(cadence_days))
-                guard += 1
+        def _project_window(win_start: Optional[date], win_end: date):
+            if win_start is None or win_end < win_start:
+                return [], {}, [], [], [], []
+            raw_occs, skipped_p = build_future_schedule_occurrences(
+                schedules,
+                window_start=win_start,
+                window_end=win_end,
+                posted_by_schedule_id=posted_by_sid,
+                max_occurrences_per_schedule=MAX_SCHEDULE_OCCURRENCES,
+            )
+            cms, cm_by_d, final_occs, skipped_cm, suppressed_rec = _collect_commitments_for_window(
+                commitments,
+                ccy=ccy,
+                window_start=win_start,
+                window_end=win_end,
+                effective_as_of=effective_as_of,
+                canonical_tx_ids_as_of=canonical_tx_ids_as_of,
+                posted_by_schedule_id=posted_by_sid,
+                schedules_by_id=schedules_by_id,
+                schedule_id_by_service_key=schedule_id_by_skey,
+                recurring_occurrences=raw_occs,
+            )
+            return cms, cm_by_d, final_occs, skipped_p, skipped_cm, suppressed_rec
 
-        # Known future commitments from owner config falling inside (effective_as_of, projected_end]
-        upcoming_commitments: List[Dict[str, Any]] = []
-        commitments_by_date: Dict[date, Decimal] = defaultdict(lambda: D_ZERO)
-        for cm in commitments:
-            if str(cm.get("currency") or "").upper() != ccy:
-                continue
-            exp_s = cm.get("expected_date")
-            if not exp_s:
-                continue
-            try:
-                exp_d = date.fromisoformat(str(exp_s))
-                amt = q2(cm["amount"])
-            except Exception:
-                continue
-            if effective_as_of < exp_d <= projected_end and amt > D_ZERO:
-                commitments_by_date[exp_d] = q2(commitments_by_date[exp_d] + amt)
-                upcoming_commitments.append(
-                    {
-                        "name": str(cm.get("name") or "Commitment"),
-                        "expected_date": exp_d.isoformat(),
-                        "amount": money_str(amt),
-                        "category": cm.get("category"),
-                    }
-                )
+        # Project unposted future recurring occurrences & deduplicated commitments in [first_forecast_date, projected_end]
+        (
+            upcoming_commitments,
+            commitments_by_date,
+            final_recurring_occs,
+            skipped_posted,
+            skipped_commitments,
+            suppressed_recurring,
+        ) = _project_window(date_ctx.first_forecast_date if remaining_days > 0 else None, projected_end)
+        occ_by_date = index_schedule_occurrences(
+            final_recurring_occs,
+            first_forecast_date=date_ctx.first_forecast_date,
+            forecast_end_date=projected_end,
+        )
+        upcoming_recurring = [_serialize_schedule_occurrence(occ) for occ in final_recurring_occs]
 
-        # Build cumulative daily curve strictly separating ACTUAL vs FORECAST
+        # Build cumulative daily curve strictly separating ACTUAL vs FORECAST with zero quantization drift
         daily_series: List[Dict[str, Any]] = []
         cum_actual = D_ZERO
+        zero_spend_days = 0
         for day_idx in range(elapsed_days):
             d = cycle_start + timedelta(days=day_idx)
-            cum_actual = q2(cum_actual + active["daily_map"].get(d, D_ZERO))
+            day_amt = active["daily_map"].get(d, D_ZERO)
+            if day_amt == D_ZERO:
+                zero_spend_days += 1
+            cum_actual += day_amt
             daily_series.append(
                 {
                     "date": d.isoformat(),
                     "day_of_cycle": day_idx + 1,
                     "data_kind": "actual",
-                    "actual_cumulative": money_str(cum_actual),
+                    "actual_cumulative": money_str(q2(cum_actual)),
                     "forecast_expected_cumulative": None,
                     "forecast_lower_cumulative": None,
                     "forecast_upper_cumulative": None,
                 }
             )
+        cum_actual = q2(cum_actual)
 
+        raw_var_exp = D_ZERO
+        raw_var_low = D_ZERO
+        raw_var_high = D_ZERO
+        pred_recurring_total = D_ZERO
+        pred_commitments_total = D_ZERO
         cum_exp = cum_actual
         cum_low = cum_actual
         cum_high = cum_actual
-        pred_recurring_total = D_ZERO
-        pred_commitments_total = D_ZERO
+
         for rem_idx in range(1, remaining_days + 1):
             d = effective_as_of + timedelta(days=rem_idx)
-            rec_amt = recurring_by_date.get(d, D_ZERO)
+            day_occs = occ_by_date.get(d)
+            rec_amt = sum((o.amount for o in day_occs), D_ZERO) if day_occs else D_ZERO
             cm_amt = commitments_by_date.get(d, D_ZERO)
-            pred_recurring_total = q2(pred_recurring_total + rec_amt)
-            pred_commitments_total = q2(pred_commitments_total + cm_amt)
-            cum_exp = q2(cum_exp + adj_base_daily + rec_amt + cm_amt)
-            cum_low = q2(cum_low + adj_low_daily + rec_amt + cm_amt)
-            cum_high = q2(cum_high + adj_high_daily + rec_amt + cm_amt)
+            pred_recurring_total += rec_amt
+            pred_commitments_total += cm_amt
+            raw_var_exp += adj_base_daily
+            raw_var_low += adj_low_daily
+            raw_var_high += adj_high_daily
+
+            cum_exp = q2(cum_actual + raw_var_exp + pred_recurring_total + pred_commitments_total)
+            cum_low = q2(cum_actual + raw_var_low + pred_recurring_total + pred_commitments_total)
+            cum_high = q2(cum_actual + raw_var_high + pred_recurring_total + pred_commitments_total)
             daily_series.append(
                 {
                     "date": d.isoformat(),
@@ -1120,42 +2150,96 @@ def forecast_spending(
                 }
             )
 
+        pred_recurring_total = q2(pred_recurring_total)
+        pred_commitments_total = q2(pred_commitments_total)
+        pred_var_expected = q2(raw_var_exp)
+        pred_var_low = q2(raw_var_low)
+        pred_var_high = q2(raw_var_high)
         predicted_remaining_expected = q2(cum_exp - actual_to_date)
         predicted_remaining_low = q2(cum_low - actual_to_date)
         predicted_remaining_high = q2(cum_high - actual_to_date)
 
-        # Next full income cycle forecast (for planning & financial forecasting reuse)
-        cycle_subs_est = q2(active_monthly_subs_eq * Decimal(est_cycle_days) / Decimal("30"))
-        next_cycle_expected = q2(adj_base_daily * Decimal(est_cycle_days) + cycle_subs_est)
-        next_cycle_low = q2(adj_low_daily * Decimal(est_cycle_days) + cycle_subs_est)
-        next_cycle_high = q2(adj_high_daily * Decimal(est_cycle_days) + cycle_subs_est)
+        # Next complete income cycle forecast (projected_end + 1 .. + next_cycle_days)
+        if forecast_days_override is not None:
+            next_cycle_days = int(forecast_days_override)
+        elif completed_through_target:
+            med_next = median_decimal([Decimal(c["observed_days"]) for c in completed_through_target])
+            next_cycle_days = max(1, int(med_next.quantize(Decimal("1"), rounding=ROUND_HALF_UP))) if med_next else est_cycle_days
+        elif active.get("is_incomplete_first_cycle"):
+            next_cycle_days = max(30, est_cycle_days)
+        else:
+            next_cycle_days = est_cycle_days
 
-        # Historical forecast-vs-actual backtest on completed cycles
-        backtest: List[Dict[str, Any]] = []
-        abs_errors: List[Decimal] = []
-        pct_errors: List[Decimal] = []
-        for idx in range(1, len(completed_prior)):
-            prior_vals = [c["total_net_spend"] for c in completed_prior[:idx]]
-            pred_v = q2(median_decimal(prior_vals) or D_ZERO)
-            act_v = completed_prior[idx]["total_net_spend"]
-            err = q2(act_v - pred_v)
-            abs_err = abs(err)
-            abs_errors.append(abs_err)
-            ape = pct(abs_err, act_v) if act_v > D_ZERO else None
-            if ape is not None:
-                pct_errors.append(ape)
-            backtest.append(
-                {
-                    "income_cycle": completed_prior[idx]["income_cycle"],
-                    "forecast_amount": money_str(pred_v),
-                    "actual_amount": money_str(act_v),
-                    "error": money_str(err),
-                    "abs_error_pct": str(ape) if ape is not None else None,
-                }
+        next_cycle_start = projected_end + ONE_DAY if projected_end < date.max else date.max
+        next_cycle_end = (
+            next_cycle_start + timedelta(days=next_cycle_days - 1)
+            if next_cycle_start <= date.max - timedelta(days=next_cycle_days - 1)
+            else date.max
+        )
+        next_seas_factor, _ = _compute_seasonal_factor(month_totals, next_cycle_start.month)
+        if is_completed and completed_through_target:
+            n_base_var, n_low_var, n_high_var = _variable_rate_scenarios(
+                [c["daily_variable_rate"] for c in completed_through_target]
             )
+        else:
+            n_base_var, n_low_var, n_high_var = base_daily_var, low_daily_var, high_daily_var
 
-        mae = q2(sum(abs_errors, D_ZERO) / Decimal(len(abs_errors))) if abs_errors else None
-        mape = q2(sum(pct_errors, D_ZERO) / Decimal(len(pct_errors))) if pct_errors else None
+        next_adj_base = (n_base_var * next_seas_factor).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        next_adj_low = (n_low_var * next_seas_factor).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        next_adj_high = (n_high_var * next_seas_factor).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+        next_commitments, next_cm_by_date, next_final_occs, _, _, _ = _project_window(
+            next_cycle_start, next_cycle_end
+        )
+        next_rec_total = q2(sum((o.amount for o in next_final_occs), D_ZERO))
+        next_cm_total = q2(sum(next_cm_by_date.values(), D_ZERO))
+        next_var_exp = q2(next_adj_base * Decimal(next_cycle_days))
+        next_var_low = q2(next_adj_low * Decimal(next_cycle_days))
+        next_var_high = q2(next_adj_high * Decimal(next_cycle_days))
+        # Baseline next-cycle expected excludes one-off commitments so Feature 8 never double-counts them;
+        # commitments are surfaced explicitly alongside expected_including_commitments.
+        next_cycle_expected = q2(next_var_exp + next_rec_total)
+        next_cycle_low = q2(next_var_low + next_rec_total)
+        next_cycle_high = q2(next_var_high + next_rec_total)
+
+        # Build lightweight per-series historical arrays for O(C + S*log C) strictly out-of-sample backtest
+        series_histories: List[Tuple[str, Optional[int], int, List[date], List[Decimal]]] = []
+        for sub in ccy_subs:
+            cad_name = str(sub.get("cadence") or "unknown").strip().lower()
+            if cad_name in ("unknown", "irregular"):
+                continue
+            cad_days = int(sub["cadence_days"]) if sub.get("cadence_days") else None
+            min_obs = 2 if sub.get("detection_source") == "explicit_subscription" else 3
+            pairs: List[Tuple[date, Decimal]] = []
+            for tid in sub.get("transaction_ids") or ():
+                ent = needed_tx_by_id.get(str(tid))
+                if ent is None or ent.tx.local_date > effective_as_of:
+                    continue
+                pairs.append((ent.tx.local_date, _entry_effect(ent).personal_net_spend))
+            if len(pairs) >= min_obs:
+                pairs.sort(key=lambda x: x[0])
+                series_histories.append(
+                    (
+                        cad_name,
+                        cad_days,
+                        min_obs,
+                        [p[0] for p in pairs],
+                        [p[1] for p in pairs],
+                    )
+                )
+
+        historical_accuracy = _run_out_of_sample_backtest(
+            completed_prior_full,
+            series_histories=series_histories,
+            cross_cycle_refund_events=cross_cycle_refund_events,
+            monthly_totals_by_cycle=monthly_totals_by_cycle,
+        )
+
+        completeness_status = (
+            "adequate"
+            if len(completed_prior_full) >= 3
+            else ("limited" if len(completed_prior_full) >= 1 else "minimal")
+        )
 
         forecasts_out[ccy] = {
             "currency": ccy,
@@ -1163,7 +2247,13 @@ def forecast_spending(
             "target_cycle": active["income_cycle"],
             "cycle_start_date": cycle_start.isoformat(),
             "as_of_date": effective_as_of.isoformat(),
+            "actual_to_forecast_transition_date": effective_as_of.isoformat(),
+            "first_forecast_date": date_ctx.first_forecast_date.isoformat() if date_ctx.first_forecast_date else None,
             "projected_cycle_end_date": projected_end.isoformat(),
+            "cycle_boundary_status": date_ctx.boundary_status,
+            "is_completed_cycle": date_ctx.is_completed_cycle,
+            "cycle_overrun": date_ctx.cycle_overrun,
+            "overrun_days": date_ctx.overrun_days,
             "estimated_cycle_days": est_cycle_days,
             "duration_source": duration_source,
             "elapsed_days": elapsed_days,
@@ -1174,40 +2264,65 @@ def forecast_spending(
                 "expected": money_str(predicted_remaining_expected),
                 "lower_bound": money_str(predicted_remaining_low),
                 "upper_bound": money_str(predicted_remaining_high),
+                "variable_expenses_expected": money_str(pred_var_expected),
+                "variable_expenses_lower": money_str(pred_var_low),
+                "variable_expenses_upper": money_str(pred_var_high),
                 "recurring_subscriptions_included": money_str(pred_recurring_total),
                 "known_commitments_included": money_str(pred_commitments_total),
             },
             "forecast_cycle_total": {
-                "data_kind": "actual_plus_forecast",
+                "data_kind": "actual" if (is_completed and remaining_days == 0) else "actual_plus_forecast",
                 "expected": money_str(cum_exp),
                 "lower_bound": money_str(cum_low),
                 "upper_bound": money_str(cum_high),
             },
             "next_full_cycle_forecast": {
                 "data_kind": "forecast",
-                "estimated_days": est_cycle_days,
+                "estimated_days": next_cycle_days,
+                "estimated_start_date": next_cycle_start.isoformat(),
+                "estimated_end_date": next_cycle_end.isoformat(),
                 "expected": money_str(next_cycle_expected),
                 "lower_bound": money_str(next_cycle_low),
                 "upper_bound": money_str(next_cycle_high),
-                "daily_variable_rate_expected": str(adj_base_daily),
-                "daily_variable_rate_lower": str(adj_low_daily),
-                "daily_variable_rate_upper": str(adj_high_daily),
+                "variable_expenses_expected": money_str(next_var_exp),
+                "recurring_expenses_expected": money_str(next_rec_total),
+                "known_commitments_expected": money_str(next_cm_total),
+                "expected_including_commitments": money_str(q2(next_cycle_expected + next_cm_total)),
+                "lower_including_commitments": money_str(q2(next_cycle_low + next_cm_total)),
+                "upper_including_commitments": money_str(q2(next_cycle_high + next_cm_total)),
+                "daily_variable_rate_expected": str(next_adj_base),
+                "daily_variable_rate_lower": str(next_adj_low),
+                "daily_variable_rate_upper": str(next_adj_high),
+                "upcoming_recurring_expenses": [_serialize_schedule_occurrence(o) for o in next_final_occs],
+                "upcoming_known_commitments": next_commitments,
             },
             "seasonal_adjustment": seasonal_info,
             "uncertainty": {
                 "confidence": confidence,
                 "method": uncertainty_source,
-                "completed_cycles_used": len(completed_prior),
+                "is_statistically_validated_ci": False,
+                "scenario_note": scenario_note,
+                "completed_cycles_used": len(completed_prior_full),
                 "notes": uncertainty_notes,
+            },
+            "assumptions": assumptions,
+            "data_completeness": {
+                "status": completeness_status,
+                "completed_full_cycles_prior": len(completed_prior_full),
+                "incomplete_first_cycle_excluded": excluded_incomplete_first,
+                "zero_spending_days_in_active_cycle": zero_spend_days,
+                "confirmed_calendar_schedules": rule_counts["confirmed_calendar_schedules"],
+                "inferred_interval_schedules": rule_counts["inferred_interval_schedules"],
+                "unverified_cadence_subscriptions": rule_counts["unverified_cadence_subscriptions"],
             },
             "upcoming_recurring_expenses": upcoming_recurring,
             "upcoming_known_commitments": upcoming_commitments,
-            "historical_accuracy": {
-                "cycles_evaluated": len(backtest),
-                "mae": money_str(mae) if mae is not None else None,
-                "mape_pct": str(mape) if mape is not None else None,
-                "comparisons": backtest,
+            "deduplication_summary": {
+                "skipped_already_paid_occurrences": skipped_posted,
+                "skipped_duplicate_or_paid_commitments": skipped_commitments,
+                "suppressed_overlapping_recurring": suppressed_recurring,
             },
+            "historical_accuracy": historical_accuracy,
             "cumulative_daily_series": daily_series,
         }
 
@@ -1216,6 +2331,10 @@ def forecast_spending(
                 "chart_type": "line",
                 "title": f"Cumulative Actual vs Forecast Spending — {active['income_cycle']} ({ccy})",
                 "currency": ccy,
+                "actual_to_forecast_transition_date": effective_as_of.isoformat(),
+                "first_forecast_date": date_ctx.first_forecast_date.isoformat() if date_ctx.first_forecast_date else None,
+                "projected_cycle_end_date": projected_end.isoformat(),
+                "boundary_status": date_ctx.boundary_status,
                 "dates": [pt["date"] for pt in daily_series],
                 "actual_series": [pt["actual_cumulative"] for pt in daily_series],
                 "forecast_expected_series": [pt["forecast_expected_cumulative"] for pt in daily_series],
@@ -1224,10 +2343,24 @@ def forecast_spending(
             }
         }
 
-    return {
+    if target_cycle_clean is not None and not matched_any_currency:
+        top_status = "target_cycle_not_found"
+        top_error: Optional[str] = f"Unknown target income cycle: '{target_cycle_clean}'."
+    elif not by_ccy_entries or not matched_any_currency:
+        top_status = "insufficient_data"
+        top_error = None
+    else:
+        top_status = "ok"
+        top_error = None
+
+    result: Dict[str, Any] = {
         "feature": "spending_forecasts",
+        "status": top_status,
         "as_of_date": dataset.as_of_date.isoformat(),
-        "method": "robust_median_daily_variable_plus_recurring_and_commitments",
+        "method": "actual_budget_schedule_projection_plus_robust_variable_rate",
         "currencies": forecasts_out,
         "charts": charts_out,
     }
+    if top_error is not None:
+        result["error"] = top_error
+    return result

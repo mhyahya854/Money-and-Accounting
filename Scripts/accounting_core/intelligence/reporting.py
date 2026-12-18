@@ -62,6 +62,7 @@ def generate_full_intelligence_report(
     unexpected_expenditure: Optional[Dict[str, Decimal | str]] = None,
     max_drilldown_refs: Optional[int] = 500,
     interval: str = "month",
+    forecast_days_override: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run all 10 financial intelligence features once on a shared read-only canonical snapshot."""
     spending = analyze_spending(
@@ -86,6 +87,7 @@ def generate_full_intelligence_report(
         subscription_report=subs_for_currency_models,
         currency=currency,
         target_cycle=income_cycle,
+        forecast_days_override=forecast_days_override,
     )
     inflation = analyze_personal_inflation(
         dataset, country=country, currency=currency, max_detail_items=max_drilldown_refs
@@ -276,6 +278,8 @@ def render_svg_line_chart(
     currency: str,
     width: int = 720,
     height: int = 270,
+    transition_index: Optional[int] = None,
+    transition_label: Optional[str] = None,
 ) -> str:
     """Render deterministic multi-series line chart (`(name, values, color, dashed)`)."""
     all_nums = [_to_float_safe(v) for _, vals, _, _ in series for v in vals if v is not None]
@@ -337,6 +341,21 @@ def render_svg_line_chart(
         elif len(pts) == 1:
             px, py = pts[0].split(",")
             parts.append(f'<circle cx="{px}" cy="{py}" r="3.5" fill="{s_col}"/>')
+
+    # Optional vertical actual-to-forecast transition marker
+    if transition_index is not None and 0 <= transition_index < n:
+        tx_x, _ = _xy(transition_index, min_v)
+        parts.append(
+            f'<line x1="{tx_x:.1f}" y1="{top_pad}" x2="{tx_x:.1f}" y2="{top_pad + plot_h}" '
+            f'stroke="#475569" stroke-width="1.2" stroke-dasharray="4,3"/>'
+        )
+        t_lbl = transition_label or f"Transition {x_labels[transition_index]}"
+        anchor = "end" if tx_x > left_pad + plot_w * 0.72 else "start"
+        lbl_x = tx_x - 4 if anchor == "end" else tx_x + 4
+        parts.append(
+            f'<text x="{lbl_x:.1f}" y="{top_pad + 12}" text-anchor="{anchor}" '
+            f'font-family="Segoe UI, Arial, sans-serif" font-size="9.5" fill="#334e68">{html.escape(t_lbl)}</text>'
+        )
 
     # First & last X labels
     parts.append(f'<text x="{left_pad}" y="{height - 12}" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#486581">{html.escape(str(x_labels[0]))}</text>')
@@ -434,31 +453,94 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
     # 2. Spending Forecasts
     sf = feats["2_spending_forecasts"]
     sf_html = ["<h2>2. Spending Forecasts <span class='badge forecast'>ACTUAL + FORECAST</span></h2>"]
+    if sf.get("status") == "target_cycle_not_found" and not (sf.get("currencies") or {}):
+        sf_html.append(f"<p>{html.escape(str(sf.get('error', 'Target income cycle not found.')))}</p>")
     for ccy, cdata in sorted((sf.get("currencies") or {}).items()):
         if cdata.get("status") != "ok":
             sf_html.append(f"<p>{html.escape(ccy)}: {html.escape(str(cdata.get('message', 'Insufficient data')))}</p>")
             continue
+        pr = cdata["predicted_remaining"]
+        ft = cdata["forecast_cycle_total"]
+        nf = cdata["next_full_cycle_forecast"]
+        ha = cdata["historical_accuracy"]
+        dc = cdata.get("data_completeness") or {}
+        unc = cdata.get("uncertainty") or {}
+        trans_d = cdata.get("actual_to_forecast_transition_date") or cdata["as_of_date"]
         sf_html.append(
             f"<h3>{html.escape(ccy)} — Cycle {html.escape(cdata['target_cycle'])}: Actual to Date {cdata['actual_to_date']} "
-            f"| Predicted Remaining {cdata['predicted_remaining']['expected']} "
-            f"| Forecast Total {cdata['forecast_cycle_total']['expected']} "
-            f"(Range: {cdata['forecast_cycle_total']['lower_bound']} – {cdata['forecast_cycle_total']['upper_bound']})</h3>"
+            f"| Expected Remaining {pr['expected']} "
+            f"(Variable {pr.get('variable_expenses_expected', '0.00')} + Recurring {pr['recurring_subscriptions_included']} + Commitments {pr['known_commitments_included']}) "
+            f"| Forecast Total {ft['expected']} "
+            f"(Lower Scenario: {ft['lower_bound']} – Higher Scenario: {ft['upper_bound']})</h3>"
+        )
+        sf_html.append(
+            f"<p><strong>Actual-to-Forecast Transition:</strong> {html.escape(trans_d)} &nbsp;|&nbsp; "
+            f"<strong>Cycle End Date:</strong> {html.escape(cdata['projected_cycle_end_date'])} "
+            f"({html.escape(str(cdata.get('cycle_boundary_status', cdata.get('duration_source', ''))))}) &nbsp;|&nbsp; "
+            f"<strong>Elapsed / Remaining:</strong> {cdata['elapsed_days']}d / {cdata['remaining_days']}d &nbsp;|&nbsp; "
+            f"<strong>Data Completeness:</strong> {html.escape(str(dc.get('status', 'unknown')))} "
+            f"({dc.get('completed_full_cycles_prior', unc.get('completed_cycles_used', 0))} completed prior cycles)</p>"
+        )
+        sf_html.append(
+            f"<p><strong>Next Full Cycle ({html.escape(str(nf.get('estimated_start_date', '')))} – "
+            f"{html.escape(str(nf.get('estimated_end_date', '')))}, {nf['estimated_days']}d):</strong> "
+            f"Expected {nf['expected']} {html.escape(ccy)} "
+            f"(Lower: {nf['lower_bound']}, Higher: {nf['upper_bound']}; "
+            f"with commitments: {nf.get('expected_including_commitments', nf['expected'])}) &nbsp;|&nbsp; "
+            f"<strong>Historical Accuracy (Out-of-Sample, {ha['cycles_evaluated']} cycles):</strong> "
+            f"Model MAE {ha['mae'] or 'N/A'} / MAPE {ha['mape_pct'] or 'N/A'}% vs "
+            f"Median Baseline MAE {(ha.get('median_baseline') or {}).get('mae') or 'N/A'} / "
+            f"MAPE {(ha.get('median_baseline') or {}).get('mape_pct') or 'N/A'}%</p>"
         )
         ch = ((sf.get("charts") or {}).get(ccy) or {}).get("cumulative_actual_vs_forecast") or {}
         if ch.get("dates"):
+            ch_dates = ch["dates"]
+            t_idx = ch_dates.index(trans_d) if trans_d in ch_dates else None
             sf_html.append(
                 render_svg_line_chart(
                     ch["title"],
-                    ch["dates"],
+                    ch_dates,
                     [
                         ("Actual Spending", ch["actual_series"], "#1D4ED8", False),
                         ("Forecast Expected", ch["forecast_expected_series"], "#047857", True),
-                        ("Forecast Lower", ch["forecast_lower_series"], "#64748B", True),
-                        ("Forecast Upper", ch["forecast_upper_series"], "#B45309", True),
+                        ("Lower Scenario", ch["forecast_lower_series"], "#64748B", True),
+                        ("Higher Scenario", ch["forecast_upper_series"], "#B45309", True),
                     ],
                     currency=ccy,
+                    transition_index=t_idx,
+                    transition_label=f"As-of {trans_d}",
                 )
             )
+        up_rec = cdata.get("upcoming_recurring_expenses") or []
+        if up_rec:
+            sf_html.append("<table><tr><th>Upcoming Recurring Payment</th><th>Expected Date</th><th>Amount</th><th>Cadence</th><th>Rule Basis</th></tr>")
+            for item in up_rec[:50]:
+                sf_html.append(
+                    f"<tr><td>{html.escape(str(item['service']))}</td><td>{html.escape(str(item['expected_date']))}</td>"
+                    f"<td>{html.escape(str(item['amount']))} {html.escape(ccy)}</td>"
+                    f"<td>{html.escape(str(item.get('cadence') or ''))}</td>"
+                    f"<td>{html.escape(str(item.get('rule_kind') or ''))}</td></tr>"
+                )
+            sf_html.append("</table>")
+            if len(up_rec) > 50:
+                sf_html.append(f"<p><em>Showing first 50 of {len(up_rec)} recurring occurrences (full list in JSON report).</em></p>")
+        up_cm = cdata.get("upcoming_known_commitments") or []
+        if up_cm:
+            sf_html.append("<table><tr><th>Confirmed Future Expense</th><th>Expected Date</th><th>Amount</th><th>Category</th></tr>")
+            for item in up_cm[:50]:
+                sf_html.append(
+                    f"<tr><td>{html.escape(str(item['name']))}</td><td>{html.escape(str(item['expected_date']))}</td>"
+                    f"<td>{html.escape(str(item['amount']))} {html.escape(ccy)}</td>"
+                    f"<td>{html.escape(str(item.get('category') or ''))}</td></tr>"
+                )
+            sf_html.append("</table>")
+            if len(up_cm) > 50:
+                sf_html.append(f"<p><em>Showing first 50 of {len(up_cm)} commitments (full list in JSON report).</em></p>")
+        assump = list(cdata.get("assumptions") or [])
+        if unc.get("scenario_note"):
+            assump.append(str(unc["scenario_note"]))
+        if assump:
+            sf_html.append("<ul>" + "".join(f"<li>{html.escape(str(a))}</li>" for a in assump) + "</ul>")
     sections.append("\n".join(sf_html))
 
     # 3. Subscription Intelligence
@@ -702,15 +784,87 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
             ws_sp.add_chart(bc, f"H{hdr_r}")
         r += 2
 
-    # Sheet 3: Spending Forecast + LineChart
+    # Sheet 3: Spending Forecast + Summary + Upcoming Items + LineChart
     ws_sf = wb.create_sheet("2 Spending Forecast")
     r = 1
     for ccy, cdata in sorted((feats["2_spending_forecasts"].get("currencies") or {}).items()):
         if cdata.get("status") != "ok":
+            set_text_cell(ws_sf, r, 1, f"Spending Forecast ({ccy}) — {cdata.get('message', 'Insufficient data')}").font = _BOLD_FONT
+            r += 2
             continue
+        pr = cdata["predicted_remaining"]
+        ft = cdata["forecast_cycle_total"]
+        nf = cdata["next_full_cycle_forecast"]
+        ha = cdata["historical_accuracy"]
+        dc = cdata.get("data_completeness") or {}
+        unc = cdata.get("uncertainty") or {}
+        mb = ha.get("median_baseline") or {}
+        set_text_cell(ws_sf, r, 1, f"Spending Forecast Summary — {cdata['target_cycle']} ({ccy})").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_sf, r, ["Metric", "Value", "Notes / Basis"])
+        r += 1
+        summary_rows = [
+            ("Actual Expenditure to Date", float(Decimal(cdata["actual_to_date"])), f"Through transition date {cdata.get('actual_to_forecast_transition_date', cdata['as_of_date'])}"),
+            ("Expected Remaining Variable Expenses", float(Decimal(pr.get("variable_expenses_expected", "0.00"))), f"Remaining days: {cdata['remaining_days']}"),
+            ("Upcoming Recurring Payments", float(Decimal(pr["recurring_subscriptions_included"])), f"{len(cdata.get('upcoming_recurring_expenses') or [])} scheduled occurrence(s)"),
+            ("Confirmed Future Expenses", float(Decimal(pr["known_commitments_included"])), f"{len(cdata.get('upcoming_known_commitments') or [])} commitment(s)"),
+            ("Expected Future Expenditure", float(Decimal(pr["expected"])), f"Lower: {pr['lower_bound']} | Higher: {pr['upper_bound']}"),
+            ("Expected Cycle Total", float(Decimal(ft["expected"])), f"Lower Scenario: {ft['lower_bound']} | Higher Scenario: {ft['upper_bound']}"),
+            ("Actual-to-Forecast Transition Date", cdata.get("actual_to_forecast_transition_date", cdata["as_of_date"]), f"First forecast date: {cdata.get('first_forecast_date') or 'None'}"),
+            ("Cycle End Date", cdata["projected_cycle_end_date"], f"{cdata.get('cycle_boundary_status', '')} ({cdata.get('duration_source', '')})"),
+            ("Next Complete Cycle Expected", float(Decimal(nf["expected"])), f"{nf.get('estimated_start_date', '')} to {nf.get('estimated_end_date', '')} ({nf['estimated_days']}d; w/ commitments: {nf.get('expected_including_commitments', nf['expected'])})"),
+            ("Data Completeness", str(dc.get("status", "unknown")), f"{dc.get('completed_full_cycles_prior', 0)} completed prior full cycle(s); {unc.get('scenario_note', '')}"),
+            ("Historical Forecast Accuracy (Model)", ha["mae"] or "N/A", f"Out-of-sample MAE ({ha['cycles_evaluated']} cycles), MAPE: {ha['mape_pct'] or 'N/A'}%"),
+            ("Historical Median Baseline Accuracy", mb.get("mae") or "N/A", f"Out-of-sample median MAE, MAPE: {mb.get('mape_pct') or 'N/A'}%"),
+        ]
+        for m_lbl, m_val, m_note in summary_rows:
+            set_text_cell(ws_sf, r, 1, m_lbl)
+            if isinstance(m_val, (int, float)):
+                ws_sf.cell(r, 2, m_val)
+            else:
+                set_text_cell(ws_sf, r, 2, str(m_val))
+            set_text_cell(ws_sf, r, 3, m_note)
+            r += 1
+        r += 1
+
+        up_rec = cdata.get("upcoming_recurring_expenses") or []
+        if up_rec:
+            set_text_cell(ws_sf, r, 1, f"Upcoming Recurring Payments ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_sf, r, ["Service", "Expected Date", "Amount", "Cadence", "Rule Basis"])
+            r += 1
+            for item in up_rec[:200]:
+                set_text_cell(ws_sf, r, 1, str(item["service"]))
+                set_text_cell(ws_sf, r, 2, str(item["expected_date"]))
+                ws_sf.cell(r, 3, float(Decimal(item["amount"])))
+                set_text_cell(ws_sf, r, 4, str(item.get("cadence") or ""))
+                set_text_cell(ws_sf, r, 5, str(item.get("rule_kind") or ""))
+                r += 1
+            if len(up_rec) > 200:
+                set_text_cell(ws_sf, r, 1, f"Showing first 200 of {len(up_rec)} occurrences (full list in JSON report).")
+                r += 1
+            r += 1
+
+        up_cm = cdata.get("upcoming_known_commitments") or []
+        if up_cm:
+            set_text_cell(ws_sf, r, 1, f"Confirmed Future Expenses ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_sf, r, ["Commitment", "Expected Date", "Amount", "Category"])
+            r += 1
+            for item in up_cm[:200]:
+                set_text_cell(ws_sf, r, 1, str(item["name"]))
+                set_text_cell(ws_sf, r, 2, str(item["expected_date"]))
+                ws_sf.cell(r, 3, float(Decimal(item["amount"])))
+                set_text_cell(ws_sf, r, 4, str(item.get("category") or ""))
+                r += 1
+            if len(up_cm) > 200:
+                set_text_cell(ws_sf, r, 1, f"Showing first 200 of {len(up_cm)} commitments (full list in JSON report).")
+                r += 1
+            r += 1
+
         set_text_cell(ws_sf, r, 1, f"Cumulative Actual vs Forecast Spending — {cdata['target_cycle']} ({ccy})").font = _BOLD_FONT
         r += 1
-        _write_table_header(ws_sf, r, ["Date", "Kind", "Actual Cumulative", "Forecast Expected", "Forecast Lower", "Forecast Upper"])
+        _write_table_header(ws_sf, r, ["Date", "Kind", "Actual Cumulative", "Forecast Expected", "Lower Scenario", "Higher Scenario"])
         hdr_r = r
         r += 1
         start_r = r

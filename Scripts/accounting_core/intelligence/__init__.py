@@ -5,6 +5,24 @@ using exact `Decimal` arithmetic, strict currency isolation, and zero AI or inte
 dependency.
 """
 
+from .actual_forecast_primitives import (
+    DEFAULT_POSTED_LOOKBACK_DAYS,
+    MAX_SCHEDULE_OCCURRENCES,
+    ForecastDateContext,
+    ForecastScheduleOccurrence,
+    PostedScheduleTransaction,
+    RecurConfig,
+    ScheduleSpec,
+    adjust_for_weekend,
+    build_forecast_date_context,
+    build_future_schedule_occurrences,
+    get_future_occurrence_dates,
+    get_schedule_dates,
+    get_schedule_occurrence_match_start_date,
+    index_posted_schedule_transactions,
+    index_schedule_occurrences,
+    is_schedule_occurrence_posted,
+)
 from .anomalies import detect_anomalies
 from .budgeting import forecast_financial_position, recommend_budgets
 from .dataset import (
@@ -63,15 +81,22 @@ from .subscriptions import analyze_subscriptions
 from .travel_analysis import analyze_travel_expenditure
 
 __all__ = [
+    "DEFAULT_POSTED_LOOKBACK_DAYS",
     "DateAndBalance",
     "DateAndIntervalTotals",
     "DateRange",
     "DatedSpendingEvent",
     "Day",
+    "ForecastDateContext",
+    "ForecastScheduleOccurrence",
     "IntelligenceDataset",
     "InvalidDateRangeError",
+    "MAX_SCHEDULE_OCCURRENCES",
     "Month",
+    "PostedScheduleTransaction",
     "Quarter",
+    "RecurConfig",
+    "ScheduleSpec",
     "SerialisedTreeNode",
     "SimpleCounterInventory",
     "Tree",
@@ -79,6 +104,7 @@ __all__ = [
     "TxEntry",
     "Week",
     "Year",
+    "adjust_for_weekend",
     "analyze_debts",
     "analyze_personal_inflation",
     "analyze_savings_goals",
@@ -86,6 +112,8 @@ __all__ = [
     "analyze_subscriptions",
     "analyze_travel_expenditure",
     "build_dataset_from_records",
+    "build_forecast_date_context",
+    "build_future_schedule_occurrences",
     "compute_cumulative_linechart",
     "compute_interval_totals",
     "dateranges",
@@ -97,10 +125,16 @@ __all__ = [
     "forecast_financial_position",
     "forecast_spending",
     "generate_full_intelligence_report",
+    "get_future_occurrence_dates",
     "get_interval",
+    "get_schedule_dates",
+    "get_schedule_occurrence_match_start_date",
+    "index_posted_schedule_transactions",
+    "index_schedule_occurrences",
     "infer_income_cycles",
     "intelligence_config_path",
     "interval_ends",
+    "is_schedule_occurrence_posted",
     "load_intelligence_config",
     "load_intelligence_dataset",
     "normalize_measurement",
