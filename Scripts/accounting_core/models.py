@@ -18,7 +18,7 @@ from .constants import CANONICAL_START_DATE, SCHEMA_VERSION, TRANSACTION_TYPES
 from .money import ZERO, money_str, quantize_money, to_decimal
 
 
-@dataclass
+@dataclass(slots=True)
 class AccountRecord:
     account_id: str
     institution: str
@@ -50,7 +50,7 @@ class AccountRecord:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class EvidenceItem:
     evidence_type: str  # Receipt, Invoice, BankScreenshot, SMS, PaymentConfirmation, AdditionalProof
     display_label: str  # Receipt, Bank Screenshot, SMS, etc.
@@ -79,7 +79,7 @@ class EvidenceItem:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class TransactionItem:
     description: str
     category: str
@@ -186,7 +186,7 @@ class TransactionItem:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class SettlementPaymentRecord:
     settlement_tx_id: str
     amount: Decimal
@@ -223,7 +223,7 @@ class SettlementPaymentRecord:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class ObligationRecord:
     obligation_id: str  # e.g. OB-05-01
     obligation_type: str
@@ -390,7 +390,7 @@ class ObligationRecord:
         return obj
 
 
-@dataclass
+@dataclass(slots=True)
 class TransactionRecord:
     transaction_id: str
     account_id: str

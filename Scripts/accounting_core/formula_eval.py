@@ -186,17 +186,22 @@ class WorkbookFormulaEvaluator:
         res = FormulaValidationResult()
         for sheet_name in self.wb.sheetnames:
             ws = self.wb[sheet_name]
-            for row in ws.iter_rows():
-                for cell in row:
-                    if cell.data_type == "f" and isinstance(cell.value, str) and cell.value.startswith("="):
-                        res.formula_count += 1
-                        coord = cell.coordinate
-                        try:
-                            val = self.get_cell_value(sheet_name, coord)
-                            res.evaluated_values[(sheet_name, coord)] = val
-                        except Exception as exc:
-                            res.ok = False
-                            res.errors.append(f"{sheet_name}!{coord} ({cell.value}): {exc}")
+            iter_pop = getattr(ws, "iter_populated_cells", None)
+            cells_iter = (
+                iter_pop()
+                if callable(iter_pop)
+                else (cell for row in ws.iter_rows() for cell in row)
+            )
+            for cell in cells_iter:
+                if cell.data_type == "f" and isinstance(cell.value, str) and cell.value.startswith("="):
+                    res.formula_count += 1
+                    coord = cell.coordinate
+                    try:
+                        val = self.get_cell_value(sheet_name, coord)
+                        res.evaluated_values[(sheet_name, coord)] = val
+                    except Exception as exc:
+                        res.ok = False
+                        res.errors.append(f"{sheet_name}!{coord} ({cell.value}): {exc}")
         return res
 
 
@@ -470,7 +475,9 @@ def validate_workbook_formulas(
             errors=list(pre_evaluated.errors),
         )
     else:
-        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        from .fast_xlsx import load_fast_canonical_workbook
+
+        wb = load_fast_canonical_workbook(workbook_path, data_only=False)
         try:
             evaluator = WorkbookFormulaEvaluator(wb)
             result = evaluator.evaluate_all()
@@ -495,7 +502,7 @@ def validate_workbook_formulas(
                 str(workbook_path),
             ]
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
             except (subprocess.TimeoutExpired, OSError) as exc:
                 result.ok = False
                 result.errors.append(
@@ -516,7 +523,9 @@ def validate_workbook_formulas(
                 return result
 
             result.libreoffice_checked = True
-            wb_calc = openpyxl.load_workbook(recalc_path, data_only=True)
+            from .fast_xlsx import load_fast_canonical_workbook
+
+            wb_calc = load_fast_canonical_workbook(recalc_path, data_only=True)
             try:
                 for (sheet_name, coord), expected in result.evaluated_values.items():
                     if sheet_name not in wb_calc.sheetnames:

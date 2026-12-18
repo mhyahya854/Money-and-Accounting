@@ -196,7 +196,7 @@ def normalize_key(text: Optional[str]) -> str:
     return cleaned
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TxEntry:
     """Read-only wrapper pairing a canonical TransactionRecord with its account & source workbook."""
 
@@ -221,7 +221,7 @@ class TxEntry:
         }
 
 
-@dataclass
+@dataclass(slots=True)
 class TxSpendingEffect:
     """Decomposed spending effect of a single transaction without double-counting."""
 

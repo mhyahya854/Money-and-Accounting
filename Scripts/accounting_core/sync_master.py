@@ -40,6 +40,7 @@ from .excel_engine import (
     verify_workbook_block_formula_semantics,
     workbook_has_content_or_formulas,
 )
+from .fast_xlsx import accelerate_workbook_styles, load_fast_canonical_workbook
 from .formula_eval import WorkbookFormulaEvaluator, validate_workbook_formulas
 from .html_proof import sha256_file
 from .json_records import (
@@ -190,6 +191,7 @@ def synchronize_master_workbook(
     active_session: Optional[TemporaryRollbackSession] = None,
     on_sync_step: Optional[Callable[[str], None]] = None,
     _pre_scan: Optional[Dict[str, Any]] = None,
+    use_libreoffice_if_available: bool = True,
 ) -> Dict[str, Any]:
     """Rebuild `Master Records/<year>/<year>.xlsx` transactionally & strictly one-way from
     canonical account Excel workbooks.
@@ -320,7 +322,7 @@ def synchronize_master_workbook(
 
             acc_wb = None
             try:
-                acc_wb = openpyxl.load_workbook(wb_path, data_only=False)
+                acc_wb = load_fast_canonical_workbook(wb_path, data_only=False)
                 ev = WorkbookFormulaEvaluator(acc_wb)
                 f_res = ev.evaluate_all()
                 preloaded = (acc_wb, ev, f_res)
@@ -400,7 +402,7 @@ def synchronize_master_workbook(
             if not cycle_order:
                 create_blank_master_workbook(staged_master, year=year)
             else:
-                wb = openpyxl.Workbook()
+                wb = accelerate_workbook_styles(openpyxl.Workbook())
                 default_sheet = wb.active
 
                 for cycle_title in cycle_order:
@@ -448,11 +450,15 @@ def synchronize_master_workbook(
                 atomic_save_workbook(wb, staged_master)
                 wb.close()
 
-            sm_wb = openpyxl.load_workbook(staged_master, data_only=False)
+            sm_wb = load_fast_canonical_workbook(staged_master, data_only=False)
             try:
                 sm_ev = WorkbookFormulaEvaluator(sm_wb)
                 sm_eval = sm_ev.evaluate_all()
-                formula_res = validate_workbook_formulas(staged_master, pre_evaluated=sm_eval)
+                formula_res = validate_workbook_formulas(
+                    staged_master,
+                    use_libreoffice_if_available=use_libreoffice_if_available,
+                    pre_evaluated=sm_eval,
+                )
                 if not formula_res.ok:
                     raise RuntimeError(f"Master workbook formula validation failed: {formula_res.errors}")
                 master_sem = verify_workbook_block_formula_semantics(

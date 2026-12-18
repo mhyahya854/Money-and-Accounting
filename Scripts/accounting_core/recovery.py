@@ -669,7 +669,9 @@ def scan_canonical_workbooks(
                     empty_wb_shas[wb_key] = wb_sha
                     lb_info: Dict[str, Any] = {}
                 else:
-                    wb = openpyxl.load_workbook(wb_path, data_only=False)
+                    from .fast_xlsx import load_fast_canonical_workbook
+
+                    wb = load_fast_canonical_workbook(wb_path, data_only=False)
                     try:
                         ev = WorkbookFormulaEvaluator(wb)
                         formula_res = ev.evaluate_all()
@@ -2096,14 +2098,27 @@ def inspect_and_recover_interruption(
                 except Exception:
                     pass
 
-        all_committed, scan_errors = scan_all_committed_transactions_detailed(
-            paths, registry, ignore_missing_year_dirs=planned_in_flight_dirs
+        _non_commit_ops = {"sync_master", "account_management", "obligation_due_date_update", "bank_statement"}
+        needs_commit_scan = any(
+            str(cp.get("stage") or "") != "CORRUPTED"
+            and str(cp.get("operation_type") or "transaction_commit") not in _non_commit_ops
+            and not Path(str(cp.get("_checkpoint_file_rel") or "")).name.startswith(
+                ("checkpoint_sync_master_", "checkpoint_account_", "checkpoint_duedate_", "checkpoint_bank_statement_")
+            )
+            for cp in pending
         )
-        committed_nums = sorted(
-            (parse_canonical_tx_number(tid), tid)
-            for tid in all_committed
-            if parse_canonical_tx_number(tid) is not None
-        )
+        if needs_commit_scan:
+            all_committed, scan_errors = scan_all_committed_transactions_detailed(
+                paths, registry, ignore_missing_year_dirs=planned_in_flight_dirs
+            )
+            committed_nums = sorted(
+                (parse_canonical_tx_number(tid), tid)
+                for tid in all_committed
+                if parse_canonical_tx_number(tid) is not None
+            )
+        else:
+            all_committed, scan_errors = set(), []
+            committed_nums = []
 
         reports: List[Dict[str, Any]] = []
         overall_ok = True

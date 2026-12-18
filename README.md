@@ -9,10 +9,10 @@ A durable, self-contained, local-first personal accounting system designed to ru
 - **HTML** preserves lossless, immutable, 100% offline transaction proofs with byte-exact file extraction and complete multi-page PDF previews.
 - **AI is optional**: identical verified inputs produce identical accounting results whether operated manually, by a 360M-parameter local model, by a cloud AI, or by Python scripts alone.
 
-> **Current Status — Development Foundation & Audit Rounds 1–2 Complete (Live Accounting Not Yet Started):**
-> All workbooks are initialized as blank/uninitialized templates. Actual opening balances, opening account dates, initial income-cycle dates, cross-year cycle policy, and historical pre-21 December 2026 conventions remain intentionally deferred until authorized by the owner.
+> **Current Status — Offline Preservation, All 10 Financial Intelligence Features, 78/78 Regression Suite & 800,000-Transaction Stress Test Complete (Live Accounting Not Yet Started):**
+> All live local workbooks remain blank/uninitialized templates. Actual opening balances, opening account dates, initial income-cycle dates, cross-year cycle policy, and historical pre-21 December 2026 conventions remain intentionally deferred until authorized by the owner. See `Plan for the Finances.md` for complete verified results.
 >
-> **Verification Scope Note:** Formula recalculation and visual rendering have been verified on Windows using open-source **LibreOffice Calc (`26.8.3.1`)** (tracked synthetic screenshots and visual inspection report in `Scripts/Tests/Audit_Round2_Visual_Report/VISUAL_INSPECTION_REPORT.md`). Real offline local `PP-OCR` and `PaddleOCR-VL-1.8-0.9B` end-to-end workflows have been verified on Windows. Microsoft Excel is not installed on the development workstation and has not been natively tested. CachyOS dependency scripts and specifications are prepared for reproducibility, but native CachyOS installation and execution have not yet been verified on a booted CachyOS machine.
+> **Verification Scope Note:** Formula recalculation and visual rendering have been verified on Windows using open-source **LibreOffice Calc (`26.8.3.1`)** (tracked synthetic screenshots and visual inspection report in `Scripts/Tests/Audit_Round2_Visual_Report/VISUAL_INSPECTION_REPORT.md`). Real offline local `PP-OCR` and `PaddleOCR-VL-1.8-0.9B` end-to-end workflows, isolated offline Windows `.venv` reconstruction, all 78 automated tests, and an isolated 800,000-transaction / 30-year synthetic stress test have been verified on Windows. Microsoft Excel is not installed on the development workstation and has not been natively tested. CachyOS wheels (114/114), Arch system package closure (223/223), Python 3.11.9 standalone runtime, SHA-256 manifests, and `setup_cachyos.sh` (`OFFLINE_INSTALL=1`) are preserved and integrity-verified, but native CachyOS installation and execution remain to be tested on a booted CachyOS machine.
 
 ---
 
@@ -105,7 +105,7 @@ chmod +x setup_cachyos.sh
 ./setup_cachyos.sh
 ```
 
-*(If Arch/CachyOS default Python is newer than 3.13, pass `PYTHON_BIN=python3.11 ./setup_cachyos.sh`.)*
+*(If Arch/CachyOS default Python is newer than 3.13, pass `PYTHON_BIN=python3.11 ./setup_cachyos.sh`, or reconstruct fully offline with `OFFLINE_INSTALL=1 PYTHON_STANDALONE_TAR="<path-to-cpython-3.11.9-linux.tar.gz>" ./setup_cachyos.sh`.)*
 
 ---
 
@@ -154,6 +154,7 @@ MONEY AND ACCOUNTING
 [6] Account Management
 [7] Review & Clean Up Retained Raw Evidence
 [8] Process Bank Statements
+[9] Financial Intelligence & Charts (Read-Only)
 [0] Exit
 ```
 
@@ -215,6 +216,15 @@ python Scripts\Transaction.py --command sync-master --year 2026 --master-approva
 
 # Interruption inspection & safe rollback / forward-recovery
 python Scripts\Transaction.py --command recover
+
+# Read-only Financial Intelligence (all 10 features + optional offline JSON/HTML SVG/XLSX chart export)
+python Scripts\Transaction.py --command intelligence --intel-feature all --export-dir "Scripts/Z-Temporary/IntelReport"
+python Scripts\Transaction.py --command intelligence --intel-feature inflation --country "Malaysia"
+python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-cycles 6 --delayed-income-days 10
+
+# Prospective Savings Goal configuration & optional explicit Obligation Due Dates (owner-approved)
+python Scripts\Transaction.py --command set-goal --payload goal.json --approve
+python Scripts\Transaction.py --command set-obligation-due-date --tx-id 05 --obligation-id OB-05-01 --due-date 2027-02-15 --approve
 ```
 
 > **Local Approval Boundary (Transparent Limitation):** Persisted approval records (`Scripts/Z-Temporary/approval_*.json`) cryptographically bind each owner approval to the exact `payload_sha256`, every source evidence SHA-256, and (for deletion) the finalized HTML proof SHA-256 so any post-approval tampering invalidates the approval and routine AI CLI execution stops cleanly at an interactive human gate. Because the system runs locally without OS-level multi-user privilege separation or external hardware signing keys, a local process running under the owner's own OS account with arbitrary filesystem write access could theoretically craft local files directly — this guard enforces workflow separation and tamper detection, not OS-level adversarial sandboxing.

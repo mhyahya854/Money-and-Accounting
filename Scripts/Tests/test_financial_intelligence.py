@@ -1411,3 +1411,129 @@ def test_review_pass1_regressions_held_funds_shared_inflation_units_and_bounds(t
     assert g1["cycles_until_target_date"] == 1
     assert g1["required_contribution_per_cycle"] == "100.00"
     assert g1["on_track_for_target_date"] is True
+
+
+def test_fi_09_phase5_fast_xlsx_parity_and_anomaly_cap(tmp_path: Path, monkeypatch):
+    """Phase 5 regressions: fast_xlsx exact OpenPyXL parity + monkeypatch fallback + bounded anomaly export."""
+    from accounting_core.excel_engine import compute_workbook_financial_digest, parse_canonical_workbook
+    from accounting_core.fast_xlsx import FastWorkbook, accelerate_workbook_styles, load_fast_canonical_workbook
+    from accounting_core.formula_eval import WorkbookFormulaEvaluator
+    from accounting_core.intelligence import TxEntry, build_dataset_from_records
+    from accounting_core.models import TransactionItem, TransactionRecord
+
+    paths, reg, cat = _init_isolated_workspace(tmp_path / "ws_fast_xlsx")
+    _commit_payload(
+        paths, reg, cat,
+        {
+            "account_id": "A006", "transaction_type": "purchase", "title": "Parity Grocery",
+            "local_date": "2026-12-26", "local_time": "14:15:00", "country": "Malaysia",
+            "income_cycle": "Cycle 1", "opening_balance": "500.00",
+            "items": [{
+                "description": "Basmati Rice 2kg", "category": "Basic Needs", "subcategory": "Rice",
+                "pre_tax_price": "22.50", "tax_amount": "0.00", "tax_mode": "exempt",
+                "product_key": "basmati_rice", "unit_quantity": "2", "unit_of_measure": "kg",
+            }],
+        },
+    )
+    acc = reg.get_account("A006")
+    wb_path = paths.account_workbook(acc.relative_folder, 2026)
+
+    # 1. Exact parity between FastWorkbook and openpyxl.load_workbook
+    fast_wb = load_fast_canonical_workbook(wb_path, data_only=False)
+    std_wb = openpyxl.load_workbook(wb_path, data_only=False)
+    try:
+        assert isinstance(fast_wb, FastWorkbook)
+        assert fast_wb.sheetnames == std_wb.sheetnames
+        fast_eval_obj = WorkbookFormulaEvaluator(fast_wb)
+        std_eval_obj = WorkbookFormulaEvaluator(std_wb)
+        fast_ev = fast_eval_obj.evaluate_all()
+        std_ev = std_eval_obj.evaluate_all()
+        assert fast_ev.ok and std_ev.ok
+        assert fast_ev.evaluated_values == std_ev.evaluated_values
+        fast_txs, _ = parse_canonical_workbook(wb_path, acc, paths.root, _preloaded=(fast_wb, fast_eval_obj, fast_ev))
+        std_txs, _ = parse_canonical_workbook(wb_path, acc, paths.root, _preloaded=(std_wb, std_eval_obj, std_ev))
+        assert len(fast_txs) == len(std_txs) == 1
+        assert fast_txs[0] == std_txs[0]
+    finally:
+        fast_wb.close()
+        std_wb.close()
+
+    fast_digest = compute_workbook_financial_digest(wb_path)
+
+    # 2. Monkeypatching openpyxl.load_workbook causes load_fast_canonical_workbook to delegate transparently
+    seen: list[str] = []
+    orig_load = openpyxl.load_workbook
+
+    def _spy(filename, *args, **kwargs):
+        seen.append(Path(filename).name)
+        return orig_load(filename, *args, **kwargs)
+
+    monkeypatch.setattr(openpyxl, "load_workbook", _spy)
+    delegated_wb = load_fast_canonical_workbook(wb_path, data_only=False)
+    try:
+        assert not isinstance(delegated_wb, FastWorkbook)
+        assert wb_path.name in seen
+    finally:
+        delegated_wb.close()
+    std_digest = compute_workbook_financial_digest(wb_path)
+    assert fast_digest == std_digest
+    monkeypatch.undo()
+
+    # 3. accelerate_workbook_styles preserves workbook integrity
+    wb_styled = accelerate_workbook_styles(openpyxl.Workbook())
+    wb_styled.active["A1"] = "OK"
+    assert wb_styled.active["A1"].value == "OK"
+    wb_styled.close()
+
+    # 4. detect_anomalies max_alerts cap preserves exact summary totals while bounding returned list
+    dup_entries = [
+        TxEntry(
+            TransactionRecord(
+                transaction_id=f"{i:02d}",
+                account_id=acc.account_id,
+                account_display_name=acc.display_name,
+                currency=acc.currency,
+                transaction_type="purchase",
+                flow_direction="outgoing",
+                title="Same Cafe",
+                summary_description="Same Cafe",
+                primary_category="Dining",
+                primary_subcategory="Cafés",
+                local_date=date(2027, 1, 10 + (i // 3)),
+                local_time=time(10 + (i % 3), 0),
+                country="Malaysia",
+                income_cycle="Cycle 1",
+                items=[
+                    TransactionItem(
+                        description="Coffee",
+                        category="Dining",
+                        subcategory="Cafés",
+                        pre_tax_price=Decimal("50.00"),
+                        tax_amount=Decimal("0.00"),
+                        final_price=Decimal("50.00"),
+                    )
+                ],
+                verified_total=Decimal("50.00"),
+                balance_before=Decimal("500.00"),
+                balance_after=Decimal("450.00"),
+            ),
+            acc,
+            2027,
+            "Accounts/Maybank/2027/2027.xlsx",
+        )
+        for i in range(1, 10)
+    ]
+    ds_dup = build_dataset_from_records(
+        project_root=tmp_path, accounts=[acc], entries=dup_entries,
+        account_balances={"A006": Decimal("100.00")}, as_of_date=date(2027, 1, 20),
+    )
+    full_an = detect_anomalies(ds_dup, max_alerts=None)
+    capped_an = detect_anomalies(ds_dup, max_alerts=2)
+    assert full_an["summary"]["total_alerts"] >= 3
+    assert capped_an["summary"]["total_alerts"] == full_an["summary"]["total_alerts"]
+    assert capped_an["summary"]["by_rule"] == full_an["summary"]["by_rule"]
+    assert capped_an["summary"]["by_severity"] == full_an["summary"]["by_severity"]
+    assert capped_an["summary"]["alerts_returned"] == 2
+    assert capped_an["summary"]["alerts_truncated"] is True
+    assert len(capped_an["alerts"]) == 2
+

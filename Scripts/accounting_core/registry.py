@@ -32,6 +32,7 @@ from .excel_engine import (
     get_latest_account_balance,
     set_text_cell,
 )
+from .fast_xlsx import accelerate_workbook_styles, load_fast_canonical_workbook
 from .locking import ExecutionLock
 from .models import AccountRecord
 from .money import ZERO, quantize_money
@@ -310,7 +311,7 @@ def create_account_registry_workbook(
     date_added: Optional[str] = None,
 ) -> Path:
     """Create a formatted Account Registry workbook (live or template)."""
-    wb = openpyxl.Workbook()
+    wb = accelerate_workbook_styles(openpyxl.Workbook())
     ws_acc = wb.active
     ws_acc.title = "Accounts"
 
@@ -444,13 +445,15 @@ def _append_reservation_row(
     local_time_str: str = "",
     source_fingerprint: str = "",
     original_filenames: Optional[List[str]] = None,
-) -> None:
-    next_row = ws_res.max_row + 1
+    row_idx: Optional[int] = None,
+    reserved_at: Optional[str] = None,
+) -> int:
+    next_row = row_idx if row_idx is not None else (ws_res.max_row + 1)
     row_vals = [
         tx_id,
         account_id,
         status,
-        datetime.now().isoformat(timespec="seconds"),
+        reserved_at if reserved_at is not None else datetime.now().isoformat(timespec="seconds"),
         local_date_str,
         local_time_str,
         source_fingerprint,
@@ -459,10 +462,11 @@ def _append_reservation_row(
     for c_idx, val in enumerate(row_vals, start=1):
         set_text_cell(ws_res, next_row, c_idx, val)
     _style_data_row(ws_res, next_row, len(RESERVATION_HEADERS), zebra=(next_row % 2 == 0))
+    return next_row
 
 
 def _create_reservation_archive_workbook(title_label: str) -> openpyxl.Workbook:
-    wb = openpyxl.Workbook()
+    wb = accelerate_workbook_styles(openpyxl.Workbook())
     ws = wb.active
     ws.title = "Number Reservations"
     ws.merge_cells("A1:H1")
@@ -720,7 +724,7 @@ class AccountRegistry:
 
         wb_rel = self.paths.to_relative_posix(wb_path)
         discovered: List[Dict[str, Any]] = []
-        acc_wb = openpyxl.load_workbook(wb_path, data_only=False, read_only=True)
+        acc_wb = load_fast_canonical_workbook(wb_path, data_only=False)
         try:
             for sheet_name in acc_wb.sheetnames:
                 ws = acc_wb[sheet_name]
@@ -970,7 +974,7 @@ class AccountRegistry:
                         f"IMMUTABILITY VIOLATION: Reservation archive '{rel}' SHA-256 mismatch "
                         f"(expected {exp_sha[:12]}..., found {actual_sha[:12]}...)."
                     )
-                awb = openpyxl.load_workbook(arch_path, data_only=False, read_only=True)
+                awb = load_fast_canonical_workbook(arch_path, data_only=False)
                 try:
                     ws = awb["Number Reservations"]
                     raw_rows: List[Tuple[int, Tuple[Any, ...]]] = []
@@ -1120,19 +1124,23 @@ class AccountRegistry:
                         )
                         try:
                             nws = new_awb["Number Reservations"]
+                            next_arch_r = 3
                             for r in merged:
-                                _append_reservation_row(
-                                    nws,
-                                    r["tx_id"],
-                                    r["account_id"],
-                                    r["status"],
-                                    local_date_str=r["local_date"],
-                                    local_time_str=r["local_time"],
-                                    source_fingerprint=r["source_fingerprint"],
-                                    original_filenames=r["original_filenames"],
+                                next_arch_r = (
+                                    _append_reservation_row(
+                                        nws,
+                                        r["tx_id"],
+                                        r["account_id"],
+                                        r["status"],
+                                        local_date_str=r["local_date"],
+                                        local_time_str=r["local_time"],
+                                        source_fingerprint=r["source_fingerprint"],
+                                        original_filenames=r["original_filenames"],
+                                        row_idx=next_arch_r,
+                                        reserved_at=r["reserved_at"],
+                                    )
+                                    + 1
                                 )
-                                # Preserve original reservation timestamp accurately
-                                nws.cell(row=nws.max_row, column=4, value=r["reserved_at"])
                             atomic_save_workbook(new_awb, arch_path)
                         finally:
                             new_awb.close()
@@ -1152,21 +1160,27 @@ class AccountRegistry:
                         archived_keys.append(key)
 
                     # Rebuild active Number Reservations sheet with ONLY remaining rows
+                    accelerate_workbook_styles(wb)
                     ws_res = wb["Number Reservations"]
                     if ws_res.max_row > 2:
                         ws_res.delete_rows(3, ws_res.max_row - 2)
+                    next_keep_r = 3
                     for r in keep_rows:
-                        _append_reservation_row(
-                            ws_res,
-                            r["tx_id"],
-                            r["account_id"],
-                            r["status"],
-                            local_date_str=r["local_date"],
-                            local_time_str=r["local_time"],
-                            source_fingerprint=r["source_fingerprint"],
-                            original_filenames=r["original_filenames"],
+                        next_keep_r = (
+                            _append_reservation_row(
+                                ws_res,
+                                r["tx_id"],
+                                r["account_id"],
+                                r["status"],
+                                local_date_str=r["local_date"],
+                                local_time_str=r["local_time"],
+                                source_fingerprint=r["source_fingerprint"],
+                                original_filenames=r["original_filenames"],
+                                row_idx=next_keep_r,
+                                reserved_at=r["reserved_at"],
+                            )
+                            + 1
                         )
-                        ws_res.cell(row=ws_res.max_row, column=4, value=r["reserved_at"])
 
                     # Persist updated Reservation Archive Index in System State
                     ws_state = wb["System State"]

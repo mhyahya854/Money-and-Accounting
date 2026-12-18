@@ -37,6 +37,7 @@ from .constants import (
     TABLE_THEMES,
     TRANSACTION_TYPES,
 )
+from .fast_xlsx import accelerate_workbook_styles, load_fast_canonical_workbook
 from .formula_eval import TOKEN_RE, FormulaValidationResult, WorkbookFormulaEvaluator
 from .models import (
     AccountRecord,
@@ -224,7 +225,7 @@ def _normalize_xlsx_zip_deterministically(src_xlsx: Path, dst_xlsx: Path) -> Non
     """
     with zipfile.ZipFile(src_xlsx, "r") as zin:
         entries = sorted(zin.infolist(), key=lambda info: info.filename)
-        with zipfile.ZipFile(dst_xlsx, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        with zipfile.ZipFile(dst_xlsx, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as zout:
             for info in entries:
                 raw = zin.read(info.filename)
                 if info.filename == "docProps/core.xml":
@@ -284,7 +285,10 @@ def atomic_save_workbook(
     raw_path = Path(raw_tmp)
     tmp_path = Path(norm_tmp)
     try:
-        wb.save(raw_path)
+        from openpyxl.writer.excel import ExcelWriter
+
+        with zipfile.ZipFile(raw_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as raw_archive:
+            ExcelWriter(wb, raw_archive).save()
         _normalize_xlsx_zip_deterministically(raw_path, tmp_path)
         _fsync_file(tmp_path)
         raw_path.unlink(missing_ok=True)
@@ -553,6 +557,7 @@ def ensure_cycle_worksheet(
     is_master: bool = False,
 ) -> Any:
     existing_sn = resolve_cycle_sheet_name(wb, cycle_title)
+    accelerate_workbook_styles(wb)
     if existing_sn is not None:
         ws = wb[existing_sn]
         if not is_master and opening_balance is not None and ws["H4"].value is None:
@@ -630,7 +635,7 @@ def get_latest_account_balance(
             if target_sheet is not None and target_sheet in by_sheet:
                 bal, row = by_sheet[target_sheet]
                 return bal, target_sheet, row
-    wb = openpyxl.load_workbook(workbook_path, data_only=False)
+    wb = load_fast_canonical_workbook(workbook_path, data_only=False)
     try:
         evaluator = WorkbookFormulaEvaluator(wb)
 
@@ -1537,6 +1542,7 @@ def rebuild_sheet_with_transactions(
     master_balance_overrides: Optional[Dict[Tuple[str, str], Decimal]] = None,
 ) -> Any:
     existing_sn = resolve_cycle_sheet_name(wb, cycle_title)
+    accelerate_workbook_styles(wb)
     existing_idx = None
     if existing_sn is not None:
         existing_idx = wb.sheetnames.index(existing_sn)
@@ -1749,20 +1755,26 @@ def _parse_proof_labels_to_evidence(
 
 def workbook_has_content_or_formulas(workbook_path: Path) -> bool:
     """Fast read-only check whether a workbook contains any transaction blocks or formulas/errors."""
-    ro_wb = openpyxl.load_workbook(workbook_path, data_only=False, read_only=True)
+    ro_wb = load_fast_canonical_workbook(workbook_path, data_only=False)
     try:
         for sn in ro_wb.sheetnames:
             rws = ro_wb[sn]
-            for row in rws.iter_rows(min_row=1, max_col=10):
-                b_val = row[1].value if len(row) > 1 else None
-                if isinstance(b_val, str) and b_val.strip().startswith("TRANSACTION "):
+            iter_pop = getattr(rws, "iter_populated_cells", None)
+            cells_iter = (
+                iter_pop()
+                if callable(iter_pop)
+                else (cell for row in rws.iter_rows(min_row=1, max_col=10) for cell in row)
+            )
+            for cell in cells_iter:
+                if cell.column > 10:
+                    continue
+                v = cell.value
+                if cell.column == 2 and isinstance(v, str) and v.strip().startswith("TRANSACTION "):
                     return True
-                for cell in row:
-                    v = cell.value
-                    if cell.data_type == "f" and isinstance(v, str) and v.startswith("="):
-                        return True
-                    if isinstance(v, str) and v.strip().startswith("#"):
-                        return True
+                if cell.data_type == "f" and isinstance(v, str) and v.startswith("="):
+                    return True
+                if isinstance(v, str) and v.strip().startswith("#"):
+                    return True
         return False
     finally:
         ro_wb.close()
@@ -2133,7 +2145,7 @@ def parse_canonical_workbook(
     if owns_wb:
         if not workbook_has_content_or_formulas(workbook_path) and out_latest_balances is None:
             return [], FormulaValidationResult(ok=True, formula_count=0)
-        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        wb = load_fast_canonical_workbook(workbook_path, data_only=False)
         evaluator = WorkbookFormulaEvaluator(wb)
         formula_res = evaluator.evaluate_all()
     else:
@@ -2383,7 +2395,7 @@ def read_canonical_workbook_summary(
 ) -> Dict[str, Any]:
     owns_wb = _preloaded is None
     if owns_wb:
-        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        wb = load_fast_canonical_workbook(workbook_path, data_only=False)
         evaluator = WorkbookFormulaEvaluator(wb)
         eval_res = evaluator.evaluate_all()
     else:
@@ -2497,7 +2509,7 @@ def parse_master_workbook(
     """Read-only full financial parser for Master workbooks (handles mixed accounts & currencies)."""
     owns_wb = _preloaded is None
     if owns_wb:
-        wb = openpyxl.load_workbook(master_path, data_only=False)
+        wb = load_fast_canonical_workbook(master_path, data_only=False)
         evaluator = WorkbookFormulaEvaluator(wb)
         formula_res = evaluator.evaluate_all()
     else:
@@ -2663,7 +2675,7 @@ def verify_workbook_block_formula_semantics(
     """Read-only semantic accounting verification of Excel formulas and running-balance continuity."""
     owns_wb = _preloaded is None
     if owns_wb:
-        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        wb = load_fast_canonical_workbook(workbook_path, data_only=False)
         evaluator = WorkbookFormulaEvaluator(wb)
         eval_res = evaluator.evaluate_all()
     else:
@@ -2899,7 +2911,7 @@ def compute_workbook_financial_digest(
     """
     owns_wb = _preloaded is None
     if owns_wb:
-        wb = openpyxl.load_workbook(workbook_path, data_only=False)
+        wb = load_fast_canonical_workbook(workbook_path, data_only=False)
         evaluator = WorkbookFormulaEvaluator(wb)
     else:
         wb, evaluator = _preloaded
@@ -2908,10 +2920,12 @@ def compute_workbook_financial_digest(
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
             rows_data: List[List[Any]] = []
-            for r in range(1, ws.max_row + 1):
+            max_r = ws.max_row
+            max_c = min(ws.max_column, 12)
+            for r in range(1, max_r + 1):
                 row_vals: List[Any] = []
                 non_empty = False
-                for c in range(1, min(ws.max_column, 12) + 1):
+                for c in range(1, max_c + 1):
                     cell = ws.cell(r, c)
                     v = cell.value
                     link = cell.hyperlink.target if cell.hyperlink else None

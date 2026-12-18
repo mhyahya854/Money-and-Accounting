@@ -94,6 +94,7 @@ def detect_anomalies(
     currency: Optional[str] = None,
     account_id: Optional[str] = None,
     duplicate_window_hours: int = 48,
+    max_alerts: Optional[int] = 10_000,
 ) -> Dict[str, Any]:
     """Feature 6 — Deterministic, explainable financial anomaly detection."""
     from .subscriptions import analyze_subscriptions
@@ -448,15 +449,20 @@ def detect_anomalies(
         by_rule[a["rule"]] += 1
         by_severity[a["severity"]] += 1
 
+    total_alerts = len(alerts_sorted)
+    returned_alerts = alerts_sorted[:max_alerts] if (max_alerts is not None and total_alerts > max_alerts) else alerts_sorted
+
     return {
         "feature": "anomaly_detection",
         "as_of_date": dataset.as_of_date.isoformat(),
         "method": "explainable_rules_and_robust_median_mad_iqr",
         "disclaimer": _DISCLAIMER,
         "summary": {
-            "total_alerts": len(alerts_sorted),
+            "total_alerts": total_alerts,
+            "alerts_returned": len(returned_alerts),
+            "alerts_truncated": len(returned_alerts) < total_alerts,
             "by_severity": dict(sorted(by_severity.items())),
             "by_rule": dict(sorted(by_rule.items())),
         },
-        "alerts": alerts_sorted,
+        "alerts": returned_alerts,
     }
