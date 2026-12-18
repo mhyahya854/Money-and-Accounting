@@ -3650,13 +3650,27 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 country=args.country,
                 horizon_cycles=args.horizon_cycles,
                 delayed_income_days=args.delayed_income_days,
+                interval=args.interval,
             )
             if args.export_dir:
                 out_dir = paths.resolve_relative(args.export_dir)
                 rep["exported_files"] = export_full_report_bundle(rep, out_dir)
             return rep
         if feat == "spending":
-            return {"ok": True, **analyze_spending(ds, income_cycle=args.income_cycle, year=args.year, start_date=start_d, end_date=end_d, account_id=args.account_id, currency=args.currency, country=args.country)}
+            return {
+                "ok": True,
+                **analyze_spending(
+                    ds,
+                    income_cycle=args.income_cycle,
+                    year=args.year,
+                    start_date=start_d,
+                    end_date=end_d,
+                    account_id=args.account_id,
+                    currency=args.currency,
+                    country=args.country,
+                    interval=args.interval,
+                ),
+            }
         if feat == "spending-forecast":
             return {"ok": True, **forecast_spending(ds, currency=args.currency, target_cycle=args.income_cycle)}
         if feat == "subscriptions":
@@ -3783,6 +3797,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Financial intelligence feature to compute (default: all).",
     )
     p.add_argument("--income-cycle", default=None, help="Optional income-cycle filter for financial intelligence.")
+    p.add_argument(
+        "--interval",
+        choices=["day", "week", "month", "quarter", "year"],
+        default="month",
+        help="Calendar interval for Spending Analysis interval totals (default: month).",
+    )
     p.add_argument("--country", default=None, help="Optional verified physical country filter.")
     p.add_argument("--as-of-date", default=None, help="Optional ISO YYYY-MM-DD as-of date for reports/aging.")
     p.add_argument("--horizon-cycles", type=int, default=6, help="Projection horizon in income cycles.")

@@ -61,6 +61,7 @@ def generate_full_intelligence_report(
     delayed_income_days: int = 0,
     unexpected_expenditure: Optional[Dict[str, Decimal | str]] = None,
     max_drilldown_refs: Optional[int] = 500,
+    interval: str = "month",
 ) -> Dict[str, Any]:
     """Run all 10 financial intelligence features once on a shared read-only canonical snapshot."""
     spending = analyze_spending(
@@ -73,6 +74,7 @@ def generate_full_intelligence_report(
         currency=currency,
         country=country,
         max_drilldown_refs=max_drilldown_refs,
+        interval=interval,
     )
     subscriptions = analyze_subscriptions(dataset, currency=currency, account_id=account_id)
     # Currency-wide forecasts & budgets must never drop subscriptions billed to other accounts
@@ -411,6 +413,22 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
         ic = ch.get("income_cycle_comparison") or {}
         if ic.get("labels"):
             sp_html.append(render_svg_bar_chart(ic["title"], ic["labels"], ic["personal_net_values"], currency=ccy, keep_tail=True))
+        iv = ch.get("interval_totals") or {}
+        if iv.get("labels"):
+            sp_html.append(render_svg_bar_chart(iv["title"], iv["labels"], iv["personal_net_values"], currency=ccy, bar_color="#047857", keep_tail=True))
+        cs = ch.get("cumulative_spending") or {}
+        if cs.get("dates"):
+            sp_html.append(
+                render_svg_line_chart(
+                    cs["title"],
+                    cs["dates"],
+                    [
+                        ("Cumulative Personal Net", cs["personal_net_cumulative"], "#1D4ED8", False),
+                        ("Cumulative Gross Outflow", cs["gross_outflow_cumulative"], "#64748B", True),
+                    ],
+                    currency=ccy,
+                )
+            )
     sections.append("\n".join(sp_html))
 
     # 2. Spending Forecasts
@@ -655,6 +673,33 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
             pie.add_data(Reference(ws_sp, min_col=3, min_row=hdr_r, max_row=end_r), titles_from_data=True)
             pie.set_categories(Reference(ws_sp, min_col=1, min_row=start_r, max_row=end_r))
             ws_sp.add_chart(pie, f"H{hdr_r}")
+        r += 2
+
+    sp_interval_key = feats["1_spending_analysis"].get("interval", "month")
+    for ccy, cdata in sorted((feats["1_spending_analysis"].get("currencies") or {}).items()):
+        intervals_list = cdata.get("by_interval") or []
+        if not intervals_list:
+            continue
+        set_text_cell(ws_sp, r, 1, f"Spending by Interval ({sp_interval_key}, {ccy}) — ACTUAL").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_sp, r, ["Period", "Begin", "End", "Personal Net Spend", "Gross Outflow"])
+        hdr_r = r
+        r += 1
+        start_r = r
+        for iv_row in intervals_list:
+            set_text_cell(ws_sp, r, 1, iv_row["label"])
+            set_text_cell(ws_sp, r, 2, iv_row["begin"])
+            set_text_cell(ws_sp, r, 3, iv_row["end_inclusive"])
+            ws_sp.cell(r, 4, float(Decimal(iv_row["personal_net_spend"])))
+            ws_sp.cell(r, 5, float(Decimal(iv_row["gross_outflow"])))
+            r += 1
+        end_r = r - 1
+        if end_r >= start_r:
+            bc = BarChart()
+            bc.title = f"Interval Spending ({sp_interval_key}, {ccy})"
+            bc.add_data(Reference(ws_sp, min_col=4, max_col=5, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+            bc.set_categories(Reference(ws_sp, min_col=1, min_row=start_r, max_row=end_r))
+            ws_sp.add_chart(bc, f"H{hdr_r}")
         r += 2
 
     # Sheet 3: Spending Forecast + LineChart

@@ -33,6 +33,7 @@ from ..models import AccountRecord, TransactionRecord
 from ..money import ZERO, quantize_money
 from ..paths import ProjectPaths, atomic_write_json, discover_account_workbooks, format_unreadable_wb_error
 from ..registry import AccountRegistry
+from .fava_primitives import ONE_DAY, slice_entry_dates
 
 D_ZERO = ZERO
 D_HUNDRED = Decimal("100")
@@ -205,6 +206,11 @@ class TxEntry:
     year: int
     workbook_rel: str
 
+    @property
+    def date(self) -> date:
+        """Local transaction date (supports Fava `slice_entry_dates` binary search)."""
+        return self.tx.local_date
+
     def source_ref(self) -> Dict[str, Any]:
         return {
             "transaction_id": self.tx.transaction_id,
@@ -251,7 +257,9 @@ class IntelligenceDataset:
     config: Dict[str, Any]
     travel_timeline: Dict[str, Any]
     scan_errors: List[str] = field(default_factory=list)
+    future_excluded_count: int = 0
     _effect_cache: Dict[int, TxSpendingEffect] = field(default_factory=dict, repr=False, compare=False)
+    _effect_cache_as_of: Optional[date] = field(default=None, repr=False, compare=False)
 
     def essential_categories(self) -> frozenset[str]:
         override = self.config.get("essential_categories")
@@ -271,23 +279,40 @@ class IntelligenceDataset:
         country: Optional[str] = None,
         include_historical: bool = False,
     ) -> List[TxEntry]:
-        pool = (
-            list(self.canonical_entries) + list(self.historical_entries)
-            if include_historical
-            else list(self.canonical_entries)
-        )
+        # Explicitly enforce dataset.as_of_date upper boundary and slice in O(log N) via Fava's slice_entry_dates
+        effective_end = min(end_date, self.as_of_date) if end_date is not None else self.as_of_date
+        effective_start = start_date
+        if year is not None:
+            yr_start = date(year, 1, 1)
+            yr_end = date(year, 12, 31)
+            effective_start = max(effective_start, yr_start) if effective_start is not None else yr_start
+            effective_end = min(effective_end, yr_end)
+        if effective_start is not None and effective_start > effective_end:
+            return []
+
+        end_excl = effective_end + ONE_DAY if effective_end < date.max else None
+        canon_slice = slice_entry_dates(self.canonical_entries, effective_start, end_excl)
+        if include_historical and self.historical_entries:
+            hist_slice = slice_entry_dates(self.historical_entries, effective_start, end_excl)
+            if hist_slice and canon_slice and hist_slice[-1].date > canon_slice[0].date:
+                pool: Sequence[TxEntry] = sorted(
+                    [*hist_slice, *canon_slice],
+                    key=lambda e: (e.tx.local_date, e.tx.local_time, e.tx.transaction_id, e.account.account_id),
+                )
+            else:
+                pool = [*hist_slice, *canon_slice]
+        else:
+            pool = canon_slice
+
+        if account_id is None and currency is None and country is None and income_cycle is None:
+            return list(pool)
+
         ccy_up = currency.upper().strip() if currency else None
         ctry_lo = country.lower().strip() if country else None
         cyc_lo = income_cycle.strip().lower() if income_cycle else None
         out: List[TxEntry] = []
         for e in pool:
             tx = e.tx
-            if year is not None and tx.local_date.year != year:
-                continue
-            if start_date is not None and tx.local_date < start_date:
-                continue
-            if end_date is not None and tx.local_date > end_date:
-                continue
             if account_id is not None and tx.account_id != account_id:
                 continue
             if ccy_up is not None and tx.currency.upper() != ccy_up:
@@ -300,6 +325,9 @@ class IntelligenceDataset:
         return out
 
     def spending_effect(self, entry: TxEntry) -> TxSpendingEffect:
+        if self._effect_cache_as_of != self.as_of_date:
+            self._effect_cache.clear()
+            self._effect_cache_as_of = self.as_of_date
         key = id(entry)
         cached = self._effect_cache.get(key)
         if cached is not None:
@@ -308,6 +336,7 @@ class IntelligenceDataset:
             entry.tx,
             refunds_by_original_tx=self.refunds_by_original_tx,
             essential_cats=self.essential_categories(),
+            as_of_date=self.as_of_date,
         )
         self._effect_cache[key] = eff
         return eff
@@ -351,6 +380,7 @@ def classify_tx_spending(
     *,
     refunds_by_original_tx: Optional[Dict[str, List[TxEntry]]] = None,
     essential_cats: frozenset[str] = DEFAULT_ESSENTIAL_CATEGORIES,
+    as_of_date: Optional[date] = None,
 ) -> TxSpendingEffect:
     """Deterministically classify a transaction's gross cash outflow vs actual personal spending."""
     tt = tx.transaction_type
@@ -372,10 +402,12 @@ def classify_tx_spending(
     if tt in GIFT_RECEIVED_TYPES:
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "gift_received", None, False)
 
-    # Compute linked refunds in the same currency against this original transaction
+    # Compute linked refunds in the same currency occurring on or before as_of_date
     linked_refund = D_ZERO
     if refunds_by_original_tx:
         for ref_entry in refunds_by_original_tx.get(tx.transaction_id, ()):
+            if as_of_date is not None and ref_entry.tx.local_date > as_of_date:
+                continue
             if ref_entry.tx.currency.upper() == tx.currency.upper():
                 linked_refund = q2(linked_refund + q2(ref_entry.tx.verified_total))
 
@@ -479,6 +511,15 @@ def _load_travel_timeline_readonly(paths: ProjectPaths) -> Dict[str, Any]:
         return {}
 
 
+def _parse_iso_date_opt(raw: Optional[str]) -> Optional[date]:
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw).strip())
+    except ValueError:
+        return None
+
+
 def build_dataset_from_records(
     *,
     project_root: Path,
@@ -492,7 +533,9 @@ def build_dataset_from_records(
 ) -> IntelligenceDataset:
     """Construct an `IntelligenceDataset` directly from in-memory canonical records.
 
-    Shared by both canonical Excel scanning and isolated synthetic/stress harnesses.
+    When `as_of_date` is specified, all transactions occurring strictly after `as_of_date`
+    are excluded before indexing canonical records, linked/unlinked refunds, and account
+    balances so later transactions can never silently alter historical reports.
     """
     acc_list = list(accounts)
     acc_by_id = {a.account_id: a for a in acc_list}
@@ -503,18 +546,63 @@ def build_dataset_from_records(
 
     canonical: List[TxEntry] = []
     historical: List[TxEntry] = []
-    latest_bal: Dict[str, Optional[Decimal]] = dict(account_balances or {})
+    as_of_canonical_bal: Dict[str, Decimal] = {}
+    future_excluded_count = 0
+    accounts_with_future_entries: set[str] = set()
+    first_future_canonical_tx: Dict[str, TxEntry] = {}
+    last_future_canonical_bal: Dict[str, Decimal] = {}
 
     for e in sorted_entries:
         is_can = e.tx.local_date >= CANONICAL_START_DATE if e.tx.is_canonical is None else bool(e.tx.is_canonical)
+        if as_of_date is not None and e.tx.local_date > as_of_date:
+            future_excluded_count += 1
+            accounts_with_future_entries.add(e.account.account_id)
+            if is_can and e.tx.local_date >= CANONICAL_START_DATE:
+                first_future_canonical_tx.setdefault(e.account.account_id, e)
+                last_future_canonical_bal[e.account.account_id] = q2(e.tx.balance_after)
+            continue
         if is_can and e.tx.local_date >= CANONICAL_START_DATE:
             canonical.append(e)
-            if account_balances is None:
-                latest_bal[e.account.account_id] = q2(e.tx.balance_after)
+            as_of_canonical_bal[e.account.account_id] = q2(e.tx.balance_after)
         else:
             historical.append(e)
 
-    # Index refunds linked to original transactions (canonical only)
+    effective_as_of = (
+        as_of_date
+        if as_of_date is not None
+        else max((e.tx.local_date for e in canonical), default=date.today())
+    )
+
+    if account_balances is None:
+        latest_bal: Dict[str, Optional[Decimal]] = {}
+        for acc in acc_list:
+            aid = acc.account_id
+            if aid in as_of_canonical_bal:
+                latest_bal[aid] = as_of_canonical_bal[aid]
+            elif aid in first_future_canonical_tx:
+                open_d = _parse_iso_date_opt(acc.actual_opening_date)
+                if open_d is not None and open_d <= effective_as_of:
+                    latest_bal[aid] = q2(first_future_canonical_tx[aid].tx.balance_before)
+    else:
+        latest_bal = dict(account_balances)
+        # Recompute balance for any account whose future entries were excluded by as_of_date
+        for aid in accounts_with_future_entries:
+            if aid in as_of_canonical_bal:
+                latest_bal[aid] = as_of_canonical_bal[aid]
+            elif aid in first_future_canonical_tx:
+                acc = acc_by_id.get(aid)
+                open_d = _parse_iso_date_opt(acc.actual_opening_date) if acc is not None else None
+                pre_future_bal = q2(first_future_canonical_tx[aid].tx.balance_before)
+                if open_d is not None:
+                    latest_bal[aid] = pre_future_bal if open_d <= effective_as_of else None
+                elif latest_bal.get(aid) == pre_future_bal and pre_future_bal != last_future_canonical_bal.get(aid):
+                    latest_bal[aid] = pre_future_bal
+                else:
+                    latest_bal[aid] = None
+            else:
+                latest_bal[aid] = None
+
+    # Index refunds linked to original transactions strictly from canonical entries <= effective_as_of
     canonical_tx_ids = {e.tx.transaction_id for e in canonical}
     refunds_by_orig: Dict[str, List[TxEntry]] = {}
     unlinked_refunds: List[TxEntry] = []
@@ -527,16 +615,13 @@ def build_dataset_from_records(
             else:
                 unlinked_refunds.append(e)
 
-    if as_of_date is None:
-        as_of_date = max((e.tx.local_date for e in canonical), default=date.today())
-
     cfg = default_intelligence_config()
     if config:
         cfg.update(config)
 
     return IntelligenceDataset(
         project_root=project_root,
-        as_of_date=as_of_date,
+        as_of_date=effective_as_of,
         accounts=acc_list,
         accounts_by_id=acc_by_id,
         canonical_entries=canonical,
@@ -547,6 +632,7 @@ def build_dataset_from_records(
         config=cfg,
         travel_timeline=dict(travel_timeline or {}),
         scan_errors=list(scan_errors or []),
+        future_excluded_count=future_excluded_count,
     )
 
 
@@ -563,7 +649,8 @@ def load_intelligence_dataset(
 
     Reads canonical `.xlsx` workbooks directly (never relying on summary-only derived cache
     entries that omit itemized TransactionRecords, and never invoking external LibreOffice
-    subprocesses during read-only analytics).
+    subprocesses during read-only analytics). Strictly respects `as_of_date` for both
+    transactions and latest account balances.
     """
     _ = use_cache  # Preserved for API compatibility; canonical Excel parsing is always full & exact
     reg = registry or AccountRegistry(paths)
@@ -573,7 +660,8 @@ def load_intelligence_dataset(
 
     entries: List[TxEntry] = []
     latest_balances: Dict[str, Optional[Decimal]] = {a.account_id: None for a in accounts}
-    latest_balance_year: Dict[str, int] = {}
+    latest_tx_key: Dict[str, Tuple[date, Any, str]] = {}
+    zero_tx_balance_year: Dict[str, int] = {}
 
     for acc, yr, y_dir, wb_path in discovered_wbs:
         wb_rel = paths.to_relative_posix(wb_path)
@@ -588,12 +676,23 @@ def load_intelligence_dataset(
 
         for tx in txs:
             entries.append(TxEntry(tx=tx, account=acc, year=yr, workbook_rel=wb_rel))
+            is_can = tx.local_date >= CANONICAL_START_DATE if tx.is_canonical is None else bool(tx.is_canonical)
+            if not (is_can and tx.local_date >= CANONICAL_START_DATE):
+                continue
+            if as_of_date is not None and tx.local_date > as_of_date:
+                continue
+            tx_key = (tx.local_date, tx.local_time, tx.transaction_id)
+            prev_key = latest_tx_key.get(acc.account_id)
+            if prev_key is None or tx_key >= prev_key:
+                latest_tx_key[acc.account_id] = tx_key
+                latest_balances[acc.account_id] = q2(tx.balance_after)
 
-        if txs:
-            if yr >= latest_balance_year.get(acc.account_id, -1):
-                latest_balances[acc.account_id] = q2(txs[-1].balance_after)
-                latest_balance_year[acc.account_id] = yr
-        else:
+        if not txs and acc.account_id not in latest_tx_key:
+            if as_of_date is not None and yr > as_of_date.year:
+                continue
+            open_d = _parse_iso_date_opt(acc.actual_opening_date)
+            if as_of_date is not None and open_d is not None and open_d > as_of_date:
+                continue
             by_sheet = lb.get("by_sheet") or {}
             bal_val: Optional[Decimal] = None
             for sn in reversed(lb.get("sheets") or []):
@@ -601,9 +700,9 @@ def load_intelligence_dataset(
                 if cand and cand[0] is not None:
                     bal_val = cand[0]
                     break
-            if bal_val is not None and yr >= latest_balance_year.get(acc.account_id, -1):
+            if bal_val is not None and yr >= zero_tx_balance_year.get(acc.account_id, -1):
                 latest_balances[acc.account_id] = q2(bal_val)
-                latest_balance_year[acc.account_id] = yr
+                zero_tx_balance_year[acc.account_id] = yr
 
     cfg = load_intelligence_config(paths)
     if config_override:

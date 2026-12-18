@@ -26,6 +26,17 @@ from .dataset import (
     q2,
     safe_div,
 )
+from .fava_primitives import (
+    ONE_DAY,
+    DatedSpendingEvent,
+    SimpleCounterInventory,
+    Tree,
+    compute_cumulative_linechart,
+    compute_interval_totals,
+    dateranges,
+    get_interval,
+    join_category_path,
+)
 
 
 def _allocate_item_amounts(total_amt: Decimal, weights: Sequence[Decimal]) -> List[Decimal]:
@@ -33,16 +44,54 @@ def _allocate_item_amounts(total_amt: Decimal, weights: Sequence[Decimal]) -> Li
         return []
     if total_amt == D_ZERO:
         return [D_ZERO for _ in weights]
+    if len(weights) == 1:
+        return [total_amt]
     pos_weights = [w if w > D_ZERO else D_ZERO for w in weights]
-    if sum(pos_weights, D_ZERO) == D_ZERO:
+    w_sum = sum(pos_weights, D_ZERO)
+    if w_sum == total_amt:
+        return pos_weights
+    if w_sum == D_ZERO:
         pos_weights = [Decimal("1") for _ in weights]
     return allocate_proportional(total_amt, pos_weights)
 
 
-def _append_ref(target_list: List[Dict[str, Any]], ref: Dict[str, Any], max_refs: Optional[int]) -> None:
-    if max_refs is not None and len(target_list) >= max_refs:
-        return
-    target_list.append(ref)
+def _resolve_spending_interval_ranges(
+    dated_events: Sequence[DatedSpendingEvent],
+    *,
+    interval_obj,
+    as_of_date: date,
+    year: Optional[int],
+    start_date: Optional[date],
+    end_date: Optional[date],
+):
+    """Compute Fava-style half-open `DateRange` intervals for spending interval totals."""
+    if not dated_events:
+        return []
+    has_explicit_window = year is not None or start_date is not None or end_date is not None
+    if has_explicit_window:
+        eff_start = start_date
+        eff_end = min(end_date, as_of_date) if end_date is not None else dated_events[-1].date
+        if year is not None:
+            yr_start = date(year, 1, 1)
+            yr_end = min(date(year, 12, 31), as_of_date)
+            eff_start = max(eff_start, yr_start) if eff_start is not None else yr_start
+            eff_end = min(eff_end, yr_end) if end_date is not None else yr_end
+        if eff_start is None:
+            eff_start = dated_events[0].date
+        eff_end = max(eff_end, dated_events[-1].date)
+        if eff_start > eff_end:
+            return []
+        end_excl = eff_end + ONE_DAY if eff_end < date.max else date.max
+        if eff_start >= end_excl:
+            return []
+        return dateranges(eff_start, end_excl, interval_obj, complete=False)
+
+    begin_d = dated_events[0].date
+    last_d = dated_events[-1].date
+    end_excl = last_d + ONE_DAY if last_d < date.max else date.max
+    if begin_d >= end_excl:
+        return []
+    return dateranges(begin_d, end_excl, interval_obj, complete=True)
 
 
 def analyze_spending(
@@ -57,15 +106,29 @@ def analyze_spending(
     country: Optional[str] = None,
     include_historical: bool = False,
     max_drilldown_refs: Optional[int] = 500,
+    interval: str = "month",
+    max_intervals: Optional[int] = 100,
 ) -> Dict[str, Any]:
     """Comprehensive Feature 1 Spending Analysis strictly isolated by currency.
 
     Breaks down personal net spending vs gross cash outflow across:
-    categories, subcategories, individual products, income cycles, calendar years,
-    accounts, countries, currencies, essential vs discretionary, and period trends.
-    Separately reports excluded non-expenditure movements (transfers, loans, deposits,
-    reimbursements, advances, income, refunds, gifts received) and historical records.
+    hierarchical categories & subcategories (Fava `Tree` / `hierarchy()`),
+    individual products, owner-confirmed income cycles, calendar intervals
+    (Fava `interval_totals()`), calendar years, accounts, countries, currencies,
+    essential vs discretionary, cumulative spending curve (Fava `linechart()`),
+    and cycle-over-cycle trends.
+
+    Separately reports excluded non-expenditure movements (transfers including
+    both legs of paired foreign-currency exchanges, loans, deposits,
+    reimbursements, advances, income, refunds, gifts received) and historical
+    records. Strictly enforces `dataset.as_of_date`.
     """
+    interval_obj = get_interval(interval)
+    if interval_obj is None:
+        raise ValueError(
+            f"Unsupported interval {interval!r}. Expected one of: day, week, month, quarter, year."
+        )
+
     entries = dataset.filter_entries(
         income_cycle=income_cycle,
         year=year,
@@ -78,14 +141,19 @@ def analyze_spending(
     )
     essential_cats = dataset.essential_categories()
 
-    # Per-currency accumulators
+    # Currency-separated accumulators (Fava SimpleCounterInventory + Tree for hierarchical categories)
     by_ccy: Dict[str, Dict[str, Any]] = {}
     seen_transfers: Dict[str, Dict[str, Any]] = {}
+    seen_transfer_ccys: set[Tuple[str, str]] = set()
     excluded_summary: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+    leaf_net_inventories: Dict[str, SimpleCounterInventory] = defaultdict(SimpleCounterInventory)
+    leaf_gross_inventories: Dict[str, SimpleCounterInventory] = defaultdict(SimpleCounterInventory)
+    dated_events: List[DatedSpendingEvent] = []
 
     def _ensure_ccy(ccy: str) -> Dict[str, Any]:
-        if ccy not in by_ccy:
-            by_ccy[ccy] = {
+        slot = by_ccy.get(ccy)
+        if slot is None:
+            slot = {
                 "currency": ccy,
                 "gross_outflow": D_ZERO,
                 "personal_net_spend": D_ZERO,
@@ -105,14 +173,68 @@ def analyze_spending(
                 "by_account": {},
                 "by_country": {},
             }
-        return by_ccy[ccy]
+            by_ccy[ccy] = slot
+        return slot
 
     def _add_excluded(ccy: str, bucket: str, amount: Decimal, tx_id: str) -> None:
-        b = excluded_summary[ccy].setdefault(bucket, {"amount": D_ZERO, "tx_count": 0, "tx_ids": []})
-        b["amount"] = q2(b["amount"] + amount)
+        b = excluded_summary[ccy].get(bucket)
+        if b is None:
+            b = {"amount": D_ZERO, "tx_count": 0, "tx_ids": []}
+            excluded_summary[ccy][bucket] = b
+        b["amount"] += amount
         b["tx_count"] += 1
         if max_drilldown_refs is None or len(b["tx_ids"]) < max_drilldown_refs:
             b["tx_ids"].append(tx_id)
+
+    def _get_cycle_rec(slot: Dict[str, Any], cyc_key: str, tx_date: date) -> Dict[str, Any]:
+        rec = slot["by_income_cycle"].get(cyc_key)
+        if rec is None:
+            rec = {
+                "income_cycle": cyc_key,
+                "first_date": tx_date,
+                "last_date": tx_date,
+                "gross_outflow": D_ZERO,
+                "personal_net_spend": D_ZERO,
+                "essential_net_spend": D_ZERO,
+                "discretionary_net_spend": D_ZERO,
+                "financial_charges_net_spend": D_ZERO,
+                "tx_count": 0,
+            }
+            slot["by_income_cycle"][cyc_key] = rec
+        else:
+            if tx_date < rec["first_date"]:
+                rec["first_date"] = tx_date
+            if tx_date > rec["last_date"]:
+                rec["last_date"] = tx_date
+        return rec
+
+    def _get_year_rec(slot: Dict[str, Any], yr: int) -> Dict[str, Any]:
+        yr_key = str(yr)
+        rec = slot["by_year"].get(yr_key)
+        if rec is None:
+            rec = {"year": yr, "gross_outflow": D_ZERO, "personal_net_spend": D_ZERO, "tx_count": 0}
+            slot["by_year"][yr_key] = rec
+        return rec
+
+    def _get_account_rec(slot: Dict[str, Any], acc_id: str, acc_disp: str) -> Dict[str, Any]:
+        rec = slot["by_account"].get(acc_id)
+        if rec is None:
+            rec = {
+                "account_id": acc_id,
+                "account_display": acc_disp,
+                "gross_outflow": D_ZERO,
+                "personal_net_spend": D_ZERO,
+                "tx_count": 0,
+            }
+            slot["by_account"][acc_id] = rec
+        return rec
+
+    def _get_country_rec(slot: Dict[str, Any], ctry_key: str) -> Dict[str, Any]:
+        rec = slot["by_country"].get(ctry_key)
+        if rec is None:
+            rec = {"country": ctry_key, "gross_outflow": D_ZERO, "personal_net_spend": D_ZERO, "tx_count": 0}
+            slot["by_country"][ctry_key] = rec
+        return rec
 
     unlinked_refund_ids = {e.tx.transaction_id for e in dataset.unlinked_refunds}
 
@@ -123,16 +245,22 @@ def analyze_spending(
         eff = dataset.spending_effect(entry)
 
         if eff.movement_class == "transfer":
-            # Consolidate both legs of a transfer under shared transaction_id without double-counting
-            if tx.transaction_id not in seen_transfers:
-                seen_transfers[tx.transaction_id] = {
+            # Consolidate both legs under one shared transaction_id without double-counting,
+            # while recording each distinct currency leg in its own currency's excluded summary.
+            tr_rec = seen_transfers.get(tx.transaction_id)
+            if tr_rec is None:
+                tr_rec = {
                     "transaction_id": tx.transaction_id,
                     "transaction_type": tx.transaction_type,
                     "local_date": tx.local_date.isoformat(),
                     "legs": [],
                 }
+                seen_transfers[tx.transaction_id] = tr_rec
+            tr_ccy_key = (tx.transaction_id, ccy)
+            if tr_ccy_key not in seen_transfer_ccys:
+                seen_transfer_ccys.add(tr_ccy_key)
                 _add_excluded(ccy, "internal_transfers", eff.non_expenditure_amount, tx.transaction_id)
-            seen_transfers[tx.transaction_id]["legs"].append(
+            tr_rec["legs"].append(
                 {
                     "account_id": tx.account_id,
                     "account_display": tx.account_display_name,
@@ -144,7 +272,7 @@ def analyze_spending(
             continue
 
         if eff.movement_class == "income":
-            slot["income_total"] = q2(slot["income_total"] + eff.non_expenditure_amount)
+            slot["income_total"] += eff.non_expenditure_amount
             _add_excluded(ccy, "income", eff.non_expenditure_amount, tx.transaction_id)
             continue
         if eff.movement_class == "loan":
@@ -162,236 +290,208 @@ def analyze_spending(
         if eff.movement_class == "refund":
             _add_excluded(ccy, "refunds_received", eff.refunded_amount, tx.transaction_id)
             if tx.transaction_id in unlinked_refund_ids:
-                slot["unlinked_refunds_deducted"] = q2(slot["unlinked_refunds_deducted"] + eff.refunded_amount)
-                slot["personal_net_spend"] = q2(slot["personal_net_spend"] - eff.refunded_amount)
-                # Keep cycle / year / account / country breakdowns reconciled with personal_net_spend
-                cyc_key_r = tx.income_cycle.strip() or "Unspecified Cycle"
-                cyc_r = slot["by_income_cycle"].setdefault(
-                    cyc_key_r,
-                    {
-                        "income_cycle": cyc_key_r,
-                        "first_date": tx.local_date,
-                        "last_date": tx.local_date,
-                        "gross_outflow": D_ZERO,
-                        "personal_net_spend": D_ZERO,
-                        "essential_net_spend": D_ZERO,
-                        "discretionary_net_spend": D_ZERO,
-                        "financial_charges_net_spend": D_ZERO,
-                        "tx_count": 0,
-                    },
+                slot["unlinked_refunds_deducted"] += eff.refunded_amount
+                slot["personal_net_spend"] -= eff.refunded_amount
+                # Keep cycle / year / account / country / interval / cumulative views reconciled
+                cyc_r = _get_cycle_rec(slot, tx.income_cycle.strip() or "Unspecified Cycle", tx.local_date)
+                cyc_r["personal_net_spend"] -= eff.refunded_amount
+                _get_year_rec(slot, tx.local_date.year)["personal_net_spend"] -= eff.refunded_amount
+                _get_account_rec(slot, tx.account_id, tx.account_display_name)["personal_net_spend"] -= eff.refunded_amount
+                _get_country_rec(slot, tx.country.strip() or "Unknown")["personal_net_spend"] -= eff.refunded_amount
+                dated_events.append(
+                    DatedSpendingEvent(
+                        date=tx.local_date,
+                        currency=ccy,
+                        personal_net=-eff.refunded_amount,
+                        gross_outflow=D_ZERO,
+                        category_totals=(),
+                    )
                 )
-                cyc_r["first_date"] = min(cyc_r["first_date"], tx.local_date)
-                cyc_r["last_date"] = max(cyc_r["last_date"], tx.local_date)
-                cyc_r["personal_net_spend"] = q2(cyc_r["personal_net_spend"] - eff.refunded_amount)
-                yr_r = slot["by_year"].setdefault(
-                    str(tx.local_date.year),
-                    {"year": tx.local_date.year, "gross_outflow": D_ZERO, "personal_net_spend": D_ZERO, "tx_count": 0},
-                )
-                yr_r["personal_net_spend"] = q2(yr_r["personal_net_spend"] - eff.refunded_amount)
-                acc_r = slot["by_account"].setdefault(
-                    tx.account_id,
-                    {
-                        "account_id": tx.account_id,
-                        "account_display": tx.account_display_name,
-                        "gross_outflow": D_ZERO,
-                        "personal_net_spend": D_ZERO,
-                        "tx_count": 0,
-                    },
-                )
-                acc_r["personal_net_spend"] = q2(acc_r["personal_net_spend"] - eff.refunded_amount)
-                ctry_key_r = tx.country.strip() or "Unknown"
-                ctry_r = slot["by_country"].setdefault(
-                    ctry_key_r,
-                    {"country": ctry_key_r, "gross_outflow": D_ZERO, "personal_net_spend": D_ZERO, "tx_count": 0},
-                )
-                ctry_r["personal_net_spend"] = q2(ctry_r["personal_net_spend"] - eff.refunded_amount)
             continue
 
         # Genuine spending transaction (gross cash outflow and/or net personal consumption)
-        slot["gross_outflow"] = q2(slot["gross_outflow"] + eff.gross_outflow)
-        slot["personal_net_spend"] = q2(slot["personal_net_spend"] + eff.personal_net_spend)
-        slot["friend_shares_fronted"] = q2(slot["friend_shares_fronted"] + eff.friend_share)
-        slot["refunds_applied"] = q2(slot["refunds_applied"] + eff.refunded_amount)
+        slot["gross_outflow"] += eff.gross_outflow
+        slot["personal_net_spend"] += eff.personal_net_spend
+        slot["friend_shares_fronted"] += eff.friend_share
+        slot["refunds_applied"] += eff.refunded_amount
         slot["spending_tx_count"] += 1
 
-        ref = entry.source_ref()
-
         # Cycle / Year / Account / Country totals (exact transaction-level, zero double-count)
-        cyc_key = tx.income_cycle.strip() or "Unspecified Cycle"
-        cyc_rec = slot["by_income_cycle"].setdefault(
-            cyc_key,
-            {
-                "income_cycle": cyc_key,
-                "first_date": tx.local_date,
-                "last_date": tx.local_date,
-                "gross_outflow": D_ZERO,
-                "personal_net_spend": D_ZERO,
-                "essential_net_spend": D_ZERO,
-                "discretionary_net_spend": D_ZERO,
-                "financial_charges_net_spend": D_ZERO,
-                "tx_count": 0,
-            },
-        )
-        cyc_rec["first_date"] = min(cyc_rec["first_date"], tx.local_date)
-        cyc_rec["last_date"] = max(cyc_rec["last_date"], tx.local_date)
-        cyc_rec["gross_outflow"] = q2(cyc_rec["gross_outflow"] + eff.gross_outflow)
-        cyc_rec["personal_net_spend"] = q2(cyc_rec["personal_net_spend"] + eff.personal_net_spend)
+        cyc_rec = _get_cycle_rec(slot, tx.income_cycle.strip() or "Unspecified Cycle", tx.local_date)
+        cyc_rec["gross_outflow"] += eff.gross_outflow
+        cyc_rec["personal_net_spend"] += eff.personal_net_spend
         cyc_rec["tx_count"] += 1
 
-        yr_key = str(tx.local_date.year)
-        yr_rec = slot["by_year"].setdefault(
-            yr_key, {"year": tx.local_date.year, "gross_outflow": D_ZERO, "personal_net_spend": D_ZERO, "tx_count": 0}
-        )
-        yr_rec["gross_outflow"] = q2(yr_rec["gross_outflow"] + eff.gross_outflow)
-        yr_rec["personal_net_spend"] = q2(yr_rec["personal_net_spend"] + eff.personal_net_spend)
+        yr_rec = _get_year_rec(slot, tx.local_date.year)
+        yr_rec["gross_outflow"] += eff.gross_outflow
+        yr_rec["personal_net_spend"] += eff.personal_net_spend
         yr_rec["tx_count"] += 1
 
-        acc_rec = slot["by_account"].setdefault(
-            tx.account_id,
-            {
-                "account_id": tx.account_id,
-                "account_display": tx.account_display_name,
-                "gross_outflow": D_ZERO,
-                "personal_net_spend": D_ZERO,
-                "tx_count": 0,
-            },
-        )
-        acc_rec["gross_outflow"] = q2(acc_rec["gross_outflow"] + eff.gross_outflow)
-        acc_rec["personal_net_spend"] = q2(acc_rec["personal_net_spend"] + eff.personal_net_spend)
+        acc_rec = _get_account_rec(slot, tx.account_id, tx.account_display_name)
+        acc_rec["gross_outflow"] += eff.gross_outflow
+        acc_rec["personal_net_spend"] += eff.personal_net_spend
         acc_rec["tx_count"] += 1
 
-        ctry_key = tx.country.strip() or "Unknown"
-        ctry_rec = slot["by_country"].setdefault(
-            ctry_key, {"country": ctry_key, "gross_outflow": D_ZERO, "personal_net_spend": D_ZERO, "tx_count": 0}
-        )
-        ctry_rec["gross_outflow"] = q2(ctry_rec["gross_outflow"] + eff.gross_outflow)
-        ctry_rec["personal_net_spend"] = q2(ctry_rec["personal_net_spend"] + eff.personal_net_spend)
+        ctry_rec = _get_country_rec(slot, tx.country.strip() or "Unknown")
+        ctry_rec["gross_outflow"] += eff.gross_outflow
+        ctry_rec["personal_net_spend"] += eff.personal_net_spend
         ctry_rec["tx_count"] += 1
 
-        # Item-level exact allocation (guarantees sum(categories) == tx.personal_net_spend to 0.01)
+        # Unified item-line allocation (eliminates duplicate item vs fallback branches;
+        # guarantees sum(categories) == tx.personal_net_spend to 0.01)
         items = tx.items
         if items:
             gross_weights = [q2(it.final_price) for it in items]
             net_weights = personal_item_weights(tx)
             net_allocs = _allocate_item_amounts(eff.personal_net_spend, net_weights)
             gross_allocs = _allocate_item_amounts(eff.gross_outflow, gross_weights)
-            seen_cats_in_tx = set()
-            for it, it_net, it_gross in zip(items, net_allocs, gross_allocs):
-                slot["spending_item_count"] += 1
-                cat = (it.category or tx.primary_category or "Uncategorized").strip()
-                sub = (it.subcategory or tx.primary_subcategory or "Uncategorized").strip()
-                is_fc = cat == "Financial Charges" or tx.transaction_type == "financial_charge"
-                is_ess = (cat in essential_cats) and not is_fc
-
-                if is_fc:
-                    slot["financial_charges_net_spend"] = q2(slot["financial_charges_net_spend"] + it_net)
-                    cyc_rec["financial_charges_net_spend"] = q2(cyc_rec["financial_charges_net_spend"] + it_net)
-                elif is_ess:
-                    slot["essential_net_spend"] = q2(slot["essential_net_spend"] + it_net)
-                    cyc_rec["essential_net_spend"] = q2(cyc_rec["essential_net_spend"] + it_net)
-                else:
-                    slot["discretionary_net_spend"] = q2(slot["discretionary_net_spend"] + it_net)
-                    cyc_rec["discretionary_net_spend"] = q2(cyc_rec["discretionary_net_spend"] + it_net)
-
-                cat_rec = slot["by_category"].setdefault(
-                    cat,
-                    {
-                        "category": cat,
-                        "classification": "financial_charge" if is_fc else ("essential" if is_ess else "discretionary"),
-                        "gross_outflow": D_ZERO,
-                        "personal_net_spend": D_ZERO,
-                        "item_count": 0,
-                        "tx_count": 0,
-                        "subcategories": {},
-                        "transactions": [],
-                    },
+            line_specs = [
+                (
+                    (it.category or tx.primary_category or "Uncategorized").strip(),
+                    (it.subcategory or tx.primary_subcategory or "Uncategorized").strip(),
+                    it_net,
+                    it_gross,
+                    it,
                 )
-                cat_rec["gross_outflow"] = q2(cat_rec["gross_outflow"] + it_gross)
-                cat_rec["personal_net_spend"] = q2(cat_rec["personal_net_spend"] + it_net)
-                cat_rec["item_count"] += 1
-                if cat not in seen_cats_in_tx:
-                    cat_rec["tx_count"] += 1
-                    _append_ref(cat_rec["transactions"], ref, max_drilldown_refs)
-                    seen_cats_in_tx.add(cat)
-
-                sub_rec = cat_rec["subcategories"].setdefault(
-                    sub,
-                    {
-                        "subcategory": sub,
-                        "gross_outflow": D_ZERO,
-                        "personal_net_spend": D_ZERO,
-                        "item_count": 0,
-                    },
-                )
-                sub_rec["gross_outflow"] = q2(sub_rec["gross_outflow"] + it_gross)
-                sub_rec["personal_net_spend"] = q2(sub_rec["personal_net_spend"] + it_net)
-                sub_rec["item_count"] += 1
-
-                prod_key = it.product_key or normalize_key(it.description) or "unnamed_item"
-                prod_rec = slot["by_product"].setdefault(
-                    prod_key,
-                    {
-                        "product_key": prod_key,
-                        "display_name": it.description,
-                        "category": cat,
-                        "subcategory": sub,
-                        "unit_count": 0,
-                        "gross_outflow": D_ZERO,
-                        "personal_net_spend": D_ZERO,
-                        "min_unit_paid": it_net,
-                        "max_unit_paid": it_net,
-                        "transaction_ids": [],
-                    },
-                )
-                prod_rec["unit_count"] += 1
-                prod_rec["gross_outflow"] = q2(prod_rec["gross_outflow"] + it_gross)
-                prod_rec["personal_net_spend"] = q2(prod_rec["personal_net_spend"] + it_net)
-                prod_rec["min_unit_paid"] = min(prod_rec["min_unit_paid"], it_net)
-                prod_rec["max_unit_paid"] = max(prod_rec["max_unit_paid"], it_net)
-                if (max_drilldown_refs is None or len(prod_rec["transaction_ids"]) < max_drilldown_refs) and (
-                    not prod_rec["transaction_ids"] or prod_rec["transaction_ids"][-1] != tx.transaction_id
-                ):
-                    prod_rec["transaction_ids"].append(tx.transaction_id)
+                for it, it_net, it_gross in zip(items, net_allocs, gross_allocs)
+            ]
         else:
-            # Fallback for transaction blocks without itemized lines (preserves category reconciliation)
-            cat = (tx.primary_category or "Uncategorized").strip()
-            sub = (tx.primary_subcategory or "Uncategorized").strip()
+            line_specs = [
+                (
+                    (tx.primary_category or "Uncategorized").strip(),
+                    (tx.primary_subcategory or "Uncategorized").strip(),
+                    eff.personal_net_spend,
+                    eff.gross_outflow,
+                    None,
+                )
+            ]
+
+        seen_cats_in_tx: set[str] = set()
+        tx_cat_totals: Dict[str, List[Decimal]] = {}
+        ref_cache: Optional[Dict[str, Any]] = None
+
+        for cat, sub, it_net, it_gross, it in line_specs:
+            if it is not None:
+                slot["spending_item_count"] += 1
             is_fc = cat == "Financial Charges" or tx.transaction_type == "financial_charge"
             is_ess = (cat in essential_cats) and not is_fc
+
             if is_fc:
-                slot["financial_charges_net_spend"] = q2(slot["financial_charges_net_spend"] + eff.personal_net_spend)
-                cyc_rec["financial_charges_net_spend"] = q2(cyc_rec["financial_charges_net_spend"] + eff.personal_net_spend)
+                slot["financial_charges_net_spend"] += it_net
+                cyc_rec["financial_charges_net_spend"] += it_net
             elif is_ess:
-                slot["essential_net_spend"] = q2(slot["essential_net_spend"] + eff.personal_net_spend)
-                cyc_rec["essential_net_spend"] = q2(cyc_rec["essential_net_spend"] + eff.personal_net_spend)
+                slot["essential_net_spend"] += it_net
+                cyc_rec["essential_net_spend"] += it_net
             else:
-                slot["discretionary_net_spend"] = q2(slot["discretionary_net_spend"] + eff.personal_net_spend)
-                cyc_rec["discretionary_net_spend"] = q2(cyc_rec["discretionary_net_spend"] + eff.personal_net_spend)
-            cat_rec = slot["by_category"].setdefault(
-                cat,
-                {
+                slot["discretionary_net_spend"] += it_net
+                cyc_rec["discretionary_net_spend"] += it_net
+
+            # Feed Fava hierarchical leaf inventories (exact parent-child rollup via Tree)
+            leaf_path = join_category_path(cat, sub)
+            if it_net != D_ZERO:
+                leaf_net_inventories[leaf_path].add(ccy, it_net)
+            if it_gross != D_ZERO:
+                leaf_gross_inventories[leaf_path].add(ccy, it_gross)
+            if it_net != D_ZERO or it_gross != D_ZERO:
+                ct_pair = tx_cat_totals.get(cat)
+                if ct_pair is None:
+                    tx_cat_totals[cat] = [it_net, it_gross]
+                else:
+                    ct_pair[0] += it_net
+                    ct_pair[1] += it_gross
+
+            cat_rec = slot["by_category"].get(cat)
+            if cat_rec is None:
+                cat_rec = {
                     "category": cat,
                     "classification": "financial_charge" if is_fc else ("essential" if is_ess else "discretionary"),
-                    "gross_outflow": D_ZERO,
-                    "personal_net_spend": D_ZERO,
                     "item_count": 0,
                     "tx_count": 0,
                     "subcategories": {},
                     "transactions": [],
-                },
-            )
-            cat_rec["gross_outflow"] = q2(cat_rec["gross_outflow"] + eff.gross_outflow)
-            cat_rec["personal_net_spend"] = q2(cat_rec["personal_net_spend"] + eff.personal_net_spend)
-            cat_rec["tx_count"] += 1
-            _append_ref(cat_rec["transactions"], ref, max_drilldown_refs)
-            sub_rec = cat_rec["subcategories"].setdefault(
-                sub,
-                {"subcategory": sub, "gross_outflow": D_ZERO, "personal_net_spend": D_ZERO, "item_count": 0},
-            )
-            sub_rec["gross_outflow"] = q2(sub_rec["gross_outflow"] + eff.gross_outflow)
-            sub_rec["personal_net_spend"] = q2(sub_rec["personal_net_spend"] + eff.personal_net_spend)
+                }
+                slot["by_category"][cat] = cat_rec
+            if it is not None:
+                cat_rec["item_count"] += 1
+            if cat not in seen_cats_in_tx:
+                cat_rec["tx_count"] += 1
+                if max_drilldown_refs is None or len(cat_rec["transactions"]) < max_drilldown_refs:
+                    if ref_cache is None:
+                        ref_cache = entry.source_ref()
+                    cat_rec["transactions"].append(ref_cache)
+                seen_cats_in_tx.add(cat)
 
-    # Finalize serialized currency reports + trends + approved chart series
+            sub_count = cat_rec["subcategories"].get(sub)
+            if sub_count is None:
+                cat_rec["subcategories"][sub] = 1 if it is not None else 0
+            elif it is not None:
+                cat_rec["subcategories"][sub] = sub_count + 1
+
+            if it is not None:
+                prod_key = it.product_key or normalize_key(it.description) or "unnamed_item"
+                prod_rec = slot["by_product"].get(prod_key)
+                if prod_rec is None:
+                    prod_rec = {
+                        "product_key": prod_key,
+                        "display_name": it.description,
+                        "category": cat,
+                        "subcategory": sub,
+                        "unit_count": 1,
+                        "gross_outflow": it_gross,
+                        "personal_net_spend": it_net,
+                        "min_unit_paid": it_net,
+                        "max_unit_paid": it_net,
+                        "transaction_ids": [tx.transaction_id] if (max_drilldown_refs is None or max_drilldown_refs > 0) else [],
+                    }
+                    slot["by_product"][prod_key] = prod_rec
+                else:
+                    prod_rec["unit_count"] += 1
+                    prod_rec["gross_outflow"] += it_gross
+                    prod_rec["personal_net_spend"] += it_net
+                    if it_net < prod_rec["min_unit_paid"]:
+                        prod_rec["min_unit_paid"] = it_net
+                    if it_net > prod_rec["max_unit_paid"]:
+                        prod_rec["max_unit_paid"] = it_net
+                    if (max_drilldown_refs is None or len(prod_rec["transaction_ids"]) < max_drilldown_refs) and (
+                        not prod_rec["transaction_ids"] or prod_rec["transaction_ids"][-1] != tx.transaction_id
+                    ):
+                        prod_rec["transaction_ids"].append(tx.transaction_id)
+
+        dated_events.append(
+            DatedSpendingEvent(
+                date=tx.local_date,
+                currency=ccy,
+                personal_net=eff.personal_net_spend,
+                gross_outflow=eff.gross_outflow,
+                category_totals=tuple((k, pair[0], pair[1]) for k, pair in tx_cat_totals.items()),
+            )
+        )
+
+    # Build Fava hierarchical category trees (guarantees exact parent == sum(children) per currency)
+    net_tree = Tree(leaf_net_inventories)
+    gross_tree = Tree(leaf_gross_inventories)
+
+    # Compute Fava interval_totals() and linechart() cumulative series once across all currencies
+    interval_ranges = _resolve_spending_interval_ranges(
+        dated_events,
+        interval_obj=interval_obj,
+        as_of_date=dataset.as_of_date,
+        year=year,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    interval_totals_all, intervals_total_count, intervals_truncated = compute_interval_totals(
+        dated_events,
+        interval_ranges,
+        max_intervals=max_intervals,
+    )
+    cumulative_points_all = compute_cumulative_linechart(dated_events)
+
+    # Annotate consolidated transfers with cross-currency metadata without double-counting
+    for tr_rec in seen_transfers.values():
+        tr_rec["is_cross_currency"] = len({leg["currency"] for leg in tr_rec["legs"]}) > 1
+
+    # Finalize serialized currency reports + Fava hierarchies + intervals + cumulative charts
     currencies_out: Dict[str, Any] = {}
     charts_out: Dict[str, Any] = {}
 
@@ -401,41 +501,47 @@ def analyze_spending(
             slot["essential_net_spend"] + slot["discretionary_net_spend"] + slot["financial_charges_net_spend"]
         )
 
-        # Categories sorted descending by personal net spend
-        cats_sorted = sorted(
-            slot["by_category"].values(),
-            key=lambda c: (-c["personal_net_spend"], c["category"]),
-        )
+        # Derive exact hierarchical category & subcategory totals directly from Fava Tree
+        cat_rows_raw: List[Tuple[Decimal, str, Dict[str, Any], Decimal]] = []
+        for cat_name, cat_meta in slot["by_category"].items():
+            cat_path = join_category_path(cat_name)
+            cat_net = q2(net_tree.get(cat_path).balance_children.get(ccy, D_ZERO))
+            cat_gross = q2(gross_tree.get(cat_path).balance_children.get(ccy, D_ZERO))
+            cat_rows_raw.append((cat_net, cat_name, cat_meta, cat_gross))
+        cat_rows_raw.sort(key=lambda item: (-item[0], item[1]))
+
         cats_ser: List[Dict[str, Any]] = []
-        for c in cats_sorted:
-            subs_sorted = sorted(
-                c["subcategories"].values(),
-                key=lambda s: (-s["personal_net_spend"], s["subcategory"]),
-            )
+        for cat_net, cat_name, cat_meta, cat_gross in cat_rows_raw:
+            sub_rows_raw: List[Tuple[Decimal, str, int, Decimal]] = []
+            for sub_name, sub_item_count in cat_meta["subcategories"].items():
+                sub_path = join_category_path(cat_name, sub_name)
+                sub_net = q2(net_tree.get(sub_path).balance_children.get(ccy, D_ZERO))
+                sub_gross = q2(gross_tree.get(sub_path).balance_children.get(ccy, D_ZERO))
+                sub_rows_raw.append((sub_net, sub_name, sub_item_count, sub_gross))
+            sub_rows_raw.sort(key=lambda item: (-item[0], item[1]))
+
             cats_ser.append(
                 {
-                    "category": c["category"],
-                    "classification": c["classification"],
-                    "gross_outflow": money_str(c["gross_outflow"]),
-                    "personal_net_spend": money_str(c["personal_net_spend"]),
-                    "share_pct": str(pct(c["personal_net_spend"], cat_denom)) if cat_denom > D_ZERO else None,
-                    "item_count": c["item_count"],
-                    "tx_count": c["tx_count"],
+                    "category": cat_name,
+                    "classification": cat_meta["classification"],
+                    "gross_outflow": money_str(cat_gross),
+                    "personal_net_spend": money_str(cat_net),
+                    "share_pct": str(pct(cat_net, cat_denom)) if cat_denom > D_ZERO else None,
+                    "item_count": cat_meta["item_count"],
+                    "tx_count": cat_meta["tx_count"],
                     "subcategories": [
                         {
-                            "subcategory": s["subcategory"],
-                            "gross_outflow": money_str(s["gross_outflow"]),
-                            "personal_net_spend": money_str(s["personal_net_spend"]),
+                            "subcategory": sub_name,
+                            "gross_outflow": money_str(sub_gross),
+                            "personal_net_spend": money_str(sub_net),
                             "share_of_category_pct": (
-                                str(pct(s["personal_net_spend"], c["personal_net_spend"]))
-                                if c["personal_net_spend"] > D_ZERO
-                                else None
+                                str(pct(sub_net, cat_net)) if cat_net > D_ZERO else None
                             ),
-                            "item_count": s["item_count"],
+                            "item_count": sub_item_count,
                         }
-                        for s in subs_sorted
+                        for sub_net, sub_name, sub_item_count, sub_gross in sub_rows_raw
                     ],
-                    "transactions": c["transactions"],
+                    "transactions": cat_meta["transactions"],
                 }
             )
 
@@ -461,7 +567,7 @@ def analyze_spending(
             for p in prods_sorted
         ]
 
-        # Income cycles chronological with cycle-over-cycle spending trends
+        # Income cycles chronological with cycle-over-cycle spending trends (retained domain logic)
         cycs_sorted = sorted(
             slot["by_income_cycle"].values(),
             key=lambda c: (c["first_date"], c["income_cycle"]),
@@ -549,6 +655,48 @@ def analyze_spending(
             for k, v in sorted(excluded_summary.get(ccy, {}).items())
         }
 
+        # Fava-adapted hierarchy(), interval_totals(), and linechart() views for this currency
+        ccy_hierarchy = net_tree.hierarchy("", currency=ccy).to_dict()
+
+        ccy_intervals: List[Dict[str, Any]] = []
+        for row in interval_totals_all:
+            iv_net = row.personal_net.get(ccy, D_ZERO)
+            iv_gross = row.gross_outflow.get(ccy, D_ZERO)
+            iv_cats = {
+                cat_k: money_str(cat_inv[ccy])
+                for cat_k, cat_inv in sorted(row.category_net_totals.items())
+                if ccy in cat_inv
+            }
+            ccy_intervals.append(
+                {
+                    "label": row.date_range.label(interval_obj),
+                    "begin": row.date_range.begin.isoformat(),
+                    "end_inclusive": row.date_range.end_inclusive.isoformat(),
+                    "personal_net_spend": money_str(iv_net),
+                    "gross_outflow": money_str(iv_gross),
+                    "by_category": iv_cats,
+                }
+            )
+
+        cum_dates: List[str] = []
+        cum_net_vals: List[str] = []
+        cum_gross_vals: List[str] = []
+        prev_cum_net: Optional[Decimal] = None
+        prev_cum_gross: Optional[Decimal] = None
+        for pt in cumulative_points_all:
+            has_net = ccy in pt.personal_net
+            has_gross = ccy in pt.gross_outflow
+            if not has_net and not has_gross:
+                continue
+            cur_net = pt.personal_net.get(ccy, D_ZERO)
+            cur_gross = pt.gross_outflow.get(ccy, D_ZERO)
+            if prev_cum_net is None or cur_net != prev_cum_net or cur_gross != prev_cum_gross:
+                cum_dates.append(pt.date.isoformat())
+                cum_net_vals.append(money_str(cur_net))
+                cum_gross_vals.append(money_str(cur_gross))
+                prev_cum_net = cur_net
+                prev_cum_gross = cur_gross
+
         currencies_out[ccy] = {
             "currency": ccy,
             "data_kind": "actual",
@@ -572,8 +720,10 @@ def analyze_spending(
                 "spending_item_count": slot["spending_item_count"],
             },
             "by_category": cats_ser,
+            "category_hierarchy": ccy_hierarchy,
             "by_product": prods_ser,
             "by_income_cycle": cycs_ser,
+            "by_interval": ccy_intervals,
             "by_year": years_ser,
             "by_account": accounts_ser,
             "by_country": countries_ser,
@@ -591,6 +741,13 @@ def analyze_spending(
                 "personal_net_values": [c["personal_net_spend"] for c in cats_ser],
                 "gross_outflow_values": [c["gross_outflow"] for c in cats_ser],
             },
+            "category_hierarchy": {
+                "chart_type": "hierarchy",
+                "title": f"Hierarchical Spending Breakdown ({ccy})",
+                "currency": ccy,
+                "data_kind": "actual",
+                "root": ccy_hierarchy,
+            },
             "income_cycle_comparison": {
                 "chart_type": "bar",
                 "title": f"Income-Cycle Spending Comparison ({ccy})",
@@ -602,6 +759,29 @@ def analyze_spending(
                 "essential_values": [c["essential_net_spend"] for c in cycs_ser],
                 "discretionary_values": [c["discretionary_net_spend"] for c in cycs_ser],
             },
+            "interval_totals": {
+                "chart_type": "bar",
+                "title": f"Interval Spending Totals ({interval_obj.key}, {ccy})",
+                "currency": ccy,
+                "data_kind": "actual",
+                "interval": interval_obj.key,
+                "intervals_total_count": intervals_total_count,
+                "intervals_truncated": intervals_truncated,
+                "labels": [iv["label"] for iv in ccy_intervals],
+                "dates": [iv["end_inclusive"] for iv in ccy_intervals],
+                "personal_net_values": [iv["personal_net_spend"] for iv in ccy_intervals],
+                "gross_outflow_values": [iv["gross_outflow"] for iv in ccy_intervals],
+                "by_category_values": [iv["by_category"] for iv in ccy_intervals],
+            },
+            "cumulative_spending": {
+                "chart_type": "line",
+                "title": f"Cumulative Actual Spending ({ccy})",
+                "currency": ccy,
+                "data_kind": "actual",
+                "dates": cum_dates,
+                "personal_net_cumulative": cum_net_vals,
+                "gross_outflow_cumulative": cum_gross_vals,
+            },
         }
 
     return {
@@ -609,6 +789,7 @@ def analyze_spending(
         "as_of_date": dataset.as_of_date.isoformat(),
         "data_kind": "actual",
         "currency_isolation": "strict_per_currency",
+        "interval": interval_obj.key,
         "filters": {
             "income_cycle": income_cycle,
             "year": year,
@@ -620,6 +801,7 @@ def analyze_spending(
             "include_historical": include_historical,
         },
         "historical_excluded_count": 0 if include_historical else len(dataset.historical_entries),
+        "future_excluded_count": dataset.future_excluded_count,
         "consolidated_transfers_total_count": len(seen_transfers),
         "consolidated_transfers": (
             list(seen_transfers.values())[:max_drilldown_refs]
