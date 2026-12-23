@@ -546,15 +546,97 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
     # 3. Subscription Intelligence
     sub = feats["3_subscription_intelligence"]
     sub_html = ["<h2>3. Subscription Intelligence <span class='badge est'>VERIFIED + EQUIVALENT</span></h2>"]
+    for w_msg in sub.get("warnings") or []:
+        sub_html.append(f"<p><em>Warning: {html.escape(str(w_msg))}</em></p>")
     for ccy, cdata in sorted((sub.get("currencies") or {}).items()):
         t = cdata["totals"]
         sub_html.append(
-            f"<h3>{html.escape(ccy)} — Personal Monthly Eq: {t['personal_monthly_equivalent']} | "
-            f"Annual Eq: {t['personal_annual_equivalent']} | Outstanding Shared Reimbursements: {t['outstanding_shared_reimbursements']}</h3>"
+            f"<h3>{html.escape(ccy)} — Active Personal Monthly Eq: {t.get('active_personal_monthly_equivalent', t['personal_monthly_equivalent'])} "
+            f"(Annual: {t.get('active_personal_annual_equivalent', t['personal_annual_equivalent'])}) | "
+            f"Potentially Lapsed (Missing Renewal) Monthly Eq: {t.get('missing_renewal_personal_monthly_equivalent', '0.00')} | "
+            f"Historical Actual Personal Spend: {t.get('historical_personal_net_spend', '0.00')} | "
+            f"Outstanding Shared Reimbursements: {t['outstanding_shared_reimbursements']}</h3>"
         )
         ch = ((sub.get("charts") or {}).get(ccy) or {}).get("recurring_subscription_costs") or {}
         if ch.get("labels"):
             sub_html.append(render_svg_bar_chart(ch["title"], ch["labels"], ch["personal_monthly_values"], currency=f"{ccy}/mo", bar_color="palette"))
+        subs_rows = cdata.get("subscriptions") or []
+        if subs_rows:
+            sub_html.append(
+                "<table><tr><th>Service</th><th>Plan</th><th>Account</th><th>Cadence</th>"
+                "<th>Latest Gross</th><th>Personal/Cycle</th><th>Personal Mo Eq</th>"
+                "<th>Personal Yr Eq</th><th>Next Renewal</th><th>Shared Owed</th><th>Status</th></tr>"
+            )
+            for s in subs_rows[:100]:
+                plan_lbl = s.get("verified_plan") or (f"{s['inferred_plan']} (inferred)" if s.get("inferred_plan") else "Unknown")
+                sub_html.append(
+                    f"<tr><td>{html.escape(str(s['service']))}</td>"
+                    f"<td>{html.escape(str(plan_lbl))}</td>"
+                    f"<td>{html.escape(str(s['account_display']))}</td>"
+                    f"<td>{html.escape(str(s['cadence']))} ({html.escape(str(s.get('detection_confidence', s.get('cadence_confidence', ''))))})</td>"
+                    f"<td>{html.escape(str(s['latest_amount']))}</td>"
+                    f"<td>{html.escape(str(s['personal_net_cost_per_cycle']))}</td>"
+                    f"<td>{html.escape(str(s['personal_monthly_equivalent'] if s['personal_monthly_equivalent'] is not None else 'N/A'))}</td>"
+                    f"<td>{html.escape(str(s['personal_annual_equivalent'] if s['personal_annual_equivalent'] is not None else 'N/A'))}</td>"
+                    f"<td>{html.escape(str(s['expected_next_renewal_date'] or 'Unknown'))}</td>"
+                    f"<td>{html.escape(str(s['outstanding_reimbursements']))}</td>"
+                    f"<td>{html.escape(str(s['status']))}</td></tr>"
+                )
+            sub_html.append("</table>")
+            if len(subs_rows) > 100:
+                sub_html.append(f"<p><em>Showing first 100 of {len(subs_rows)} subscriptions (full registry in JSON report).</em></p>")
+
+        alert_blocks: List[Tuple[str, List[str]]] = [
+            (
+                "Upcoming Expected Renewals",
+                [
+                    f"{u['service']}: {u['expected_next_renewal_date']} (in {u['days_until_renewal']}d, personal {u['expected_personal_amount']} / gross {u['expected_gross_amount']} {ccy})"
+                    for u in (cdata.get("upcoming_renewals") or [])[:50]
+                ],
+            ),
+            (
+                "Price &amp; Shared Contribution Changes",
+                [
+                    f"{p['service']} ({p['previous_date']} → {p['latest_date']}): {p['previous_amount']} → {p['latest_amount']} {ccy} ({p['attribution']})"
+                    for p in (cdata.get("price_changes") or [])[:50]
+                ]
+                + [
+                    f"{sc['service']} ({sc['previous_date']} → {sc['latest_date']}): personal share {sc['previous_personal_amount']} → {sc['latest_personal_amount']} {ccy} (shared contribution change)"
+                    for sc in (cdata.get("shared_contribution_changes") or [])[:50]
+                ],
+            ),
+            (
+                "Missing Expected Renewals",
+                [
+                    f"{m['service']}: expected {m['expected_next_renewal_date']} ({m['days_past_expected']}d past, last {m['last_amount']} {ccy})"
+                    for m in (cdata.get("missing_expected_renewals") or [])[:50]
+                ],
+            ),
+            (
+                "Unexpected / Duplicate Charges",
+                [
+                    f"{u['service']} on {u['charge_date']} ({u['amount']} {ccy}, Tx {u['transaction_id']}): {u['reason']}"
+                    for u in (cdata.get("unexpected_charges") or [])[:50]
+                ],
+            ),
+            (
+                "Possible Overlaps (Owner Review Required)",
+                [
+                    f"{', '.join(o.get('services') or [])} [{o.get('overlap_classification', o.get('overlap_type', ''))}]: {o.get('note', '')}"
+                    for o in (cdata.get("possible_overlaps") or [])[:50]
+                ],
+            ),
+            (
+                "Outstanding Shared Contributions",
+                [
+                    f"{o['service']}: owed to owner {o['outstanding_reimbursements']} {ccy}, owner owes {o['outstanding_payables']} {ccy}"
+                    for o in (cdata.get("outstanding_shared_contributions") or [])[:50]
+                ],
+            ),
+        ]
+        for lbl, items_txt in alert_blocks:
+            if items_txt:
+                sub_html.append(f"<p><strong>{lbl}:</strong></p><ul>" + "".join(f"<li>{html.escape(x)}</li>" for x in items_txt) + "</ul>")
     sections.append("\n".join(sub_html))
 
     # 4. Personal Inflation
@@ -885,33 +967,110 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
             ws_sf.add_chart(lc, f"H{hdr_r}")
         r += 2
 
-    # Sheet 4: Subscriptions + BarChart
+    # Sheet 4: Subscriptions + Summary + Registry + Alerts + BarChart
     ws_sub = wb.create_sheet("3 Subscriptions")
     r = 1
     for ccy, cdata in sorted((feats["3_subscription_intelligence"].get("currencies") or {}).items()):
+        t = cdata["totals"]
+        set_text_cell(ws_sub, r, 1, f"Subscription Intelligence Summary ({ccy})").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_sub, r, ["Metric", "Amount / Count", "Notes"])
+        r += 1
+        sub_summary_rows = [
+            ("Active Subscriptions (Monthly Personal Eq)", float(Decimal(t.get("active_personal_monthly_equivalent", t["personal_monthly_equivalent"]))), f"{t.get('active_subscription_count', 0)} active ({t.get('upcoming_renewal_count', 0)} upcoming)"),
+            ("Active Subscriptions (Annual Personal Eq)", float(Decimal(t.get("active_personal_annual_equivalent", t["personal_annual_equivalent"]))), f"Gross Monthly Eq: {t.get('active_gross_monthly_equivalent', t['gross_monthly_equivalent'])}"),
+            ("Missing-Renewal Subscriptions (Monthly Personal Eq)", float(Decimal(t.get("missing_renewal_personal_monthly_equivalent", "0.00"))), f"{t.get('missing_renewal_count', 0)} potentially lapsed (not assumed cancelled)"),
+            ("Combined Known-Cadence Monthly Personal Eq", float(Decimal(t["personal_monthly_equivalent"])), f"Active + Missing Renewal | Annual: {t['personal_annual_equivalent']}"),
+            ("Historical Actual Personal Net Spend", float(Decimal(t.get("historical_personal_net_spend", "0.00"))), f"Historical Gross Billed: {t.get('historical_gross_billed', '0.00')}"),
+            ("Outstanding Shared Reimbursements (Owed to Owner)", float(Decimal(t["outstanding_shared_reimbursements"])), f"Owner Owes Payer: {t.get('outstanding_shared_payables', '0.00')}"),
+        ]
+        for m_lbl, m_val, m_note in sub_summary_rows:
+            set_text_cell(ws_sub, r, 1, m_lbl)
+            ws_sub.cell(r, 2, m_val)
+            set_text_cell(ws_sub, r, 3, m_note)
+            r += 1
+        r += 1
+
         set_text_cell(ws_sub, r, 1, f"Subscriptions ({ccy})").font = _BOLD_FONT
         r += 1
-        _write_table_header(ws_sub, r, ["Service", "Account", "Cadence", "Personal Monthly Eq", "Personal Annual Eq", "Next Renewal", "Status"])
+        _write_table_header(
+            ws_sub,
+            r,
+            [
+                "Service",
+                "Plan",
+                "Account",
+                "Cadence",
+                "Confidence",
+                "Latest Gross",
+                "Personal/Cycle",
+                "Personal Monthly Eq",
+                "Personal Annual Eq",
+                "Next Renewal",
+                "Outstanding Shared",
+                "Status",
+            ],
+        )
         hdr_r = r
         r += 1
         start_r = r
-        for s in cdata["subscriptions"]:
+        subs_rows = cdata["subscriptions"]
+        for s in subs_rows[:500]:
+            plan_lbl = s.get("verified_plan") or (f"{s['inferred_plan']} (inferred)" if s.get("inferred_plan") else "Unknown")
             set_text_cell(ws_sub, r, 1, s["service"])
-            set_text_cell(ws_sub, r, 2, s["account_display"])
-            set_text_cell(ws_sub, r, 3, s["cadence"])
-            ws_sub.cell(r, 4, float(Decimal(s["personal_monthly_equivalent"])) if s["personal_monthly_equivalent"] else 0.0)
-            ws_sub.cell(r, 5, float(Decimal(s["personal_annual_equivalent"])) if s["personal_annual_equivalent"] else 0.0)
-            set_text_cell(ws_sub, r, 6, s["expected_next_renewal_date"] or "Unknown")
-            set_text_cell(ws_sub, r, 7, s["status"])
+            set_text_cell(ws_sub, r, 2, str(plan_lbl))
+            set_text_cell(ws_sub, r, 3, s["account_display"])
+            set_text_cell(ws_sub, r, 4, s["cadence"])
+            set_text_cell(ws_sub, r, 5, str(s.get("detection_confidence", s.get("cadence_confidence", ""))))
+            ws_sub.cell(r, 6, float(Decimal(s["latest_amount"])))
+            ws_sub.cell(r, 7, float(Decimal(s["personal_net_cost_per_cycle"])))
+            ws_sub.cell(r, 8, float(Decimal(s["personal_monthly_equivalent"])) if s["personal_monthly_equivalent"] is not None else None)
+            ws_sub.cell(r, 9, float(Decimal(s["personal_annual_equivalent"])) if s["personal_annual_equivalent"] is not None else None)
+            set_text_cell(ws_sub, r, 10, s["expected_next_renewal_date"] or "Unknown")
+            ws_sub.cell(r, 11, float(Decimal(s["outstanding_reimbursements"])))
+            set_text_cell(ws_sub, r, 12, s["status"])
             r += 1
         end_r = r - 1
         if end_r >= start_r:
             bc = BarChart()
             bc.title = f"Monthly Subscription Cost ({ccy})"
-            bc.add_data(Reference(ws_sub, min_col=4, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+            bc.add_data(Reference(ws_sub, min_col=8, min_row=hdr_r, max_row=end_r), titles_from_data=True)
             bc.set_categories(Reference(ws_sub, min_col=1, min_row=start_r, max_row=end_r))
-            ws_sub.add_chart(bc, f"I{hdr_r}")
-        r += 2
+            ws_sub.add_chart(bc, f"N{hdr_r}")
+        if len(subs_rows) > 500:
+            set_text_cell(ws_sub, r, 1, f"Showing first 500 of {len(subs_rows)} subscriptions (full list in JSON report).")
+            r += 1
+        r += 1
+
+        # Alerts table for this currency (bounded to 200 alerts)
+        excel_alerts: List[Tuple[str, str, str, str]] = []
+        for u in cdata.get("upcoming_renewals") or []:
+            excel_alerts.append(("Upcoming Renewal", u["service"], u["expected_next_renewal_date"], f"Personal {u['expected_personal_amount']} / Gross {u['expected_gross_amount']} {ccy}"))
+        for p in cdata.get("price_changes") or []:
+            excel_alerts.append(("Price Change", p["service"], p["latest_date"], f"{p['previous_amount']} -> {p['latest_amount']} {ccy} ({p['attribution']})"))
+        for sc in cdata.get("shared_contribution_changes") or []:
+            excel_alerts.append(("Shared Contribution Change", sc["service"], sc["latest_date"], f"Personal {sc['previous_personal_amount']} -> {sc['latest_personal_amount']} {ccy}"))
+        for m in cdata.get("missing_expected_renewals") or []:
+            excel_alerts.append(("Missing Renewal", m["service"], m["expected_next_renewal_date"], f"{m['days_past_expected']}d past expected; last {m['last_amount']} {ccy}"))
+        for u in cdata.get("unexpected_charges") or []:
+            excel_alerts.append(("Unexpected Charge", u["service"], u["charge_date"], f"{u['amount']} {ccy}: {u['reason']}"))
+        for o in cdata.get("possible_overlaps") or []:
+            excel_alerts.append(("Possible Overlap", ", ".join(o.get("services") or []), "", f"{o.get('overlap_classification', o.get('overlap_type', ''))}: {o.get('note', '')}"))
+        for sh in cdata.get("outstanding_shared_contributions") or []:
+            excel_alerts.append(("Outstanding Shared", sh["service"], "", f"Owed to owner: {sh['outstanding_reimbursements']} {ccy} | Owner owes: {sh['outstanding_payables']} {ccy}"))
+        if excel_alerts:
+            set_text_cell(ws_sub, r, 1, f"Subscription Alerts ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_sub, r, ["Alert Type", "Service(s)", "Date", "Details"])
+            r += 1
+            for a_type, a_svc, a_dt, a_det in excel_alerts[:200]:
+                set_text_cell(ws_sub, r, 1, a_type)
+                set_text_cell(ws_sub, r, 2, a_svc)
+                set_text_cell(ws_sub, r, 3, a_dt)
+                set_text_cell(ws_sub, r, 4, a_det)
+                r += 1
+            r += 1
+        r += 1
 
     # Sheet 5: Personal Inflation + BarChart
     ws_inf = wb.create_sheet("4 Personal Inflation")

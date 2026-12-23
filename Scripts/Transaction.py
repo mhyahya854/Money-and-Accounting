@@ -3681,7 +3681,10 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             )
             return {"ok": sf_res.get("status") != "target_cycle_not_found", **sf_res}
         if feat == "subscriptions":
-            return {"ok": True, **analyze_subscriptions(ds, currency=args.currency, account_id=args.account_id)}
+            return {
+                "ok": True,
+                **analyze_subscriptions(ds, currency=args.currency, account_id=args.account_id, as_of_date=as_of_d),
+            }
         if feat == "inflation":
             return {"ok": True, **analyze_personal_inflation(ds, country=args.country, currency=args.currency)}
         if feat == "budgets":

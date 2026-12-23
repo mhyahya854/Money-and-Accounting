@@ -220,6 +220,7 @@ python Scripts\Transaction.py --command recover
 # Read-only Financial Intelligence (all 10 features + optional offline JSON/HTML SVG/XLSX chart export)
 python Scripts\Transaction.py --command intelligence --intel-feature all --export-dir "Scripts/Z-Temporary/IntelReport"
 python Scripts\Transaction.py --command intelligence --intel-feature spending-forecast --forecast-days 30
+python Scripts\Transaction.py --command intelligence --intel-feature subscriptions --as-of-date 2026-12-23
 python Scripts\Transaction.py --command intelligence --intel-feature inflation --country "Malaysia"
 python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-cycles 6 --delayed-income-days 10
 

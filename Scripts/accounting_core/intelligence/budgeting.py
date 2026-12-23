@@ -147,7 +147,13 @@ def recommend_budgets(
         recurring_cycle_req_by_cat: Dict[str, Decimal] = defaultdict(lambda: D_ZERO)
         ccy_subs_list = ((subs_data.get("currencies") or {}).get(ccy, {}) or {}).get("subscriptions") or []
         for s in ccy_subs_list:
-            if s.get("status") == "missing_expected_renewal":
+            if s.get("status") in (
+                "missing_expected_renewal",
+                "cancelled_confirmed",
+                "ended_confirmed",
+                "insufficient_evidence",
+                "cadence_unverified",
+            ):
                 continue
             p_mo = s.get("personal_monthly_equivalent")
             if p_mo is None:

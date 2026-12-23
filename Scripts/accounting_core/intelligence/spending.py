@@ -29,6 +29,7 @@ from .actual_forecast_primitives import (
     index_posted_schedule_transactions,
     index_schedule_occurrences,
     is_schedule_occurrence_posted,
+    parse_recur_config_dict,
 )
 from .dataset import (
     D_ZERO,
@@ -1033,51 +1034,6 @@ def _variable_rate_scenarios(rates: Sequence[Decimal]) -> Tuple[Decimal, Decimal
     )
 
 
-def _parse_configured_recur_config(raw: Any) -> Optional[RecurConfig]:
-    """Safely parse an optional owner-configured recurrence dict into a `RecurConfig`."""
-    if not isinstance(raw, dict):
-        return None
-    freq = str(raw.get("frequency") or "").strip().lower()
-    if freq == "quarterly":
-        freq, default_iv = "monthly", 3
-    elif freq == "semiannual":
-        freq, default_iv = "monthly", 6
-    elif freq == "biweekly":
-        freq, default_iv = "weekly", 2
-    elif freq == "annual":
-        freq, default_iv = "yearly", 1
-    else:
-        default_iv = 1
-
-    start_d = _parse_optional_iso_date(raw.get("start"))
-    if start_d is None:
-        return None
-    try:
-        raw_iv = raw.get("interval")
-        iv = int(raw_iv) if raw_iv not in (None, "") else default_iv
-        dom_raw = raw.get("day_of_month")
-        dom = int(dom_raw) if dom_raw not in (None, "") else None
-        end_mode = str(raw.get("end_mode") or "never").strip().lower()
-        end_d = _parse_optional_iso_date(raw.get("end_date"))
-        end_occ_raw = raw.get("end_occurrences")
-        end_occ = int(end_occ_raw) if end_occ_raw not in (None, "") else None
-        skip_wknd = bool(raw.get("skip_weekend", False))
-        wknd_mode = raw.get("weekend_solve_mode")
-        return RecurConfig(
-            frequency=freq,
-            start=start_d,
-            interval=iv,
-            day_of_month=dom,
-            end_mode=end_mode,
-            end_date=end_d,
-            end_occurrences=end_occ,
-            skip_weekend=skip_wknd,
-            weekend_solve_mode=str(wknd_mode).strip().lower() if wknd_mode else None,
-        )
-    except (ValueError, TypeError):
-        return None
-
-
 def _resolve_global_income_cycles(dataset: IntelligenceDataset) -> List[Dict[str, Any]]:
     """Build verified chronological income cycles across all accounts with optional config boundaries."""
     base_cycles = infer_income_cycles(dataset.canonical_entries)
@@ -1152,7 +1108,7 @@ def _build_recurring_schedules_for_currency(
         if added_d is not None and added_d > effective_as_of:
             continue
 
-        recur = _parse_configured_recur_config(cfg.get("recurrence") or cfg)
+        recur, recur_cadence = parse_recur_config_dict(cfg.get("recurrence") or cfg)
         if recur is None:
             continue
 
@@ -1195,7 +1151,7 @@ def _build_recurring_schedules_for_currency(
                     currency=ccy,
                     amount=amt,
                     date_rule=recur,
-                    cadence=str(cfg.get("cadence") or recur.frequency),
+                    cadence=str(cfg.get("cadence") or recur_cadence or recur.frequency),
                     exact_date=bool(cfg.get("exact_date", False)),
                     lookback_days=lb_days,
                     service_key=skey,
@@ -1206,12 +1162,18 @@ def _build_recurring_schedules_for_currency(
             )
             rule_counts["confirmed_calendar_schedules"] += 1
 
-    # 2. Canonical detected subscriptions as of `effective_as_of`
+    # 2. Canonical detected subscriptions & projectable recurring expenses as of `effective_as_of`
     for sub in ccy_subs:
         skey = str(sub.get("service_key") or normalize_key(sub.get("service")) or "").strip()
         if skey and skey in configured_service_keys:
             continue
-        if sub.get("status") == "missing_expected_renewal":
+        sub_status = str(sub.get("status") or "").strip().lower()
+        if sub_status in ("missing_expected_renewal", "cancelled_confirmed", "ended_confirmed"):
+            continue
+        if sub_status in ("insufficient_evidence", "cadence_unverified"):
+            rule_counts["unverified_cadence_subscriptions"] += 1
+            continue
+        if sub.get("project_in_forecast") is False:
             continue
 
         cadence = str(sub.get("cadence") or "unknown").strip().lower()
@@ -1252,13 +1214,21 @@ def _build_recurring_schedules_for_currency(
             continue
 
         cad_days_val = int(sub["cadence_days"]) if sub.get("cadence_days") else None
-        date_rule, rule_kind = _build_cadence_recur_config(
-            cadence,
-            charge_dates,
-            cadence_days=cad_days_val,
-            observed_intervals=sub.get("observed_intervals_days") or (),
-            fallback_anchor=nxt_d or last_d,
-        )
+        date_rule: Optional[RecurConfig] = None
+        rule_kind = "unverified"
+        if isinstance(sub.get("recurrence_rule"), dict):
+            parsed_rule, _ = parse_recur_config_dict(sub["recurrence_rule"])
+            if parsed_rule is not None:
+                date_rule = parsed_rule
+                rule_kind = "confirmed_calendar_rule"
+        if date_rule is None:
+            date_rule, rule_kind = _build_cadence_recur_config(
+                cadence,
+                charge_dates,
+                cadence_days=cad_days_val,
+                observed_intervals=sub.get("observed_intervals_days") or (),
+                fallback_anchor=nxt_d or last_d,
+            )
         if date_rule is None:
             rule_counts["unverified_cadence_subscriptions"] += 1
             continue
@@ -1675,7 +1645,14 @@ def forecast_spending(
         if rep is None:
             rep = analyze_subscriptions(_get_dataset_as_of(cutoff), currency=currency, as_of_date=cutoff)
             subs_by_cutoff[cutoff] = rep
-        return ((rep.get("currencies") or {}).get(ccy_code) or {}).get("subscriptions") or []
+        ccy_block = (rep.get("currencies") or {}).get(ccy_code) or {}
+        subs = list(ccy_block.get("subscriptions") or ())
+        # Include regular non-grocery/non-dining recurring expenses (e.g. rent, gym, barber)
+        # that Feature 3 deliberately separates from confirmed subscriptions.
+        for rec_non_sub in ccy_block.get("recurring_non_subscriptions") or ():
+            if rec_non_sub.get("project_in_forecast"):
+                subs.append(rec_non_sub)
+        return subs
 
     forecasts_out: Dict[str, Any] = {}
     charts_out: Dict[str, Any] = {}
