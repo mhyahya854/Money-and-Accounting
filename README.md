@@ -222,6 +222,8 @@ python Scripts\Transaction.py --command intelligence --intel-feature all --expor
 python Scripts\Transaction.py --command intelligence --intel-feature spending-forecast --forecast-days 30
 python Scripts\Transaction.py --command intelligence --intel-feature subscriptions --as-of-date 2026-12-23
 python Scripts\Transaction.py --command intelligence --intel-feature inflation --country "Malaysia"
+python Scripts\Transaction.py --command intelligence --intel-feature inflation --baseline-cycle "Cycle 1" --comparison-cycle "Cycle 2" --as-of-date 2027-02-20
+python Scripts\Transaction.py --command intelligence --intel-feature inflation --baseline-year 2027 --comparison-year 2028
 python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-cycles 6 --delayed-income-days 10
 
 # Prospective Savings Goal configuration & optional explicit Obligation Due Dates (owner-approved)

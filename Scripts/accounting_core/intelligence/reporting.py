@@ -90,7 +90,11 @@ def generate_full_intelligence_report(
         forecast_days_override=forecast_days_override,
     )
     inflation = analyze_personal_inflation(
-        dataset, country=country, currency=currency, max_detail_items=max_drilldown_refs
+        dataset,
+        country=country,
+        currency=currency,
+        subscription_report=subs_for_currency_models,
+        max_detail_items=max_drilldown_refs,
     )
     debts = analyze_debts(dataset, currency=currency)
     budgets = recommend_budgets(
@@ -642,17 +646,131 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
     # 4. Personal Inflation
     inf = feats["4_personal_inflation"]
     inf_html = ["<h2>4. Personal Inflation &amp; Purchasing Power <span class='badge actual'>VERIFIED BASKET</span></h2>"]
+    if inf.get("warnings"):
+        inf_html.append("<ul>" + "".join(f"<li>{html.escape(str(w))}</li>" for w in inf["warnings"]) + "</ul>")
     for mkt_lbl, mdata in sorted((inf.get("markets") or {}).items()):
         fb = mdata["fixed_basket"]
         cov = mdata["coverage"]
+        attr = mdata.get("attribution_summary") or {}
+        exp_sum = mdata.get("actual_expenditure_summary") or {}
+        ccy = mdata["currency"]
         inf_html.append(
-            f"<h3>{html.escape(mkt_lbl)} — Basket: {fb['baseline_cost']} → {fb['current_cost']} "
-            f"(Inflation: {fb['personal_inflation_pct'] or 'N/A'}%, Purchasing Power: {fb['purchasing_power_change_pct'] or 'N/A'}%, "
-            f"Coverage: {cov['status']} {cov['matched_items']}/{cov['total_baseline_items']})</h3>"
+            f"<h3>{html.escape(mkt_lbl)} ({html.escape(str(mdata.get('baseline_period') or ''))} → "
+            f"{html.escape(str(mdata.get('comparison_period') or ''))}) — "
+            f"Basket: {html.escape(str(fb['baseline_cost']))} → {html.escape(str(fb['current_cost']))} {html.escape(ccy)} "
+            f"(Inflation: {html.escape(str(fb['personal_inflation_pct'] or 'N/A'))}%, "
+            f"Purchasing Power: {html.escape(str(fb['purchasing_power_change_pct'] or 'N/A'))}%, "
+            f"Coverage: {html.escape(str(cov['status']))} {html.escape(str(cov['spend_coverage_pct']))}% of spend, "
+            f"{cov['matched_items']}/{cov['total_baseline_items']} items)</h3>"
         )
+        inf_html.append(
+            f"<p><em>{html.escape(str(fb.get('basket_scope_note') or ''))}</em> "
+            f"Baseline spend: <strong>{html.escape(str(cov.get('total_relevant_baseline_expenditure', fb['baseline_cost'])))} {html.escape(ccy)}</strong> | "
+            f"Matched: <strong>{html.escape(str(cov.get('matched_baseline_expenditure', fb['baseline_cost'])))} {html.escape(ccy)}</strong> | "
+            f"Excluded missing metadata: <strong>{html.escape(str(cov.get('excluded_missing_metadata_expenditure', '0.00')))} {html.escape(ccy)}</strong> | "
+            f"Quotes share: <strong>{html.escape(str(cov.get('quote_share_of_matched_basket_pct', '0.00')))}%</strong> | "
+            f"Stale observations: <strong>{cov.get('stale_observation_count', 0)}</strong> | "
+            f"Exact/Inferred/Equivalent: <strong>{cov.get('exact_match_items', 0)}/{cov.get('inferred_match_items', 0)}/{cov.get('equivalent_match_items', 0)}</strong></p>"
+        )
+        if attr:
+            inf_html.append(
+                f"<p>Actual matched spend change ({html.escape(str(attr.get('actual_matched_spend_change', '0.00')))} {html.escape(ccy)}): "
+                f"Price {html.escape(str(attr.get('pure_price_effect', '0.00')))} + "
+                f"Quantity {html.escape(str(attr.get('consumption_quantity_effect', '0.00')))} + "
+                f"Interaction {html.escape(str(attr.get('price_quantity_interaction_effect', '0.00')))} "
+                f"(Reconciled: {attr.get('expenditure_decomposition_reconciled', True)}). "
+                f"Bank fees: {html.escape(str(exp_sum.get('baseline_bank_fees', '0.00')))} → {html.escape(str(exp_sum.get('comparison_bank_fees', '0.00')))} {html.escape(ccy)}.</p>"
+            )
         ch = ((inf.get("charts") or {}).get(mkt_lbl) or {}).get("comparable_basket_comparison") or {}
         if ch.get("basket_costs"):
-            inf_html.append(render_svg_bar_chart(ch["title"], ch["periods"], ch["basket_costs"], currency=mdata["currency"], bar_color="#B45309", keep_tail=True))
+            inf_html.append(render_svg_bar_chart(ch["title"], ch["periods"], ch["basket_costs"], currency=ccy, bar_color="#B45309", keep_tail=True))
+        timeline = mdata.get("basket_timeline") or []
+        if timeline:
+            if len(timeline) > 30:
+                inf_html.append(f"<p><em>Showing latest 30 of {len(timeline)} timeline periods (full series in JSON report).</em></p>")
+            inf_html.append(
+                "<table><tr><th>Period</th><th>Basket Cost</th><th>Index (Base=100)</th>"
+                "<th>Fresh Items</th><th>Carried-Forward</th><th>Max Carried-Forward Age (d)</th><th>Freshness</th></tr>"
+            )
+            for pt in timeline[-30:]:
+                inf_html.append(
+                    f"<tr><td>{html.escape(str(pt['period']))}</td>"
+                    f"<td>{html.escape(str(pt['basket_cost']))} {html.escape(ccy)}</td>"
+                    f"<td>{html.escape(str(pt.get('index_base_100') or 'N/A'))}</td>"
+                    f"<td>{pt.get('fresh_items_observed', 0)}/{pt.get('total_basket_items', 0)}</td>"
+                    f"<td>{pt.get('carried_forward_items', 0)}</td>"
+                    f"<td>{pt.get('max_carried_forward_age_days', 0)}</td>"
+                    f"<td>{html.escape(str(pt.get('freshness_status', 'fresh_verified')))}</td></tr>"
+                )
+            inf_html.append("</table>")
+        if mdata.get("by_category"):
+            inf_html.append(
+                "<table><tr><th>Category</th><th>Baseline</th><th>Current</th><th>Change</th>"
+                "<th>Inflation %</th><th>Purchasing Power %</th><th>Category Coverage %</th></tr>"
+            )
+            for c in mdata["by_category"]:
+                inf_html.append(
+                    f"<tr><td>{html.escape(str(c['category']))}</td>"
+                    f"<td>{html.escape(str(c['baseline_cost']))}</td>"
+                    f"<td>{html.escape(str(c['current_cost']))}</td>"
+                    f"<td>{html.escape(str(c['monetary_change']))}</td>"
+                    f"<td>{html.escape(str(c['inflation_pct'] if c.get('inflation_pct') is not None else 'N/A'))}</td>"
+                    f"<td>{html.escape(str(c.get('purchasing_power_change_pct') if c.get('purchasing_power_change_pct') is not None else 'N/A'))}</td>"
+                    f"<td>{html.escape(str(c.get('category_spend_coverage_pct', 'N/A')))}%</td></tr>"
+                )
+            inf_html.append("</table>")
+        if mdata.get("shrinkflation_alerts"):
+            inf_html.append(
+                "<p><strong>Possible Shrinkflation Alerts (observed package-size reduction, not confirmed manufacturer-wide change):</strong></p>"
+                "<table><tr><th>Product</th><th>Package Size</th><th>Size Change %</th><th>Unit Price</th><th>Unit Price %</th><th>References</th></tr>"
+            )
+            for sf in mdata["shrinkflation_alerts"][:50]:
+                cur_ref = sf.get("current_tx_id") or sf.get("current_quote_id") or "N/A"
+                inf_html.append(
+                    f"<tr><td>{html.escape(str(sf['display_name']))}</td>"
+                    f"<td>{html.escape(str(sf['baseline_package_qty']))} → {html.escape(str(sf['current_package_qty']))} {html.escape(str(sf['base_unit']))}</td>"
+                    f"<td>{html.escape(str(sf['size_change_pct']))}%</td>"
+                    f"<td>{html.escape(str(sf['baseline_unit_price']))} → {html.escape(str(sf['current_unit_price']))}</td>"
+                    f"<td>{html.escape(str(sf['unit_price_increase_pct']))}%</td>"
+                    f"<td>Tx {html.escape(str(sf['baseline_tx_id']))} → {html.escape(str(cur_ref))}</td></tr>"
+                )
+            inf_html.append("</table>")
+            if len(mdata["shrinkflation_alerts"]) > 50:
+                inf_html.append(f"<p><em>Showing first 50 of {len(mdata['shrinkflation_alerts'])} shrinkflation alerts.</em></p>")
+    if inf.get("geographic_price_differences"):
+        inf_html.append("<h3>Cross-Country Price Comparisons (Native Currencies Separate)</h3><table><tr><th>Product</th><th>Unit</th><th>Native Prices</th><th>Disclosed FX Comparison</th></tr>")
+        for geo in inf["geographic_price_differences"][:50]:
+            nat_txt = "; ".join(f"{e['country']}: {e['latest_unit_price']} {e['currency']} ({e['observed_date']})" for e in geo["native_currency_prices"])
+            conv = geo.get("optional_converted_comparison")
+            conv_txt = (
+                "; ".join(f"{e['country']}: {e['converted_unit_price']} {e['target_currency']} (FX {e['fx_rate_used']} @ {e['fx_as_of']})" for e in conv["entries"])
+                if conv
+                else "Not converted (no verified dated FX rate)"
+            )
+            inf_html.append(
+                f"<tr><td>{html.escape(str(geo['display_name']))}</td><td>{html.escape(str(geo['base_unit']))}</td>"
+                f"<td>{html.escape(nat_txt)}</td><td>{html.escape(conv_txt)}</td></tr>"
+            )
+        inf_html.append("</table>")
+    if inf.get("goal_repricing_impacts"):
+        inf_html.append(
+            "<h3>Savings Goal Repricing Impacts (Advisory — Owner Approval Required)</h3>"
+            "<table><tr><th>Goal</th><th>Currency</th><th>Original Target</th><th>Revised Target</th>"
+            "<th>Difference</th><th>Allocated</th><th>Remaining (Rev)</th><th>Cycles (Orig → Rev)</th>"
+            "<th>Required Contrib to Keep Timeline</th><th>Source</th></tr>"
+        )
+        for gi in inf["goal_repricing_impacts"][:50]:
+            cyc_txt = f"{gi['cycles_needed_original'] if gi['cycles_needed_original'] is not None else 'N/A'} → {gi['cycles_needed_revised'] if gi['cycles_needed_revised'] is not None else 'N/A'}"
+            inf_html.append(
+                f"<tr><td>{html.escape(str(gi['name']))}</td><td>{html.escape(str(gi['currency']))}</td>"
+                f"<td>{html.escape(str(gi['original_target']))}</td><td>{html.escape(str(gi['revised_target']))}</td>"
+                f"<td>{html.escape(str(gi['price_difference']))} ({html.escape(str(gi.get('price_difference_pct') or 'N/A'))}%)</td>"
+                f"<td>{html.escape(str(gi['allocated_savings']))}</td><td>{html.escape(str(gi.get('remaining_amount_revised') or 'N/A'))}</td>"
+                f"<td>{html.escape(cyc_txt)}</td>"
+                f"<td>{html.escape(str(gi.get('contribution_required_to_maintain_timeline') or 'N/A'))}</td>"
+                f"<td>{html.escape(str(gi['repricing_source']))}</td></tr>"
+            )
+        inf_html.append("</table>")
     sections.append("\n".join(inf_html))
 
     # 5. Budget Recommendations
@@ -1072,13 +1190,60 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
             r += 1
         r += 1
 
-    # Sheet 5: Personal Inflation + BarChart
+    # Sheet 5: Personal Inflation + BarChart + Timeline LineChart + Shrinkflation + Geographic + Goals
     ws_inf = wb.create_sheet("4 Personal Inflation")
+    inf_data = feats["4_personal_inflation"]
     r = 1
-    for mkt_lbl, mdata in sorted((feats["4_personal_inflation"].get("markets") or {}).items()):
+    for mkt_lbl, mdata in sorted((inf_data.get("markets") or {}).items()):
+        fb = mdata["fixed_basket"]
+        cov = mdata["coverage"]
+        attr = mdata.get("attribution_summary") or {}
         set_text_cell(ws_inf, r, 1, f"Personal Fixed-Basket Comparison — {mkt_lbl}").font = _BOLD_FONT
         r += 1
-        _write_table_header(ws_inf, r, ["Category", "Baseline Cost", "Current Cost", "Monetary Change", "Inflation %"])
+        _write_table_header(
+            ws_inf,
+            r,
+            [
+                "Baseline Period",
+                "Comparison Period",
+                "Coverage Status",
+                "Total Baseline Spend",
+                "Matched Baseline Spend",
+                "Missing Metadata Spend",
+                "Spend Coverage %",
+                "Quote Share %",
+                "Stale Items",
+                "Basket Inflation %",
+                "Purchasing Power %",
+            ],
+        )
+        r += 1
+        set_text_cell(ws_inf, r, 1, str(mdata.get("baseline_period") or ""))
+        set_text_cell(ws_inf, r, 2, str(mdata.get("comparison_period") or ""))
+        set_text_cell(ws_inf, r, 3, str(cov.get("status") or ""))
+        ws_inf.cell(r, 4, float(Decimal(cov.get("total_relevant_baseline_expenditure") or fb["baseline_cost"])))
+        ws_inf.cell(r, 5, float(Decimal(fb["baseline_cost"])))
+        ws_inf.cell(r, 6, float(Decimal(cov.get("excluded_missing_metadata_expenditure") or "0.00")))
+        ws_inf.cell(r, 7, float(Decimal(cov["spend_coverage_pct"])) if cov.get("spend_coverage_pct") is not None else None)
+        ws_inf.cell(r, 8, float(Decimal(cov.get("quote_share_of_matched_basket_pct") or "0.00")))
+        ws_inf.cell(r, 9, int(cov.get("stale_observation_count") or 0))
+        ws_inf.cell(r, 10, float(Decimal(fb["personal_inflation_pct"])) if fb.get("personal_inflation_pct") is not None else None)
+        ws_inf.cell(r, 11, float(Decimal(fb["purchasing_power_change_pct"])) if fb.get("purchasing_power_change_pct") is not None else None)
+        r += 1
+        if attr:
+            set_text_cell(
+                ws_inf,
+                r,
+                1,
+                f"Attribution Reconciliation: Actual Spend Change {attr.get('actual_matched_spend_change', '0.00')} = "
+                f"Price {attr.get('pure_price_effect', '0.00')} + Quantity {attr.get('consumption_quantity_effect', '0.00')} + "
+                f"Interaction {attr.get('price_quantity_interaction_effect', '0.00')} "
+                f"(Reconciled: {attr.get('expenditure_decomposition_reconciled', True)})",
+            )
+            r += 1
+        r += 1
+
+        _write_table_header(ws_inf, r, ["Category", "Baseline Cost", "Current Cost", "Monetary Change", "Inflation %", "Category Coverage %"])
         hdr_r = r
         r += 1
         start_r = r
@@ -1087,7 +1252,8 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
             ws_inf.cell(r, 2, float(Decimal(c["baseline_cost"])))
             ws_inf.cell(r, 3, float(Decimal(c["current_cost"])))
             ws_inf.cell(r, 4, float(Decimal(c["monetary_change"])))
-            ws_inf.cell(r, 5, float(Decimal(c["inflation_pct"])) if c["inflation_pct"] is not None else 0.0)
+            ws_inf.cell(r, 5, float(Decimal(c["inflation_pct"])) if c["inflation_pct"] is not None else None)
+            ws_inf.cell(r, 6, float(Decimal(c["category_spend_coverage_pct"])) if c.get("category_spend_coverage_pct") is not None else None)
             r += 1
         end_r = r - 1
         if end_r >= start_r:
@@ -1095,7 +1261,115 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
             bc.title = f"Fixed-Basket Cost ({mkt_lbl})"
             bc.add_data(Reference(ws_inf, min_col=2, max_col=3, min_row=hdr_r, max_row=end_r), titles_from_data=True)
             bc.set_categories(Reference(ws_inf, min_col=1, min_row=start_r, max_row=end_r))
-            ws_inf.add_chart(bc, f"G{hdr_r}")
+            ws_inf.add_chart(bc, f"H{hdr_r}")
+        r += 2
+
+        timeline = mdata.get("basket_timeline") or []
+        if timeline:
+            set_text_cell(ws_inf, r, 1, f"Historical Basket Timeline — {mkt_lbl}").font = _BOLD_FONT
+            r += 1
+            _write_table_header(
+                ws_inf,
+                r,
+                ["Period", "Basket Cost", "Index (Base=100)", "Fresh Items", "Carried-Forward Items", "Max Carried-Forward Age (d)", "Freshness Status"],
+            )
+            tl_hdr_r = r
+            r += 1
+            tl_start_r = r
+            for pt in timeline[:120]:
+                set_text_cell(ws_inf, r, 1, str(pt["period"]))
+                ws_inf.cell(r, 2, float(Decimal(pt["basket_cost"])))
+                ws_inf.cell(r, 3, float(Decimal(pt["index_base_100"])) if pt.get("index_base_100") is not None else None)
+                ws_inf.cell(r, 4, int(pt.get("fresh_items_observed") or 0))
+                ws_inf.cell(r, 5, int(pt.get("carried_forward_items") or 0))
+                ws_inf.cell(r, 6, int(pt.get("max_carried_forward_age_days") or 0))
+                set_text_cell(ws_inf, r, 7, str(pt.get("freshness_status") or ""))
+                r += 1
+            tl_end_r = r - 1
+            if tl_end_r > tl_start_r:
+                lc = LineChart()
+                lc.title = f"Basket Cost Timeline ({mkt_lbl})"
+                lc.add_data(Reference(ws_inf, min_col=2, max_col=2, min_row=tl_hdr_r, max_row=tl_end_r), titles_from_data=True)
+                lc.set_categories(Reference(ws_inf, min_col=1, min_row=tl_start_r, max_row=tl_end_r))
+                ws_inf.add_chart(lc, f"I{tl_hdr_r}")
+            r += 2
+
+    all_sf = inf_data.get("shrinkflation_alerts") or []
+    if all_sf:
+        set_text_cell(ws_inf, r, 1, "Possible Shrinkflation Alerts (Observed Size Reduction)").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_inf, r, ["Product", "Country", "Currency", "Baseline Qty", "Current Qty", "Unit", "Size Change %", "Unit Price %", "Baseline Tx", "Current Ref"])
+        r += 1
+        for sf in all_sf[:500]:
+            set_text_cell(ws_inf, r, 1, str(sf["display_name"]))
+            set_text_cell(ws_inf, r, 2, str(sf["country"]))
+            set_text_cell(ws_inf, r, 3, str(sf["currency"]))
+            ws_inf.cell(r, 4, float(Decimal(sf["baseline_package_qty"])))
+            ws_inf.cell(r, 5, float(Decimal(sf["current_package_qty"])))
+            set_text_cell(ws_inf, r, 6, str(sf["base_unit"]))
+            ws_inf.cell(r, 7, float(Decimal(sf["size_change_pct"])))
+            ws_inf.cell(r, 8, float(Decimal(sf["unit_price_increase_pct"])) if sf.get("unit_price_increase_pct") is not None else None)
+            set_text_cell(ws_inf, r, 9, str(sf["baseline_tx_id"]))
+            set_text_cell(ws_inf, r, 10, str(sf.get("current_tx_id") or sf.get("current_quote_id") or ""))
+            r += 1
+        if len(all_sf) > 500:
+            set_text_cell(ws_inf, r, 1, f"Truncated: showing first 500 of {len(all_sf)} shrinkflation alerts (full list in JSON).")
+            r += 1
+        r += 2
+
+    all_geo = inf_data.get("geographic_price_differences") or []
+    if all_geo:
+        set_text_cell(ws_inf, r, 1, "Cross-Country Price Comparisons").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_inf, r, ["Product", "Unit", "Country", "Currency", "Latest Unit Price", "Observed Date", "Disclosed Converted Price"])
+        r += 1
+        for geo in all_geo[:200]:
+            conv_map = {}
+            conv = geo.get("optional_converted_comparison")
+            if conv:
+                for ce in conv.get("entries") or []:
+                    conv_map[ce["country"]] = f"{ce['converted_unit_price']} {ce['target_currency']} (FX {ce['fx_rate_used']} @ {ce['fx_as_of']})"
+            for ne in geo.get("native_currency_prices") or []:
+                set_text_cell(ws_inf, r, 1, str(geo["display_name"]))
+                set_text_cell(ws_inf, r, 2, str(geo["base_unit"]))
+                set_text_cell(ws_inf, r, 3, str(ne["country"]))
+                set_text_cell(ws_inf, r, 4, str(ne["currency"]))
+                ws_inf.cell(r, 5, float(Decimal(ne["latest_unit_price"])))
+                set_text_cell(ws_inf, r, 6, str(ne["observed_date"]))
+                set_text_cell(ws_inf, r, 7, conv_map.get(ne["country"], "Not converted"))
+                r += 1
+        r += 2
+
+    all_gi = inf_data.get("goal_repricing_impacts") or []
+    if all_gi:
+        set_text_cell(ws_inf, r, 1, "Savings Goal Repricing Impacts (Advisory)").font = _BOLD_FONT
+        r += 1
+        _write_table_header(
+            ws_inf,
+            r,
+            ["Goal", "Currency", "Original Target", "Revised Target", "Price Difference", "Diff %", "Allocated", "Remaining (Rev)", "Orig Cycles", "Rev Cycles", "Contrib to Keep Timeline", "Source"],
+        )
+        r += 1
+        for gi in all_gi[:200]:
+            set_text_cell(ws_inf, r, 1, str(gi["name"]))
+            set_text_cell(ws_inf, r, 2, str(gi["currency"]))
+            ws_inf.cell(r, 3, float(Decimal(gi["original_target"])))
+            ws_inf.cell(r, 4, float(Decimal(gi["revised_target"])))
+            ws_inf.cell(r, 5, float(Decimal(gi["price_difference"])))
+            ws_inf.cell(r, 6, float(Decimal(gi["price_difference_pct"])) if gi.get("price_difference_pct") is not None else None)
+            ws_inf.cell(r, 7, float(Decimal(gi["allocated_savings"])))
+            ws_inf.cell(r, 8, float(Decimal(gi["remaining_amount_revised"])) if gi.get("remaining_amount_revised") is not None else None)
+            ws_inf.cell(r, 9, gi["cycles_needed_original"])
+            ws_inf.cell(r, 10, gi["cycles_needed_revised"])
+            ws_inf.cell(
+                r,
+                11,
+                float(Decimal(gi["contribution_required_to_maintain_timeline"]))
+                if gi.get("contribution_required_to_maintain_timeline") is not None
+                else None,
+            )
+            set_text_cell(ws_inf, r, 12, str(gi["repricing_source"]))
+            r += 1
         r += 2
 
     # Sheet 6: Budgets + BarChart

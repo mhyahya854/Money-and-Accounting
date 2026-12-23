@@ -3686,21 +3686,39 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 **analyze_subscriptions(ds, currency=args.currency, account_id=args.account_id, as_of_date=as_of_d),
             }
         if feat == "inflation":
-            return {"ok": True, **analyze_personal_inflation(ds, country=args.country, currency=args.currency)}
+            b_start_d = date.fromisoformat(args.baseline_start) if args.baseline_start else None
+            b_end_d = date.fromisoformat(args.baseline_end) if args.baseline_end else None
+            c_start_d = date.fromisoformat(args.comparison_start) if args.comparison_start else None
+            c_end_d = date.fromisoformat(args.comparison_end) if args.comparison_end else None
+            inf_r = analyze_personal_inflation(
+                ds,
+                country=args.country,
+                currency=args.currency,
+                as_of_date=as_of_d,
+                baseline_cycle=args.baseline_cycle,
+                comparison_cycle=args.comparison_cycle,
+                baseline_start=b_start_d,
+                baseline_end=b_end_d,
+                comparison_start=c_start_d,
+                comparison_end=c_end_d,
+                baseline_year=args.baseline_year,
+                comparison_year=args.comparison_year,
+            )
+            return {"ok": inf_r.get("status") != "period_not_found", **inf_r}
         if feat == "budgets":
-            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency)
+            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency, as_of_date=as_of_d)
             return {"ok": True, **recommend_budgets(ds, inflation_report=inf_r, currency=args.currency, target_cycle=args.income_cycle)}
         if feat == "anomalies":
             return {"ok": True, **detect_anomalies(ds, currency=args.currency, account_id=args.account_id)}
         if feat == "travel":
             return {"ok": True, **analyze_travel_expenditure(ds, country=args.country, currency=args.currency, start_date=start_d, end_date=end_d)}
         if feat == "financial-forecast":
-            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency)
+            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency, as_of_date=as_of_d)
             return {"ok": True, **forecast_financial_position(ds, inflation_report=inf_r, currency=args.currency, horizon_cycles=args.horizon_cycles, delayed_income_days=args.delayed_income_days)}
         if feat == "debts":
             return {"ok": True, **analyze_debts(ds, currency=args.currency, as_of_date=as_of_d)}
         if feat == "savings-goals":
-            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency)
+            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency, as_of_date=as_of_d)
             return {"ok": True, **analyze_savings_goals(ds, inflation_report=inf_r, currency=args.currency)}
         raise ValueError(f"Unsupported intelligence feature: {feat}")
 
@@ -3815,6 +3833,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--country", default=None, help="Optional verified physical country filter.")
     p.add_argument("--as-of-date", default=None, help="Optional ISO YYYY-MM-DD as-of date for reports/aging.")
+    p.add_argument("--baseline-cycle", default=None, help="Baseline income cycle for Personal Inflation comparison.")
+    p.add_argument("--comparison-cycle", default=None, help="Comparison income cycle for Personal Inflation comparison.")
+    p.add_argument("--baseline-start", default=None, help="Baseline start ISO YYYY-MM-DD for Personal Inflation.")
+    p.add_argument("--baseline-end", default=None, help="Baseline end ISO YYYY-MM-DD for Personal Inflation.")
+    p.add_argument("--comparison-start", default=None, help="Comparison start ISO YYYY-MM-DD for Personal Inflation.")
+    p.add_argument("--comparison-end", default=None, help="Comparison end ISO YYYY-MM-DD for Personal Inflation.")
+    p.add_argument("--baseline-year", type=int, default=None, help="Baseline calendar year for annual Personal Inflation.")
+    p.add_argument("--comparison-year", type=int, default=None, help="Comparison calendar year for annual Personal Inflation.")
     p.add_argument("--forecast-days", type=int, default=None, help="Optional explicit income-cycle duration override in days for Spending Forecasts.")
     p.add_argument("--horizon-cycles", type=int, default=6, help="Projection horizon in income cycles.")
     p.add_argument("--delayed-income-days", type=int, default=0, help="What-if delayed income days for runway stress test.")
