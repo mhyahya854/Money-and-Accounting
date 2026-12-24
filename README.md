@@ -226,6 +226,8 @@ python Scripts\Transaction.py --command intelligence --intel-feature inflation -
 python Scripts\Transaction.py --command intelligence --intel-feature inflation --baseline-year 2027 --comparison-year 2028
 python Scripts\Transaction.py --command intelligence --intel-feature budgets --country "Malaysia" --as-of-date 2027-03-10
 python Scripts\Transaction.py --command intelligence --intel-feature budgets --income-cycle "Cycle 2"
+python Scripts\Transaction.py --command intelligence --intel-feature anomalies --as-of-date 2027-03-10 --anomaly-mode point_in_time --max-alerts 1000
+python Scripts\Transaction.py --command intelligence --intel-feature anomalies --anomaly-mode retrospective --duplicate-window-hours 48 --country "Malaysia"
 python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-cycles 6 --delayed-income-days 10
 
 # Prospective Savings Goal configuration & optional explicit Obligation Due Dates (owner-approved)

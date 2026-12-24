@@ -109,8 +109,10 @@ def generate_full_intelligence_report(
     anomalies = detect_anomalies(
         dataset,
         subscription_report=subscriptions,
+        inflation_report=inflation,
         currency=currency,
         account_id=account_id,
+        country=country,
     )
     travel = analyze_travel_expenditure(
         dataset,
@@ -865,20 +867,67 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
 
     # 6. Anomaly Detection
     an = feats["6_anomaly_detection"]
+    an_sum = an.get("summary") or {}
+    an_sev = an_sum.get("by_severity") or {}
+    an_rule = an_sum.get("by_rule") or {}
+    an_rev = an_sum.get("by_review_category") or {}
+    an_mode = str(an.get("evaluation_mode") or "point_in_time")
+    sev_str = ", ".join(f"{k}: {v}" for k, v in sorted(an_sev.items())) or "none"
+    rule_str = ", ".join(f"{k}: {v}" for k, v in sorted(an_rule.items())) or "none"
     an_html = [
-        "<h2>6. Financial Anomaly Detection <span class='badge advisory'>REVIEW ALERTS</span></h2>",
-        f"<p><em>{html.escape(an['disclaimer'])}</em> Total alerts: <strong>{an['summary']['total_alerts']}</strong></p>",
+        f"<h2>6. Financial Anomaly Detection <span class='badge advisory'>REVIEW ALERTS ({html.escape(an_mode)})</span></h2>",
+        f"<p><em>{html.escape(an['disclaimer'])}</em></p>",
+        (
+            f"<p>Total anomalies: <strong>{an_sum.get('total_alerts', 0)}</strong> | "
+            f"Unresolved for review: <strong>{an_sum.get('unresolved_alerts', an_sum.get('total_alerts', 0))}</strong> | "
+            f"Confirmed legitimate: <strong>{an_rev.get('confirmed_legitimate', 0)}</strong> | "
+            f"False positive: <strong>{an_rev.get('false_positive', 0)}</strong> | "
+            f"Confirmed issue: <strong>{an_rev.get('confirmed_issue', 0)}</strong></p>"
+        ),
+        f"<p><strong>Severity breakdown:</strong> {html.escape(sev_str)} &nbsp;|&nbsp; <strong>Rule breakdown:</strong> {html.escape(rule_str)}</p>",
     ]
-    if an["alerts"]:
-        an_html.append("<table><tr><th>ID</th><th>Severity</th><th>Rule</th><th>Tx</th><th>Date</th><th>Amount</th><th>Explanation</th></tr>")
-        for a in an["alerts"][:100]:
+    if an_rule:
+        an_html.append(
+            render_svg_bar_chart(
+                "Anomalies by Detection Rule (Review Candidates)",
+                list(sorted(an_rule.keys())),
+                [str(an_rule[k]) for k in sorted(an_rule.keys())],
+                currency="alerts",
+                bar_color="palette",
+            )
+        )
+    if an_sum.get("alerts_truncated"):
+        an_html.append(
+            f"<p><strong>Report truncation:</strong> Showing {an_sum.get('alerts_returned', 0)} of "
+            f"{an_sum.get('total_alerts', 0)} total unique alerts (exact summary counts preserved).</p>"
+        )
+    if an.get("alerts"):
+        an_alerts = an["alerts"]
+        html_alert_cap = 100
+        an_html.append(
+            "<table><tr><th>ID</th><th>Severity</th><th>Rule</th><th>Tx / Ref</th><th>Date</th>"
+            "<th>Amount</th><th>Review Status</th><th>Evidence</th><th>Explanation</th></tr>"
+        )
+        for a in an_alerts[:html_alert_cap]:
+            ev = a.get("evidence_ref") or {}
+            ev_txt = str(ev.get("html_proof_rel") or ev.get("workbook_rel") or "aggregate")
             an_html.append(
                 f"<tr><td>{html.escape(a['alert_id'])}</td><td>{html.escape(a['severity'])}</td>"
                 f"<td>{html.escape(a['rule'])}</td><td>{html.escape(a['transaction_id'])}</td>"
                 f"<td>{html.escape(a['local_date'])}</td><td>{html.escape(a['amount'])} {html.escape(a['currency'])}</td>"
+                f"<td>{html.escape(str(a.get('review_status', 'pending_review')))}</td>"
+                f"<td>{html.escape(ev_txt)}</td>"
                 f"<td>{html.escape(a['explanation'])}</td></tr>"
             )
         an_html.append("</table>")
+        if len(an_alerts) > html_alert_cap:
+            an_html.append(
+                f"<p><em>HTML preview truncated to first {html_alert_cap} of {len(an_alerts)} returned alerts "
+                f"({an_sum.get('total_alerts', len(an_alerts))} total unique alerts).</em></p>"
+            )
+    an_notes = list(an.get("warnings") or []) + list(an.get("limitations") or [])
+    if an_notes:
+        an_html.append("<ul>" + "".join(f"<li>{html.escape(str(n))}</li>" for n in an_notes) + "</ul>")
     sections.append("\n".join(an_html))
 
     # 7. Travel Expenditure Analysis
@@ -1534,27 +1583,70 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
             ws_bud.add_chart(bc, f"O{hdr_r}")
         r += 2
 
-    # Sheet 7: Anomalies (bounded to keep derived Excel fast & safely under row limits at 800k scale)
+    # Sheet 7: Anomalies (summary + bounded detail table safely under row limits at 800k scale)
     ws_an = wb.create_sheet("6 Anomalies")
-    _write_table_header(ws_an, 1, ["Alert ID", "Severity", "Rule", "Tx ID", "Date", "Currency", "Amount", "Explanation", "Review Status"])
-    all_alerts = feats["6_anomaly_detection"].get("alerts") or []
+    an_rep = feats["6_anomaly_detection"]
+    an_sum = an_rep.get("summary") or {}
+    an_sev = an_sum.get("by_severity") or {}
+    an_rule = an_sum.get("by_rule") or {}
+    an_rev = an_sum.get("by_review_category") or {}
+    r_an = 1
+    set_text_cell(ws_an, r_an, 1, "Financial Anomaly Detection — Review Candidates (Not Fraud Determination)").font = _TITLE_FONT
+    r_an += 1
+    set_text_cell(ws_an, r_an, 1, str(an_rep.get("disclaimer") or ""))
+    r_an += 1
+    _write_table_header(ws_an, r_an, ["Metric", "Value"])
+    r_an += 1
+    summary_rows = [
+        ("As-Of Date", str(an_rep.get("as_of_date") or "")),
+        ("Evaluation Mode", str(an_rep.get("evaluation_mode") or "point_in_time")),
+        ("Total Unique Anomalies", str(an_sum.get("total_alerts", 0))),
+        ("Unresolved Review Count", str(an_sum.get("unresolved_alerts", an_sum.get("total_alerts", 0)))),
+        ("Confirmed Legitimate", str(an_rev.get("confirmed_legitimate", 0))),
+        ("False Positive / Dismissed", str(an_rev.get("false_positive", 0))),
+        ("Owner-Confirmed Issues", str(an_rev.get("confirmed_issue", 0))),
+        ("Alerts Returned", str(an_sum.get("alerts_returned", 0))),
+        ("Alerts Truncated", str(bool(an_sum.get("alerts_truncated", False)))),
+        ("Severity Breakdown", ", ".join(f"{k}: {v}" for k, v in sorted(an_sev.items())) or "none"),
+        ("Rule Breakdown", ", ".join(f"{k}: {v}" for k, v in sorted(an_rule.items())) or "none"),
+        ("Warnings & Limitations", " | ".join(list(an_rep.get("warnings") or []) + list(an_rep.get("limitations") or [])) or "None"),
+    ]
+    for k_lbl, v_txt in summary_rows:
+        set_text_cell(ws_an, r_an, 1, k_lbl)
+        set_text_cell(ws_an, r_an, 2, v_txt)
+        r_an += 1
+    r_an += 1
+
+    _write_table_header(
+        ws_an,
+        r_an,
+        ["Alert ID", "Severity", "Rule", "Tx ID", "Date", "Currency", "Amount", "Review Status", "Review Category", "Evidence Ref", "Explanation"],
+    )
+    r_an += 1
+    all_alerts = an_rep.get("alerts") or []
     max_excel_alerts = 5000
-    for idx, a in enumerate(all_alerts[:max_excel_alerts], start=2):
-        set_text_cell(ws_an, idx, 1, a["alert_id"])
-        set_text_cell(ws_an, idx, 2, a["severity"])
-        set_text_cell(ws_an, idx, 3, a["rule"])
-        set_text_cell(ws_an, idx, 4, a["transaction_id"])
-        set_text_cell(ws_an, idx, 5, a["local_date"])
-        set_text_cell(ws_an, idx, 6, a["currency"])
-        ws_an.cell(idx, 7, float(Decimal(a["amount"])))
-        set_text_cell(ws_an, idx, 8, a["explanation"])
-        set_text_cell(ws_an, idx, 9, a["review_status"])
-    if len(all_alerts) > max_excel_alerts:
+    for a in all_alerts[:max_excel_alerts]:
+        ev = a.get("evidence_ref") or {}
+        ev_txt = str(ev.get("html_proof_rel") or ev.get("workbook_rel") or "aggregate")
+        set_text_cell(ws_an, r_an, 1, a["alert_id"])
+        set_text_cell(ws_an, r_an, 2, a["severity"])
+        set_text_cell(ws_an, r_an, 3, a["rule"])
+        set_text_cell(ws_an, r_an, 4, a["transaction_id"])
+        set_text_cell(ws_an, r_an, 5, a["local_date"])
+        set_text_cell(ws_an, r_an, 6, a["currency"])
+        ws_an.cell(r_an, 7, float(Decimal(a["amount"])))
+        set_text_cell(ws_an, r_an, 8, str(a.get("review_status", "pending_review")))
+        set_text_cell(ws_an, r_an, 9, str(a.get("review_category", "unresolved")))
+        set_text_cell(ws_an, r_an, 10, ev_txt)
+        set_text_cell(ws_an, r_an, 11, a["explanation"])
+        r_an += 1
+    if len(all_alerts) > max_excel_alerts or an_sum.get("alerts_truncated"):
         set_text_cell(
             ws_an,
-            max_excel_alerts + 2,
+            r_an,
             1,
-            f"Truncated: showing first {max_excel_alerts} of {len(all_alerts)} alerts (full list in JSON report).",
+            f"Truncated: showing {min(len(all_alerts), max_excel_alerts)} of "
+            f"{an_sum.get('total_alerts', len(all_alerts))} total unique alerts (exact summary counts above).",
         )
 
     # Sheet 8: Travel + BarChart per currency

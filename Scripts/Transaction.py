@@ -3721,7 +3721,19 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             )
             return {"ok": bud_r.get("status") != "target_cycle_not_found", **bud_r}
         if feat == "anomalies":
-            return {"ok": True, **detect_anomalies(ds, currency=args.currency, account_id=args.account_id)}
+            return {
+                "ok": True,
+                **detect_anomalies(
+                    ds,
+                    currency=args.currency,
+                    account_id=args.account_id,
+                    country=args.country,
+                    as_of_date=as_of_d,
+                    evaluation_mode=args.anomaly_mode,
+                    duplicate_window_hours=args.duplicate_window_hours,
+                    max_alerts=args.max_alerts,
+                ),
+            }
         if feat == "travel":
             return {"ok": True, **analyze_travel_expenditure(ds, country=args.country, currency=args.currency, start_date=start_d, end_date=end_d)}
         if feat == "financial-forecast":
@@ -3854,6 +3866,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--baseline-year", type=int, default=None, help="Baseline calendar year for annual Personal Inflation.")
     p.add_argument("--comparison-year", type=int, default=None, help="Comparison calendar year for annual Personal Inflation.")
     p.add_argument("--forecast-days", type=int, default=None, help="Optional explicit income-cycle duration override in days for Spending Forecasts.")
+    p.add_argument("--anomaly-mode", choices=["point_in_time", "retrospective"], default="point_in_time", help="Evaluation mode for Anomaly Detection (default: point_in_time).")
+    p.add_argument("--duplicate-window-hours", type=int, default=48, help="Duplicate-charge detection window in hours (default: 48).")
+    p.add_argument("--max-alerts", type=int, default=10_000, help="Maximum retained alert details in Anomaly Detection output (default: 10000).")
     p.add_argument("--horizon-cycles", type=int, default=6, help="Projection horizon in income cycles.")
     p.add_argument("--delayed-income-days", type=int, default=0, help="What-if delayed income days for runway stress test.")
     p.add_argument("--export-dir", default=None, help="Optional project-relative directory to export JSON/HTML/XLSX intelligence reports.")
