@@ -16,8 +16,214 @@ import json
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+_UNKNOWN_COUNTRY_TOKENS = frozenset({"", "unknown", "unspecified", "n/a", "na", "none", "null", "?"})
+
+
+def is_transit_status(status: Optional[str]) -> bool:
+    """Return True when a period status designates transit (`Transit`, `InTransit`, `In Transit`)."""
+    if not status:
+        return False
+    compact = str(status).strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+    return compact in ("transit", "intransit")
+
+
+def is_transit_country_label(country: Optional[str]) -> bool:
+    """Return True when a location label explicitly designates transit rather than a country stay."""
+    if not country:
+        return False
+    low = " ".join(str(country).strip().lower().split())
+    return low == "transit" or low == "in transit" or low == "in-transit" or low.startswith("in transit (") or low.startswith("transit (")
+
+
+def parse_country_aliases(
+    raw_aliases: Any,
+    *,
+    effective_as_of: Optional[date] = None,
+) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
+    """Validate owner-confirmed country aliases (`alias_lower -> canonical_country`).
+
+    Supports either plain string mappings (`{"KSA": "Saudi Arabia"}`) or dated entries
+    (`{"KSA": {"canonical": "Saudi Arabia", "confirmed_on": "2026-12-21"}}`). Entries
+    confirmed strictly after `effective_as_of` are excluded for historical isolation.
+    """
+    aliases: Dict[str, str] = {}
+    issues: List[Dict[str, Any]] = []
+    if raw_aliases is None:
+        return aliases, issues
+    if not isinstance(raw_aliases, dict):
+        issues.append({"reason": "malformed_country_aliases_container"})
+        return aliases, issues
+
+    raw_pairs: List[Tuple[str, str]] = []
+    for raw_k, raw_v in sorted(raw_aliases.items()):
+        k_clean = " ".join(str(raw_k or "").strip().split())
+        if not k_clean or k_clean.lower() in _UNKNOWN_COUNTRY_TOKENS:
+            issues.append({"alias": str(raw_k), "reason": "invalid_country_alias_key"})
+            continue
+        if isinstance(raw_v, dict):
+            conf_raw = raw_v.get("confirmed_on") or raw_v.get("added_date")
+            if conf_raw not in (None, ""):
+                conf_d = _extract_period_date(str(conf_raw))
+                if conf_d is None:
+                    issues.append({"alias": k_clean, "confirmed_on": str(conf_raw), "reason": "invalid_alias_confirmed_on"})
+                    continue
+                if effective_as_of is not None and conf_d > effective_as_of:
+                    continue
+            v_raw = raw_v.get("canonical") or raw_v.get("country") or raw_v.get("target")
+        elif isinstance(raw_v, str):
+            v_raw = raw_v
+        else:
+            issues.append({"alias": k_clean, "reason": "invalid_country_alias_target"})
+            continue
+        v_clean = " ".join(str(v_raw or "").strip().split())
+        if not v_clean or v_clean.lower() in _UNKNOWN_COUNTRY_TOKENS or is_transit_country_label(v_clean):
+            issues.append({"alias": k_clean, "target": str(v_raw), "reason": "invalid_country_alias_target"})
+            continue
+        k_lo = k_clean.lower()
+        if k_lo in aliases and aliases[k_lo].lower() != v_clean.lower():
+            issues.append({"alias": k_clean, "reason": "conflicting_country_alias"})
+            continue
+        aliases[k_lo] = v_clean
+        raw_pairs.append((k_lo, v_clean))
+
+    # Resolve short alias chains safely while rejecting cycles
+    resolved: Dict[str, str] = {}
+    for k_lo, target in raw_pairs:
+        cur = target
+        seen = {k_lo}
+        cyclic = False
+        while cur.lower() in aliases:
+            nxt_lo = cur.lower()
+            if nxt_lo in seen:
+                cyclic = True
+                break
+            seen.add(nxt_lo)
+            cur = aliases[nxt_lo]
+        if cyclic:
+            issues.append({"alias": k_lo, "reason": "cyclic_country_alias"})
+            continue
+        resolved[k_lo] = cur
+    return resolved, issues
+
+
+def normalize_country_name(
+    country: Optional[str],
+    *,
+    aliases: Optional[Mapping[str, str]] = None,
+    canonical_display: Optional[Dict[str, str]] = None,
+) -> str:
+    """Normalize whitespace, unknown placeholders, and owner-confirmed country aliases.
+
+    Returns `""` when the country is blank or an explicit unknown placeholder.
+    Preserves transit labels verbatim (caller checks `is_transit_country_label`).
+    """
+    if not country:
+        return ""
+    cleaned = " ".join(str(country).strip().split())
+    lo = cleaned.lower()
+    if lo in _UNKNOWN_COUNTRY_TOKENS:
+        return ""
+    if is_transit_country_label(cleaned):
+        return cleaned
+    if aliases:
+        mapped = aliases.get(lo)
+        if mapped:
+            cleaned = mapped
+            lo = cleaned.lower()
+    if canonical_display is not None:
+        existing = canonical_display.get(lo)
+        if existing is not None:
+            return existing
+        canonical_display[lo] = cleaned
+    return cleaned
+
+
+def resolve_tzinfo(tz_name: Optional[str] = None, utc_offset: Optional[str] = None) -> Optional[Any]:
+    """Resolve an explicit UTC offset or valid IANA ZoneInfo (never guessing local host tz)."""
+    if utc_offset:
+        off = _parse_offset(str(utc_offset))
+        if off is not None:
+            return off
+    if tz_name:
+        try:
+            return ZoneInfo(str(tz_name).strip())
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            return None
+    return None
+
+
+def parse_period_bound(
+    local_val: Optional[str],
+    utc_val: Optional[str],
+    *,
+    tz_name: Optional[str] = None,
+    utc_offset: Optional[str] = None,
+) -> Tuple[Optional[date], Optional[time], Optional[datetime], bool, bool]:
+    """Parse a period boundary into `(local_date, local_time, utc_dt, has_explicit_time, used_utc_date_fallback)`.
+
+    Preserves local date/time when present; if only `utc_val` is supplied, converts to the
+    period's explicit `utc_offset` or `tz_name` before taking local date/time (accurate across
+    midnight and International Date Line transitions). Returns `(None, None, None, False, False)`
+    if neither value is a valid ISO date/datetime.
+    """
+    tzinfo = resolve_tzinfo(tz_name, utc_offset)
+    utc_dt = _parse_iso_aware_to_utc(utc_val) if utc_val else None
+
+    if local_val is not None and str(local_val).strip():
+        text = str(local_val).strip()
+        iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+        if len(text) == 10:
+            try:
+                d_only = date.fromisoformat(text)
+            except ValueError:
+                return None, None, None, False, False
+            return d_only, None, utc_dt, False, False
+        try:
+            dt_val = datetime.fromisoformat(iso_text)
+        except ValueError:
+            return None, None, None, False, False
+        if dt_val.tzinfo is not None:
+            if utc_dt is None:
+                utc_dt = dt_val.astimezone(timezone.utc)
+            if tzinfo is not None and text.endswith("Z"):
+                dt_local = dt_val.astimezone(tzinfo)
+                return dt_local.date(), dt_local.time().replace(tzinfo=None), utc_dt, True, False
+            return dt_val.date(), dt_val.time().replace(tzinfo=None), utc_dt, True, False
+        # Naive local datetime: pair with period tzinfo if verified
+        if utc_dt is None and tzinfo is not None:
+            utc_dt = dt_val.replace(tzinfo=tzinfo).astimezone(timezone.utc)
+        return dt_val.date(), dt_val.time(), utc_dt, True, False
+
+    if utc_dt is not None:
+        if tzinfo is not None:
+            dt_local = utc_dt.astimezone(tzinfo)
+            return dt_local.date(), dt_local.time().replace(tzinfo=None), utc_dt, True, False
+        return utc_dt.date(), utc_dt.time().replace(tzinfo=None), utc_dt, True, True
+
+    if utc_val is not None and str(utc_val).strip():
+        d_only = _extract_period_date(str(utc_val))
+        if d_only is not None and len(str(utc_val).strip()) == 10:
+            return d_only, None, None, False, True
+    return None, None, None, False, False
+
+
+def resolve_tx_verified_utc(tx: Any) -> Optional[datetime]:
+    """Return verified UTC instant from a transaction's verified local timestamp + timezone/offset.
+
+    Never substitutes an unverified bank timezone for the physical local time zone.
+    """
+    if not (getattr(tx, "local_timezone", None) or getattr(tx, "utc_offset", None)):
+        return None
+    return _resolve_verified_utc(
+        local_date_val=tx.local_date,
+        local_time_val=tx.local_time,
+        local_timezone=tx.local_timezone,
+        utc_offset=tx.utc_offset,
+    )
 
 
 @dataclass
@@ -175,27 +381,59 @@ def lookup_travel_location_verified(
         utc_offset=utc_offset,
     )
     if query_utc is not None:
+        matched_utc: List[Dict[str, Any]] = []
         for period in periods:
+            if not isinstance(period, dict):
+                continue
             start = _parse_iso_aware_to_utc(period.get("FromUTC") or period.get("From"))
             end = _parse_iso_aware_to_utc(period.get("UntilUTC") or period.get("Until"))
             if start is None:
                 continue
+            if end is not None and end < start:
+                continue  # Reject reversed invalid interval
             if (end is None and query_utc >= start) or (end is not None and start <= query_utc <= end):
+                matched_utc.append(period)
+        if matched_utc:
+            non_transit = [
+                p for p in matched_utc if not is_transit_status(p.get("Status"))
+            ]
+            pool = non_transit or matched_utc
+            distinct_ctry = sorted({str(p.get("Country")).strip() for p in pool if p.get("Country")})
+            if len(distinct_ctry) > 1:
                 return TravelLocationHint(
-                    country=period.get("Country"),
-                    city=period.get("City"),
-                    timezone=period.get("Timezone") or period.get("CandidateFallbackTimezone"),
-                    utc_offset=period.get("UTCOffset"),
-                    period_id=period.get("PeriodID"),
-                    status=period.get("Status"),
-                    resolution_mode="exact_utc",
+                    country=None,
+                    city=None,
+                    timezone=None,
+                    utc_offset=None,
+                    period_id=",".join(str(p.get("PeriodID") or "") for p in pool),
+                    status="AmbiguousTravelBoundary",
+                    ambiguous=True,
+                    resolution_mode="ambiguous_boundary",
+                    candidate_countries=distinct_ctry,
+                    source_note=(
+                        "Multiple countries overlap this exact UTC timestamp in Location-Timeline.json. "
+                        "Explicit owner confirmation required."
+                    ),
                 )
+            p0 = pool[0]
+            return TravelLocationHint(
+                country=p0.get("Country"),
+                city=p0.get("City"),
+                timezone=p0.get("Timezone") or p0.get("CandidateFallbackTimezone"),
+                utc_offset=p0.get("UTCOffset"),
+                period_id=p0.get("PeriodID"),
+                status=p0.get("Status"),
+                is_transit=is_transit_status(p0.get("Status")),
+                resolution_mode="exact_utc",
+            )
         for tr in transits:
+            if not isinstance(tr, dict):
+                continue
             dep = tr.get("Departure") if isinstance(tr.get("Departure"), dict) else {}
             arr = tr.get("Arrival") if isinstance(tr.get("Arrival"), dict) else {}
-            start = _parse_iso_aware_to_utc(dep.get("TimeUTC") or dep.get("Time"))
-            end = _parse_iso_aware_to_utc(arr.get("TimeUTC") or arr.get("Time"))
-            if start and end and start <= query_utc <= end:
+            start = _parse_iso_aware_to_utc(dep.get("TimeUTC") or dep.get("Time") or tr.get("FromUTC") or tr.get("From"))
+            end = _parse_iso_aware_to_utc(arr.get("TimeUTC") or arr.get("Time") or tr.get("UntilUTC") or tr.get("Until"))
+            if start and end and end >= start and start <= query_utc <= end:
                 return TravelLocationHint(
                     country=f"In Transit ({dep.get('Country', '?')} -> {arr.get('Country', '?')})",
                     city=None,
@@ -217,10 +455,16 @@ def lookup_travel_location_verified(
 
     matched_periods: List[Dict[str, Any]] = []
     for period in periods:
-        d_start = _extract_period_date(period.get("From") or period.get("FromUTC"))
-        d_end = _extract_period_date(period.get("Until") or period.get("UntilUTC"))
+        if not isinstance(period, dict):
+            continue
+        p_tz = period.get("Timezone") or period.get("CandidateFallbackTimezone")
+        p_off = period.get("UTCOffset")
+        d_start, _, _, _, _ = parse_period_bound(period.get("From"), period.get("FromUTC"), tz_name=p_tz, utc_offset=p_off)
+        d_end, _, _, _, _ = parse_period_bound(period.get("Until"), period.get("UntilUTC"), tz_name=p_tz, utc_offset=p_off)
         if d_start is None:
             continue
+        if d_end is not None and d_end < d_start:
+            continue  # Reject reversed invalid interval
         if (d_end is None and query_date >= d_start) or (d_end is not None and d_start <= query_date <= d_end):
             matched_periods.append(period)
 

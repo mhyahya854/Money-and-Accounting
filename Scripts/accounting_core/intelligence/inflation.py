@@ -2098,9 +2098,11 @@ def _parse_validated_fx_rates(
 
     for pair_key, info in sorted(raw_fx.items()):
         pk = str(pair_key).strip().upper()
-        if "->" not in pk or not isinstance(info, dict):
+        parts = [p.strip() for p in pk.split("->")] if "->" in pk else []
+        if len(parts) != 2 or not parts[0] or not parts[1] or not parts[0].isalpha() or not parts[1].isalpha() or not isinstance(info, dict):
             issues.append({"pair": pk, "reason": "malformed_fx_entry"})
             continue
+        pk = f"{parts[0]}->{parts[1]}"
         raw_rate = info.get("rate")
         if raw_rate in (None, "") or isinstance(raw_rate, bool):
             issues.append({"pair": pk, "reason": "missing_or_invalid_fx_rate"})
@@ -2112,6 +2114,9 @@ def _parse_validated_fx_rates(
             continue
         if rate_d <= D_ZERO:
             issues.append({"pair": pk, "rate": str(rate_d), "reason": "non_positive_fx_rate"})
+            continue
+        if parts[0] == parts[1] and rate_d != _D_ONE:
+            issues.append({"pair": pk, "rate": str(rate_d), "reason": "invalid_identity_fx_rate"})
             continue
         raw_as_of = info.get("as_of")
         if raw_as_of in (None, ""):

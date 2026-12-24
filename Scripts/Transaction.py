@@ -3652,6 +3652,8 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 delayed_income_days=args.delayed_income_days,
                 interval=args.interval,
                 forecast_days_override=args.forecast_days,
+                trip_id=args.trip_id,
+                comparison_currency=args.comparison_currency,
             )
             if args.export_dir:
                 out_dir = paths.resolve_relative(args.export_dir)
@@ -3735,7 +3737,20 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 ),
             }
         if feat == "travel":
-            return {"ok": True, **analyze_travel_expenditure(ds, country=args.country, currency=args.currency, start_date=start_d, end_date=end_d)}
+            tr_res = analyze_travel_expenditure(
+                ds,
+                country=args.country,
+                currency=args.currency,
+                account_id=args.account_id,
+                income_cycle=args.income_cycle,
+                year=args.year,
+                start_date=start_d,
+                end_date=end_d,
+                as_of_date=as_of_d,
+                trip_id=args.trip_id,
+                comparison_currency=args.comparison_currency,
+            )
+            return {"ok": tr_res.get("status", "ok") == "ok", **tr_res}
         if feat == "financial-forecast":
             inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency, as_of_date=as_of_d)
             return {"ok": True, **forecast_financial_position(ds, inflation_report=inf_r, currency=args.currency, horizon_cycles=args.horizon_cycles, delayed_income_days=args.delayed_income_days)}
@@ -3856,6 +3871,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Calendar interval for Spending Analysis interval totals (default: month).",
     )
     p.add_argument("--country", default=None, help="Optional verified physical country filter.")
+    p.add_argument("--trip-id", default=None, help="Optional confirmed trip identifier filter for Travel Expenditure Analysis.")
+    p.add_argument("--comparison-currency", default=None, help="Optional explicit ISO comparison currency for validated FX travel comparisons.")
     p.add_argument("--as-of-date", default=None, help="Optional ISO YYYY-MM-DD as-of date for reports/aging.")
     p.add_argument("--baseline-cycle", default=None, help="Baseline income cycle for Personal Inflation comparison.")
     p.add_argument("--comparison-cycle", default=None, help="Comparison income cycle for Personal Inflation comparison.")

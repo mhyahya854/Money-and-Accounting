@@ -63,6 +63,8 @@ def generate_full_intelligence_report(
     max_drilldown_refs: Optional[int] = 500,
     interval: str = "month",
     forecast_days_override: Optional[int] = None,
+    trip_id: Optional[str] = None,
+    comparison_currency: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run all 10 financial intelligence features once on a shared read-only canonical snapshot."""
     spending = analyze_spending(
@@ -118,8 +120,15 @@ def generate_full_intelligence_report(
         dataset,
         country=country,
         currency=currency,
+        account_id=account_id,
+        income_cycle=income_cycle,
+        year=year,
         start_date=start_date,
         end_date=end_date,
+        trip_id=trip_id,
+        comparison_currency=comparison_currency,
+        max_drilldown_refs=max_drilldown_refs,
+        inflation_report=inflation,
     )
     fin_forecast = forecast_financial_position(
         dataset,
@@ -415,6 +424,203 @@ def render_svg_progress_bars(
         )
     parts.append("</svg>")
     return "\n".join(parts)
+
+
+def _render_travel_html_section(tr: Dict[str, Any]) -> str:
+    """Render Section 7 (Travel Expenditure Analysis) offline HTML tables & SVG charts."""
+    out = ["<h2>7. Travel Expenditure Analysis <span class='badge actual'>VERIFIED LOCATION</span></h2>"]
+    if tr.get("status", "ok") != "ok":
+        out.append(f"<p><strong>Status ({html.escape(str(tr.get('status')))}):</strong> {html.escape(str(tr.get('error') or ''))}</p>")
+        return "\n".join(out)
+
+    charts = tr.get("charts") or {}
+    countries = tr.get("countries") or {}
+    if countries:
+        out.append(
+            "<h3>Expenditure by Physical Country &amp; Currency</h3>"
+            "<table><tr><th>Country</th><th>Currency</th><th>Personal Net Spend</th><th>Gross Outflow</th>"
+            "<th>Confirmed Stay Days</th><th>Verified Daily Avg</th><th>Active Days</th>"
+            "<th>Spend / Active Day (Unverified Basis)</th><th>Prepaid for Other Trips</th>"
+            "<th>Unconfirmed Period Spend</th><th>Tx Count</th></tr>"
+        )
+        for ct, cdata in sorted(countries.items()):
+            ver_days = cdata.get("verified_confirmed_stay_days")
+            ver_days_txt = str(ver_days) if ver_days is not None else "Unknown"
+            for ccy, b in sorted((cdata.get("currencies") or {}).items()):
+                vd_txt = str(b["verified_daily_average_spend"]) if b.get("verified_daily_average_spend") is not None else "Unknown"
+                ad_txt = str(b["spend_per_transaction_active_day"]) if b.get("spend_per_transaction_active_day") is not None else "Unknown"
+                out.append(
+                    f"<tr><td>{html.escape(ct)}</td><td>{html.escape(ccy)}</td>"
+                    f"<td>{html.escape(str(b['personal_net_spend']))}</td><td>{html.escape(str(b['gross_outflow']))}</td>"
+                    f"<td>{html.escape(ver_days_txt)}</td><td>{html.escape(vd_txt)}</td>"
+                    f"<td>{int(b.get('active_spending_days') or 0)}</td><td>{html.escape(ad_txt)}</td>"
+                    f"<td>{html.escape(str(b.get('prepaid_for_other_trips_spend', '0.00')))}</td>"
+                    f"<td>{html.escape(str(b.get('unconfirmed_period_personal_net_spend', '0.00')))}</td>"
+                    f"<td>{int(b.get('tx_count') or 0)}</td></tr>"
+                )
+        out.append("</table>")
+
+    for ccy, ch in sorted((charts.get("country_comparison_by_currency") or {}).items()):
+        out.append(render_svg_bar_chart(ch["title"], ch["countries"], ch["personal_net_values"], currency=ccy, bar_color="palette"))
+
+    # Confirmed Trips & Cumulative Trip Expenditure
+    trips = tr.get("trips") or []
+    if trips:
+        out.append(
+            "<h3>Confirmed Travel Periods / Trips</h3>"
+            "<table><tr><th>Trip ID</th><th>Trip</th><th>Country</th><th>Window</th><th>Status</th>"
+            "<th>Confirmed Days</th><th>Currency</th><th>In-Trip Net</th><th>Prepaid Attributed</th>"
+            "<th>Total Attributed</th><th>Verified Daily Avg</th><th>Spend / Active Day</th><th>Source</th></tr>"
+        )
+        trip_cap = 100
+        for t in trips[:trip_cap]:
+            ccy_items = sorted((t.get("currencies") or {}).items())
+            if not ccy_items:
+                out.append(
+                    f"<tr><td>{html.escape(str(t['trip_id']))}</td><td>{html.escape(str(t['name']))}</td>"
+                    f"<td>{html.escape(str(t['country']))}</td><td>{html.escape(str(t['start_date']))} to {html.escape(str(t['end_date']))}</td>"
+                    f"<td>{html.escape(str(t.get('period_status', '')))}</td><td>{int(t.get('verified_stay_days') or 0)}</td>"
+                    f"<td>—</td><td>0.00</td><td>0.00</td><td>0.00</td><td>Unknown</td><td>Unknown</td>"
+                    f"<td>{html.escape(str(t.get('boundary_source', '')))}</td></tr>"
+                )
+            for ccy, b in ccy_items:
+                vd_txt = str(b["verified_daily_average_spend"]) if b.get("verified_daily_average_spend") is not None else "Unknown"
+                ad_txt = str(b["spend_per_transaction_active_day"]) if b.get("spend_per_transaction_active_day") is not None else "Unknown"
+                out.append(
+                    f"<tr><td>{html.escape(str(t['trip_id']))}</td><td>{html.escape(str(t['name']))}</td>"
+                    f"<td>{html.escape(str(t['country']))}</td><td>{html.escape(str(t['start_date']))} to {html.escape(str(t['end_date']))}</td>"
+                    f"<td>{html.escape(str(t.get('period_status', '')))}</td><td>{int(t.get('verified_stay_days') or 0)}</td>"
+                    f"<td>{html.escape(ccy)}</td><td>{html.escape(str(b['in_trip_personal_net_spend']))}</td>"
+                    f"<td>{html.escape(str(b['prepaid_attributed_spend']))}</td><td>{html.escape(str(b['total_attributed_trip_spend']))}</td>"
+                    f"<td>{html.escape(vd_txt)}</td><td>{html.escape(ad_txt)}</td>"
+                    f"<td>{html.escape(str(t.get('boundary_source', '')))}</td></tr>"
+                )
+        out.append("</table>")
+        if len(trips) > trip_cap:
+            out.append(f"<p><em>Truncated: showing {trip_cap} of {len(trips)} confirmed trips (complete totals preserved in JSON).</em></p>")
+
+    cum_trips = charts.get("cumulative_trip_expenditure") or {}
+    rendered_cum = 0
+    for ccy, tmap in sorted(cum_trips.items()):
+        for _tid, ch in sorted(tmap.items()):
+            if rendered_cum >= 8:
+                break
+            c_dates, c_vals = ch["dates"], ch["cumulative_values"]
+            if len(c_dates) > 365:
+                c_dates, c_vals = c_dates[-365:], c_vals[-365:]
+            out.append(render_svg_line_chart(ch["title"], c_dates, [("Cumulative In-Trip", c_vals, "#1D4ED8", False)], currency=ccy))
+            rendered_cum += 1
+
+    fut_pre = tr.get("future_trips_with_prepaid_expenses") or []
+    if fut_pre:
+        out.append(
+            "<h3>Future Scheduled Trips with Verified Prepaid Expenses <span class='badge advisory'>0 VERIFIED STAY DAYS</span></h3>"
+            "<table><tr><th>Trip ID</th><th>Trip</th><th>Country</th><th>Scheduled Dates</th><th>Currency</th><th>Prepaid Attributed</th></tr>"
+        )
+        for fp in fut_pre[:50]:
+            for ccy, b in sorted((fp.get("currencies") or {}).items()):
+                out.append(
+                    f"<tr><td>{html.escape(str(fp['trip_id']))}</td><td>{html.escape(str(fp['name']))}</td>"
+                    f"<td>{html.escape(str(fp['country']))}</td>"
+                    f"<td>{html.escape(str(fp.get('scheduled_start_date', '')))} to {html.escape(str(fp.get('scheduled_end_date') or 'Open'))}</td>"
+                    f"<td>{html.escape(ccy)}</td><td>{html.escape(str(b['prepaid_attributed_spend']))}</td></tr>"
+                )
+        out.append("</table>")
+
+    # Travel Expenditure by Category (approved catalog buckets)
+    for ccy, ch in sorted((charts.get("travel_category_by_currency") or {}).items()):
+        out.append(render_svg_bar_chart(ch["title"], ch["categories"], ch["values"], currency=ccy, bar_color="palette"))
+
+    # Daily Expenditure Charts & Table
+    by_day = tr.get("by_day") or {}
+    for ccy, ch in sorted((charts.get("daily_expenditure_by_currency") or {}).items()):
+        out.append(render_svg_bar_chart(ch["title"], ch["dates"], ch["personal_net_values"], currency=ccy, keep_tail=True))
+    day_ccys = by_day.get("currencies") or {}
+    if day_ccys:
+        out.append("<h3>Daily Expenditure Table</h3>")
+        if by_day.get("truncated"):
+            out.append(f"<p><em>Showing latest {by_day.get('displayed_days', 0)} of {by_day.get('total_calendar_days_in_span', 0)} calendar days (summary totals remain complete).</em></p>")
+        out.append("<table><tr><th>Currency</th><th>Date</th><th>Personal Net</th><th>Gross Outflow</th><th>Locations Active</th></tr>")
+        shown_d, total_d = 0, sum(len(rows) for rows in day_ccys.values())
+        for ccy, rows in sorted(day_ccys.items()):
+            for r_item in rows[-60:]:
+                if shown_d >= 120:
+                    break
+                locs = ", ".join(r_item.get("locations_active") or [])
+                out.append(
+                    f"<tr><td>{html.escape(ccy)}</td><td>{html.escape(str(r_item['date']))}</td>"
+                    f"<td>{html.escape(str(r_item['personal_net_spend']))}</td><td>{html.escape(str(r_item['gross_outflow']))}</td>"
+                    f"<td>{html.escape(locs)}{' (Multi-Country)' if r_item.get('multi_country_day') else ''}</td></tr>"
+                )
+                shown_d += 1
+        out.append("</table>")
+        if total_d > shown_d:
+            out.append(f"<p><em>HTML daily table capped at {shown_d} of {total_d} displayed active rows (complete totals preserved).</em></p>")
+
+    # Inferred Location Periods (strictly NOT verified travel history)
+    inferred = tr.get("inferred_location_periods") or []
+    if inferred:
+        out.append(
+            "<h3>Inferred Location Periods <span class='badge advisory'>INFERRED — NOT VERIFIED TRAVEL HISTORY</span></h3>"
+            "<table><tr><th>Period ID</th><th>Country</th><th>Observed Span</th><th>Currency</th><th>Personal Net</th>"
+            "<th>Active Days</th><th>Verified Daily Avg</th><th>Spend / Active Day</th></tr>"
+        )
+        for ip in inferred[:50]:
+            for ccy, b in sorted((ip.get("currencies") or {}).items()):
+                out.append(
+                    f"<tr><td>{html.escape(str(ip['period_id']))}</td><td>{html.escape(str(ip['country']))}</td>"
+                    f"<td>{html.escape(str(ip['observed_start_date']))} to {html.escape(str(ip['observed_end_date']))} ({ip['observed_span_days']}d observed)</td>"
+                    f"<td>{html.escape(ccy)}</td><td>{html.escape(str(b['personal_net_spend']))}</td>"
+                    f"<td>{int(b.get('active_spending_days') or 0)}</td><td>Unknown</td>"
+                    f"<td>{html.escape(str(b.get('spend_per_transaction_active_day') or 'Unknown'))}</td></tr>"
+                )
+        out.append("</table>")
+
+    # Disclosures: Transit, Unknown Location, Ambiguous Overlapping, Unassigned Trip Expenditure
+    disc_rows = []
+    for lbl, key_name in (
+        ("Transit Expenditure", "transit_expenditure"),
+        ("Unknown-Location Expenditure", "unknown_location_disclosure"),
+        ("Ambiguous Overlapping Trip Expenditure", "ambiguous_trip_expenditure"),
+        ("Unassigned Trip Expenditure", "unassigned_trip_expenditure"),
+    ):
+        sec = tr.get(key_name) or {}
+        by_c = sec.get("by_currency") or {}
+        if by_c or sec.get("total_count", 0) > 0:
+            tot_txt = "; ".join(f"{b['personal_net_spend']} {c} ({b['tx_count']} tx)" for c, b in sorted(by_c.items())) or "0.00"
+            trunc_txt = f"showing {sec.get('displayed_count', 0)} of {sec.get('total_count', 0)} refs" + (" [truncated]" if sec.get("truncated") else "")
+            disc_rows.append((lbl, tot_txt, trunc_txt))
+    if disc_rows:
+        out.append("<h3>Unassigned, Ambiguous, Transit &amp; Unknown-Location Disclosures</h3><table><tr><th>Category</th><th>Complete Currency Totals</th><th>Detail References</th></tr>")
+        for lbl, tot_txt, trunc_txt in disc_rows:
+            out.append(f"<tr><td>{html.escape(lbl)}</td><td>{html.escape(tot_txt)}</td><td>{html.escape(trunc_txt)}</td></tr>")
+        out.append("</table>")
+
+    # Optional Validated Currency-Normalized Comparison
+    fx_cmp = tr.get("optional_fx_converted_comparison")
+    if isinstance(fx_cmp, dict):
+        tgt = str(fx_cmp.get("target_currency") or "")
+        out.append(
+            f"<h3>Optional Validated Currency-Normalized Comparison ({html.escape(tgt)}) <span class='badge est'>OWNER FX RATES</span></h3>"
+            "<table><tr><th>Country</th><th>Original Currency Totals</th><th>Converted Net Spend</th>"
+            "<th>Converted Verified Daily Avg</th><th>Converted Active-Day Avg</th><th>Missing FX Pairs</th></tr>"
+        )
+        for row in fx_cmp.get("countries") or []:
+            orig_txt = "; ".join(f"{v} {c}" for c, v in sorted((row.get("original_currency_totals") or {}).items()))
+            miss_txt = ", ".join(row.get("missing_fx_pairs") or []) or "None"
+            out.append(
+                f"<tr><td>{html.escape(str(row['country']))}</td><td>{html.escape(orig_txt)}</td>"
+                f"<td>{html.escape(str(row['converted_personal_net_spend']) if row.get('converted_personal_net_spend') is not None else 'Unknown')} {html.escape(tgt)}</td>"
+                f"<td>{html.escape(str(row['converted_verified_daily_average']) if row.get('converted_verified_daily_average') is not None else 'Unknown')}</td>"
+                f"<td>{html.escape(str(row['converted_active_day_average']) if row.get('converted_active_day_average') is not None else 'Unknown')}</td>"
+                f"<td>{html.escape(miss_txt)}</td></tr>"
+            )
+        out.append("</table>")
+
+    tr_notes = list(tr.get("warnings") or []) + list(tr.get("limitations") or [])
+    if tr_notes:
+        out.append("<ul>" + "".join(f"<li>{html.escape(str(n))}</li>" for n in tr_notes) + "</ul>")
+    return "\n".join(out)
 
 
 # =============================================================================
@@ -931,11 +1137,7 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
     sections.append("\n".join(an_html))
 
     # 7. Travel Expenditure Analysis
-    tr = feats["7_travel_expenditure_analysis"]
-    tr_html = ["<h2>7. Travel Expenditure Analysis <span class='badge actual'>VERIFIED LOCATION</span></h2>"]
-    for ccy, ch in sorted(((tr.get("charts") or {}).get("country_comparison_by_currency") or {}).items()):
-        tr_html.append(render_svg_bar_chart(ch["title"], ch["countries"], ch["personal_net_values"], currency=ccy, bar_color="palette"))
-    sections.append("\n".join(tr_html))
+    sections.append(_render_travel_html_section(feats["7_travel_expenditure_analysis"]))
 
     # 8. Financial Forecasting & Runway
     ff = feats["8_financial_forecasting"]
@@ -1028,6 +1230,270 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
 # =============================================================================
 # Derived Native OpenPyXL Report Workbook with Native Charts
 # =============================================================================
+
+
+def _write_travel_excel_sheet(ws_tr, tr: Dict[str, Any]) -> None:
+    """Populate derived Excel sheet `7 Travel` with exact JSON/HTML parity & native charts."""
+    r = 1
+    set_text_cell(ws_tr, r, 1, "Travel Expenditure Analysis — Verified Physical Location (Currency Isolated)").font = _TITLE_FONT
+    r += 1
+    if tr.get("status", "ok") != "ok":
+        set_text_cell(ws_tr, r, 1, f"Status: {tr.get('status')} — {tr.get('error', '')}")
+        return
+
+    charts = tr.get("charts") or {}
+    countries = tr.get("countries") or {}
+
+    # 1. Expenditure by Country & Currency + Native BarChart per currency
+    ccy_country_rows: Dict[str, List[Tuple[str, Dict[str, Any], Optional[int]]]] = {}
+    for ct, cdata in sorted(countries.items()):
+        ver_days = cdata.get("verified_confirmed_stay_days")
+        for ccy, b in sorted((cdata.get("currencies") or {}).items()):
+            ccy_country_rows.setdefault(ccy, []).append((ct, b, ver_days))
+
+    for ccy, rows in sorted(ccy_country_rows.items()):
+        set_text_cell(ws_tr, r, 1, f"Expenditure by Physical Country ({ccy})").font = _BOLD_FONT
+        r += 1
+        _write_table_header(
+            ws_tr,
+            r,
+            [
+                "Country",
+                "Personal Net Spend",
+                "Gross Outflow",
+                "Confirmed Stay Days",
+                "Verified Daily Avg",
+                "Active Days",
+                "Spend / Active Day",
+                "Prepaid Other Trips",
+                "Unconfirmed Period Spend",
+                "Tx Count",
+            ],
+        )
+        hdr_r = r
+        r += 1
+        start_r = r
+        for ct, b, ver_days in rows:
+            set_text_cell(ws_tr, r, 1, ct)
+            ws_tr.cell(r, 2, float(Decimal(b["personal_net_spend"])))
+            ws_tr.cell(r, 3, float(Decimal(b["gross_outflow"])))
+            ws_tr.cell(r, 4, int(ver_days) if ver_days is not None else None)
+            ws_tr.cell(r, 5, float(Decimal(b["verified_daily_average_spend"])) if b.get("verified_daily_average_spend") is not None else None)
+            ws_tr.cell(r, 6, int(b.get("active_spending_days") or 0))
+            ws_tr.cell(r, 7, float(Decimal(b["spend_per_transaction_active_day"])) if b.get("spend_per_transaction_active_day") is not None else None)
+            ws_tr.cell(r, 8, float(Decimal(b.get("prepaid_for_other_trips_spend", "0.00"))))
+            ws_tr.cell(r, 9, float(Decimal(b.get("unconfirmed_period_personal_net_spend", "0.00"))))
+            ws_tr.cell(r, 10, int(b.get("tx_count") or 0))
+            r += 1
+        end_r = r - 1
+        if end_r >= start_r:
+            bc = BarChart()
+            bc.title = f"Country Spend ({ccy})"
+            bc.add_data(Reference(ws_tr, min_col=2, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+            bc.set_categories(Reference(ws_tr, min_col=1, min_row=start_r, max_row=end_r))
+            ws_tr.add_chart(bc, f"L{hdr_r}")
+        r += 2
+
+    # 2. Confirmed Trips Table
+    trips = tr.get("trips") or []
+    if trips:
+        set_text_cell(ws_tr, r, 1, "Confirmed Travel Periods / Trips").font = _BOLD_FONT
+        r += 1
+        _write_table_header(
+            ws_tr,
+            r,
+            [
+                "Trip ID",
+                "Trip Name",
+                "Country",
+                "Start Date",
+                "End Date",
+                "Status",
+                "Confirmed Days",
+                "Currency",
+                "In-Trip Net Spend",
+                "Prepaid Attributed",
+                "Total Attributed",
+                "Verified Daily Avg",
+                "Spend / Active Day",
+                "Source",
+            ],
+        )
+        r += 1
+        trip_cap = 500
+        for t in trips[:trip_cap]:
+            ccy_items = sorted((t.get("currencies") or {}).items())
+            if not ccy_items:
+                set_text_cell(ws_tr, r, 1, str(t["trip_id"]))
+                set_text_cell(ws_tr, r, 2, str(t["name"]))
+                set_text_cell(ws_tr, r, 3, str(t["country"]))
+                set_text_cell(ws_tr, r, 4, str(t["start_date"]))
+                set_text_cell(ws_tr, r, 5, str(t["end_date"]))
+                set_text_cell(ws_tr, r, 6, str(t.get("period_status", "")))
+                ws_tr.cell(r, 7, int(t.get("verified_stay_days") or 0))
+                set_text_cell(ws_tr, r, 8, "")
+                ws_tr.cell(r, 9, 0.0)
+                ws_tr.cell(r, 10, 0.0)
+                ws_tr.cell(r, 11, 0.0)
+                ws_tr.cell(r, 12, None)
+                ws_tr.cell(r, 13, None)
+                set_text_cell(ws_tr, r, 14, str(t.get("boundary_source", "")))
+                r += 1
+            for ccy, b in ccy_items:
+                set_text_cell(ws_tr, r, 1, str(t["trip_id"]))
+                set_text_cell(ws_tr, r, 2, str(t["name"]))
+                set_text_cell(ws_tr, r, 3, str(t["country"]))
+                set_text_cell(ws_tr, r, 4, str(t["start_date"]))
+                set_text_cell(ws_tr, r, 5, str(t["end_date"]))
+                set_text_cell(ws_tr, r, 6, str(t.get("period_status", "")))
+                ws_tr.cell(r, 7, int(t.get("verified_stay_days") or 0))
+                set_text_cell(ws_tr, r, 8, ccy)
+                ws_tr.cell(r, 9, float(Decimal(b["in_trip_personal_net_spend"])))
+                ws_tr.cell(r, 10, float(Decimal(b["prepaid_attributed_spend"])))
+                ws_tr.cell(r, 11, float(Decimal(b["total_attributed_trip_spend"])))
+                ws_tr.cell(r, 12, float(Decimal(b["verified_daily_average_spend"])) if b.get("verified_daily_average_spend") is not None else None)
+                ws_tr.cell(r, 13, float(Decimal(b["spend_per_transaction_active_day"])) if b.get("spend_per_transaction_active_day") is not None else None)
+                set_text_cell(ws_tr, r, 14, str(t.get("boundary_source", "")))
+                r += 1
+        if len(trips) > trip_cap:
+            set_text_cell(ws_tr, r, 1, f"Truncated: showing first {trip_cap} of {len(trips)} confirmed trips (complete totals in JSON).")
+            r += 1
+        r += 1
+
+    # 3. Cumulative Trip Expenditure + Native LineChart (up to 6 trips)
+    cum_trips = charts.get("cumulative_trip_expenditure") or {}
+    cum_written = 0
+    for ccy, tmap in sorted(cum_trips.items()):
+        for tid, ch in sorted(tmap.items()):
+            if cum_written >= 6:
+                break
+            set_text_cell(ws_tr, r, 1, f"Cumulative Trip Spend — {ch['trip_name']} ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_tr, r, ["Date", "Cumulative In-Trip Spend"])
+            hdr_r = r
+            r += 1
+            start_r = r
+            c_dates, c_vals = ch["dates"], ch["cumulative_values"]
+            c_trunc = len(c_dates) > 365
+            disp_dates = c_dates[-365:] if c_trunc else c_dates
+            disp_vals = c_vals[-365:] if c_trunc else c_vals
+            for dt_s, val_s in zip(disp_dates, disp_vals):
+                set_text_cell(ws_tr, r, 1, dt_s)
+                ws_tr.cell(r, 2, float(Decimal(val_s)))
+                r += 1
+            end_r = r - 1
+            if end_r >= start_r:
+                lc = LineChart()
+                lc.title = f"Cumulative {tid} ({ccy})"
+                lc.add_data(Reference(ws_tr, min_col=2, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+                lc.set_categories(Reference(ws_tr, min_col=1, min_row=start_r, max_row=end_r))
+                ws_tr.add_chart(lc, f"D{hdr_r}")
+            if c_trunc:
+                set_text_cell(ws_tr, r, 1, f"Truncated: showing latest 365 of {len(c_dates)} cumulative points (complete series in JSON).")
+                r += 1
+            r += 2
+            cum_written += 1
+
+    # 4. Travel Expenditure by Category + Native BarChart per currency
+    for ccy, ch in sorted((charts.get("travel_category_by_currency") or {}).items()):
+        set_text_cell(ws_tr, r, 1, f"Travel Expenditure by Category ({ccy})").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_tr, r, ["Category Bucket", "Personal Net Spend"])
+        hdr_r = r
+        r += 1
+        start_r = r
+        for cat_lbl, val_s in zip(ch["categories"], ch["values"]):
+            set_text_cell(ws_tr, r, 1, cat_lbl)
+            ws_tr.cell(r, 2, float(Decimal(val_s)))
+            r += 1
+        end_r = r - 1
+        if end_r >= start_r:
+            bc = BarChart()
+            bc.title = f"Travel Categories ({ccy})"
+            bc.add_data(Reference(ws_tr, min_col=2, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+            bc.set_categories(Reference(ws_tr, min_col=1, min_row=start_r, max_row=end_r))
+            ws_tr.add_chart(bc, f"D{hdr_r}")
+        r += 2
+
+    # 5. Daily Expenditure Table + Native BarChart per currency
+    by_day = tr.get("by_day") or {}
+    for ccy, rows in sorted((by_day.get("currencies") or {}).items()):
+        if not rows:
+            continue
+        set_text_cell(ws_tr, r, 1, f"Daily Expenditure ({ccy})").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_tr, r, ["Date", "Personal Net Spend", "Gross Outflow", "Locations Active", "Multi-Country Day"])
+        hdr_r = r
+        r += 1
+        start_r = r
+        for item in rows[:365]:
+            set_text_cell(ws_tr, r, 1, str(item["date"]))
+            ws_tr.cell(r, 2, float(Decimal(item["personal_net_spend"])))
+            ws_tr.cell(r, 3, float(Decimal(item["gross_outflow"])))
+            set_text_cell(ws_tr, r, 4, ", ".join(item.get("locations_active") or []))
+            set_text_cell(ws_tr, r, 5, "Yes" if item.get("multi_country_day") else "No")
+            r += 1
+        end_r = r - 1
+        if end_r >= start_r:
+            bc = BarChart()
+            bc.title = f"Daily Spend ({ccy})"
+            bc.add_data(Reference(ws_tr, min_col=2, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+            bc.set_categories(Reference(ws_tr, min_col=1, min_row=start_r, max_row=end_r))
+            ws_tr.add_chart(bc, f"G{hdr_r}")
+        if by_day.get("truncated") or len(rows) > 365:
+            set_text_cell(
+                ws_tr,
+                r,
+                1,
+                f"Truncated: showing {min(len(rows), 365)} active day rows from latest {by_day.get('displayed_days', len(rows))} of {by_day.get('total_calendar_days_in_span', len(rows))} calendar days.",
+            )
+            r += 1
+        r += 1
+
+    # 6. Disclosures (Inferred, Transit, Unknown, Ambiguous, Unassigned & Optional FX Comparison)
+    set_text_cell(ws_tr, r, 1, "Disclosures — Unassigned, Ambiguous, Transit, Unknown & Inferred Periods").font = _BOLD_FONT
+    r += 1
+    _write_table_header(ws_tr, r, ["Disclosure", "Currency", "Personal Net Spend", "Tx Count", "Notes / Truncation"])
+    r += 1
+    for lbl, key_name in (
+        ("Transit Expenditure", "transit_expenditure"),
+        ("Unknown-Location Expenditure", "unknown_location_disclosure"),
+        ("Ambiguous Overlapping Trip", "ambiguous_trip_expenditure"),
+        ("Unassigned Trip Expenditure", "unassigned_trip_expenditure"),
+    ):
+        sec = tr.get(key_name) or {}
+        for ccy, b in sorted((sec.get("by_currency") or {}).items()):
+            set_text_cell(ws_tr, r, 1, lbl)
+            set_text_cell(ws_tr, r, 2, ccy)
+            ws_tr.cell(r, 3, float(Decimal(b["personal_net_spend"])))
+            ws_tr.cell(r, 4, int(b.get("tx_count") or 0))
+            set_text_cell(ws_tr, r, 5, f"Refs displayed: {sec.get('displayed_count', 0)}/{sec.get('total_count', 0)} (truncated={bool(sec.get('truncated'))})")
+            r += 1
+    for ip in (tr.get("inferred_location_periods") or [])[:100]:
+        for ccy, b in sorted((ip.get("currencies") or {}).items()):
+            set_text_cell(ws_tr, r, 1, f"Inferred (Unverified): {ip['country']} ({ip['observed_start_date']}..{ip['observed_end_date']})")
+            set_text_cell(ws_tr, r, 2, ccy)
+            ws_tr.cell(r, 3, float(Decimal(b["personal_net_spend"])))
+            ws_tr.cell(r, 4, int(b.get("tx_count") or 0))
+            set_text_cell(ws_tr, r, 5, f"NOT verified stay; Active-day avg={b.get('spend_per_transaction_active_day') or 'Unknown'}")
+            r += 1
+
+    fx_cmp = tr.get("optional_fx_converted_comparison")
+    if isinstance(fx_cmp, dict):
+        r += 1
+        tgt = str(fx_cmp.get("target_currency") or "")
+        set_text_cell(ws_tr, r, 1, f"Optional Validated FX Comparison ({tgt} — Owner Rates Only)").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_tr, r, ["Country", "Original Currency Totals", f"Converted Net ({tgt})", f"Converted Verified Daily ({tgt})", f"Converted Active-Day ({tgt})", "Missing FX Pairs"])
+        r += 1
+        for row in fx_cmp.get("countries") or []:
+            set_text_cell(ws_tr, r, 1, str(row["country"]))
+            set_text_cell(ws_tr, r, 2, "; ".join(f"{v} {c}" for c, v in sorted((row.get("original_currency_totals") or {}).items())))
+            ws_tr.cell(r, 3, float(Decimal(row["converted_personal_net_spend"])) if row.get("converted_personal_net_spend") is not None else None)
+            ws_tr.cell(r, 4, float(Decimal(row["converted_verified_daily_average"])) if row.get("converted_verified_daily_average") is not None else None)
+            ws_tr.cell(r, 5, float(Decimal(row["converted_active_day_average"])) if row.get("converted_active_day_average") is not None else None)
+            set_text_cell(ws_tr, r, 6, ", ".join(row.get("missing_fx_pairs") or []) or "None")
+            r += 1
 
 
 def _write_table_header(ws, row: int, headers: Sequence[str]) -> None:
@@ -1649,29 +2115,8 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
             f"{an_sum.get('total_alerts', len(all_alerts))} total unique alerts (exact summary counts above).",
         )
 
-    # Sheet 8: Travel + BarChart per currency
-    ws_tr = wb.create_sheet("7 Travel")
-    r = 1
-    for ccy, ch in sorted(((feats["7_travel_expenditure_analysis"].get("charts") or {}).get("country_comparison_by_currency") or {}).items()):
-        set_text_cell(ws_tr, r, 1, f"Spending by Physical Country ({ccy})").font = _BOLD_FONT
-        r += 1
-        _write_table_header(ws_tr, r, ["Country", "Personal Net Spend", "Daily Average"])
-        hdr_r = r
-        r += 1
-        start_r = r
-        for ct, tot_v, day_v in zip(ch["countries"], ch["personal_net_values"], ch["daily_average_values"]):
-            set_text_cell(ws_tr, r, 1, ct)
-            ws_tr.cell(r, 2, float(Decimal(tot_v)))
-            ws_tr.cell(r, 3, float(Decimal(day_v)))
-            r += 1
-        end_r = r - 1
-        if end_r >= start_r:
-            bc = BarChart()
-            bc.title = f"Country Spend ({ccy})"
-            bc.add_data(Reference(ws_tr, min_col=2, min_row=hdr_r, max_row=end_r), titles_from_data=True)
-            bc.set_categories(Reference(ws_tr, min_col=1, min_row=start_r, max_row=end_r))
-            ws_tr.add_chart(bc, f"E{hdr_r}")
-        r += 2
+    # Sheet 8: Travel (Countries, Confirmed Trips, Cumulative Trip Curves, Categories, Daily, Disclosures & Optional FX)
+    _write_travel_excel_sheet(wb.create_sheet("7 Travel"), feats["7_travel_expenditure_analysis"])
 
     # Sheet 9: Financial Forecast & Runway + LineChart
     ws_ff = wb.create_sheet("8 Financial Forecast")

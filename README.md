@@ -228,6 +228,8 @@ python Scripts\Transaction.py --command intelligence --intel-feature budgets --c
 python Scripts\Transaction.py --command intelligence --intel-feature budgets --income-cycle "Cycle 2"
 python Scripts\Transaction.py --command intelligence --intel-feature anomalies --as-of-date 2027-03-10 --anomaly-mode point_in_time --max-alerts 1000
 python Scripts\Transaction.py --command intelligence --intel-feature anomalies --anomaly-mode retrospective --duplicate-window-hours 48 --country "Malaysia"
+python Scripts\Transaction.py --command intelligence --intel-feature travel --as-of-date 2027-03-10 --country "Saudi Arabia"
+python Scripts\Transaction.py --command intelligence --intel-feature travel --trip-id "P-KSA-1" --comparison-currency MYR
 python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-cycles 6 --delayed-income-days 10
 
 # Prospective Savings Goal configuration & optional explicit Obligation Due Dates (owner-approved)
@@ -318,5 +320,5 @@ git config core.hooksPath .githooks
 - **PaddleOCR** (`v3.8.0`, commit `5cf92330404ea5860077b488557bdce2268e980e`): `https://github.com/PaddlePaddle/PaddleOCR` — Apache-2.0 (complete offline source archived separately on external drive `E:\Source Codes\PaddleOCR\`).
 - **PaddlePaddle** (`3.4.0` CPU) & **PaddleX** (`3.8.0`): Apache-2.0.
 - **Actual Budget** (`v26.4.0-1266-g9f48aa39b`, commit `9f48aa39b69ba1c28b1b2124dfa689f04613e4df`): `https://github.com/actualbudget/actual` — MIT (`Copyright James Long`; bounded schedule recurrence, pattern discovery, observation-window trimming, settled-occurrence accounting, and priority/remainder budgeting primitives adapted in `Scripts/accounting_core/intelligence/actual_forecast_primitives.py`).
-- **Fava** (commit `80e87ed`): `https://github.com/beancount/fava` — MIT (hierarchical tree, inventory, and date-slicing primitives adapted in `Scripts/accounting_core/intelligence/fava_primitives.py`).
+- **Fava** (commit `80e87ed`): `https://github.com/beancount/fava` — MIT (currency-separated inventory, hierarchical category tree, calendar interval, binary-search date-slicing, and cumulative line-chart primitives adapted in `Scripts/accounting_core/intelligence/fava_primitives.py` and reused across Feature 1 Spending Analysis and Feature 7 Travel Expenditure Analysis).
 - **OpenPyXL**: MIT. **Pillow**: MIT-CMU. **PyMuPDF**: AGPL-3.0. **PyYAML**: MIT. **pytest**: MIT.
