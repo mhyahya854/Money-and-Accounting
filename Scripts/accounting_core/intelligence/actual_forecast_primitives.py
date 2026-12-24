@@ -1,6 +1,6 @@
 """Bounded schedule recurrence expansion, posted-transaction occurrence matching,
-recurring-schedule pattern discovery, and forecast date-boundary/indexing primitives
-adapted from official Actual Budget source code.
+recurring-schedule pattern discovery, forecast date-boundary/indexing, and
+budgeting/priority-allocation primitives adapted from official Actual Budget source code.
 
 Upstream provenance:
 - Repository: https://github.com/actualbudget/actual
@@ -9,7 +9,7 @@ Upstream provenance:
 - License: MIT
 - Local archive: C:\\Users\\mhyah\\Desktop\\Finance Scripts Test\\Actual Budget
   (preserved under owner-authorized local path because external drive E: was not
-  mounted during Feature 2 implementation; reused untouched in Feature 3)
+  mounted during Feature 2 implementation; reused untouched in Features 3 and 5)
 - Adapted source files:
   - packages/loot-core/src/server/schedules/occurrences.ts (`getScheduleDates`)
   - packages/loot-core/src/shared/schedules.ts (`recurConfigToRSchedule` short-month
@@ -24,6 +24,14 @@ Upstream provenance:
     (`getRank`, `matchSchedules`, `schedulesForPattern`, `weekly`, `every2weeks`,
     `monthly`, `monthlyLastDay`, `findStartDate`, `findSchedules`)
   - packages/loot-core/src/shared/rules.ts (`getApproxNumberThreshold`)
+  - packages/loot-core/src/server/budget/weekly-average.ts
+    (`getWeeklyAverageWindow`, `trimWeeklyAverageWindow`)
+  - packages/loot-core/src/server/budget/category-template-context.ts
+    (`runAverage`, `runTemplatesForPriority`, `runRemainder`, limit/allocation safeguards)
+  - packages/loot-core/src/server/budget/goal-template.ts
+    (`distributeRemainder`, `computeTemplates`, `dryRunCategoryTemplate`)
+  - packages/loot-core/src/server/budget/schedule-template.ts
+    (`occurrenceLookup`, `settledOccurrences`, relevant portions of `buildMonthlyOutflow`)
 
 Upstream license notice (preserved verbatim per MIT License, LICENSE.txt
 SHA-256 7DC7DF36807F0EE3AFCECADA87084A7E119C8AD74BB633A0190CADA67B6A871F):
@@ -59,8 +67,9 @@ Adaptations for Money and Accounting:
   buckets (supports quarterly, semiannual, and annual cadences; preserves distinct
   subscriptions from the same merchant; tolerates missed, delayed, or duplicate
   observations without breaking a valid recurring pattern).
-- Omits Actual Budget balance-projection and rule-engine layers that belong outside
-  Features 2 and 3.
+- Omits Actual Budget's template grammar/parser, SQLite database, spreadsheet engine,
+  frontend, and envelope-accounting architecture; reuses our Python recurrence engine
+  with exact `Decimal` cent-level arithmetic.
 """
 
 from __future__ import annotations
@@ -72,6 +81,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from ..money import allocate_proportional
 from .fava_primitives import ONE_DAY
 
 _DAYS_IN_MONTH = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
@@ -1389,4 +1399,388 @@ def discover_best_schedule_pattern(
         anchor_amount=winner.anchor_amount,
         unmatched_tx_ids=winner.unmatched_tx_ids,
         duplicate_slot_tx_ids=winner.duplicate_slot_tx_ids,
+    )
+
+
+# =============================================================================
+# Feature 5 Budgeting Primitives (adapted from Actual Budget weekly-average.ts,
+# schedule-template.ts, category-template-context.ts, and goal-template.ts)
+# =============================================================================
+
+_D_ZERO_Q2 = Decimal("0.00")
+
+
+def _q2(val: Decimal) -> Decimal:
+    return val.quantize(_D_Q2, rounding=ROUND_HALF_UP)
+
+
+@dataclass(frozen=True, slots=True)
+class WeeklyAverageWindow:
+    """Inclusive `[start, end]` window of complete 7-day weeks (`weekly-average.ts`)."""
+
+    start: date
+    end: date
+    num_weeks: int
+
+
+def get_weekly_average_window(period_start: date, num_weeks: int, today: date) -> WeeklyAverageWindow:
+    """Return `num_weeks` complete weeks before `min(period_start, today)` (`getWeeklyAverageWindow`)."""
+    if isinstance(num_weeks, bool) or num_weeks < 1:
+        raise ValueError(f"num_weeks must be a positive integer, got {num_weeks!r}.")
+    end_excl = period_start if period_start < today else today
+    return WeeklyAverageWindow(end_excl - timedelta(days=num_weeks * 7), end_excl - ONE_DAY, num_weeks)
+
+
+def trim_weekly_average_window(
+    window: WeeklyAverageWindow, first_activity_date: Optional[date]
+) -> Optional[WeeklyAverageWindow]:
+    """Drop leading whole weeks before `first_activity_date` (`trimWeeklyAverageWindow`)."""
+    if first_activity_date is None or first_activity_date > window.end:
+        return None
+    days_active = (window.end - first_activity_date).days + 1
+    trimmed = min(window.num_weeks, (days_active + 6) // 7)
+    return WeeklyAverageWindow(window.end - timedelta(days=trimmed * 7 - 1), window.end, trimmed)
+
+
+def select_category_history_cycles(
+    completed_cycles: Sequence[Dict[str, Any]], first_activity_date: Optional[date]
+) -> List[Dict[str, Any]]:
+    """Keep completed prior cycles ending on/after `first_activity_date` (absent != genuine zero)."""
+    if first_activity_date is None:
+        return []
+    return [c for c in completed_cycles if c["end_date"] >= first_activity_date]
+
+
+class ScheduleOccurrenceLookup:
+    """Single-pass bounded schedule occurrence cache with O(log N) slicing (`occurrenceLookup`)."""
+
+    __slots__ = ("_schedule", "_covered_start", "_covered_end", "_dates", "_max_occurrences")
+
+    def __init__(
+        self,
+        schedule: ScheduleSpec,
+        ranges: Sequence[Tuple[date, date]],
+        *,
+        max_occurrences: int = MAX_SCHEDULE_OCCURRENCES,
+    ) -> None:
+        self._schedule = schedule
+        self._max_occurrences = max_occurrences
+        min_s = min((r[0] for r in ranges), default=None)
+        max_e = max((r[1] for r in ranges), default=None)
+        if min_s is None or max_e is None or max_e < min_s:
+            self._covered_start: Optional[date] = None
+            self._covered_end: Optional[date] = None
+            self._dates: List[date] = []
+        else:
+            self._covered_start = min_s
+            self._covered_end = max_e
+            self._dates = get_schedule_dates(schedule.date_rule, start=min_s, end=max_e, max_occurrences=max_occurrences)
+
+    def between(self, start_day: date, end_day: date) -> List[date]:
+        """Return sorted occurrences inside inclusive `[start_day, end_day]`."""
+        if end_day < start_day:
+            return []
+        if (
+            self._covered_start is None
+            or self._covered_end is None
+            or start_day < self._covered_start
+            or end_day > self._covered_end
+        ):
+            return get_schedule_dates(self._schedule.date_rule, start=start_day, end=end_day, max_occurrences=self._max_occurrences)
+        return self._dates[bisect.bisect_left(self._dates, start_day) : bisect.bisect_right(self._dates, end_day)]
+
+
+def _linked_search_padding_days(schedule: ScheduleSpec) -> int:
+    rule = schedule.date_rule
+    if isinstance(rule, date):
+        return 35
+    if rule.frequency == "daily":
+        return max(14, min(760, rule.interval * 2 + 7))
+    if rule.frequency == "weekly":
+        return max(35, min(760, rule.interval * 14 + 14))
+    if rule.frequency == "monthly":
+        return max(70, min(760, rule.interval * 65 + 15))
+    return min(760, max(380, rule.interval * 380))
+
+
+def find_settled_occurrences(
+    schedule: ScheduleSpec,
+    posted_transactions: Sequence[PostedScheduleTransaction],
+    range_start: date,
+    range_end: date,
+    lookup: Optional[ScheduleOccurrenceLookup] = None,
+) -> Tuple[set[date], Dict[date, List[PostedScheduleTransaction]]]:
+    """Attribute each linked payment to its nearest occurrence (`settledOccurrences`)."""
+    settled: set[date] = set()
+    by_occ: Dict[date, List[PostedScheduleTransaction]] = {}
+    sid = schedule.schedule_id
+    linked = [t for t in posted_transactions if t.schedule_id == sid]
+    if not linked or range_end < range_start:
+        return settled, by_occ
+
+    pad = timedelta(days=_linked_search_padding_days(schedule))
+    min_d = min(range_start, *(t.tx_date for t in linked))
+    max_d = max(range_end, *(t.tx_date for t in linked))
+    s_start = min_d - pad if min_d > date.min + pad else date.min
+    s_end = max_d + pad if max_d < date.max - pad else date.max
+    nearby = lookup.between(s_start, s_end) if lookup is not None else get_schedule_dates(schedule.date_rule, start=s_start, end=s_end)
+    n_nearby = len(nearby)
+    if n_nearby == 0:
+        return settled, by_occ
+
+    for tx in linked:
+        low = bisect.bisect_left(nearby, tx.tx_date)
+        if low == 0 and n_nearby > 1 and abs((tx.tx_date - nearby[0]).days) * 2 > (nearby[1] - nearby[0]).days:
+            continue
+        if low == n_nearby and n_nearby > 1 and abs((tx.tx_date - nearby[-1]).days) * 2 > (nearby[-1] - nearby[-2]).days:
+            continue
+        nearest = (
+            nearby[low - 1]
+            if low == n_nearby or (low > 0 and abs((tx.tx_date - nearby[low - 1]).days) < abs((tx.tx_date - nearby[low]).days))
+            else nearby[low]
+        )
+        if range_start <= nearest <= range_end:
+            settled.add(nearest)
+            by_occ.setdefault(nearest, []).append(tx)
+    return settled, by_occ
+
+
+@dataclass(frozen=True, slots=True)
+class CycleScheduleEvaluation:
+    """Reconciled paid vs upcoming schedule accounting for one cycle (`buildMonthlyOutflow`)."""
+
+    schedule_id: str
+    schedule_name: str
+    category: str
+    currency: str
+    cadence: str
+    rule_kind: str
+    source: str
+    service_key: Optional[str]
+    per_occurrence_amount: Decimal
+    occurrences_in_cycle: Tuple[date, ...]
+    settled_early_dates: Tuple[date, ...]
+    settled_in_cycle_dates: Tuple[date, ...]
+    unpaid_dates: Tuple[date, ...]
+    paid_in_cycle_actual: Decimal
+    upcoming_expected_amount: Decimal
+    total_cycle_requirement: Decimal
+
+
+def evaluate_cycle_schedule_outflow(
+    schedule: ScheduleSpec,
+    *,
+    cycle_start: date,
+    cycle_end: date,
+    as_of_date: date,
+    posted_transactions: Sequence[PostedScheduleTransaction],
+    lookup: Optional[ScheduleOccurrenceLookup] = None,
+) -> CycleScheduleEvaluation:
+    """Separate already-paid vs upcoming schedule commitments in `[cycle_start, cycle_end]`."""
+    cat = (schedule.category or "Subscriptions").strip() or "Subscriptions"
+    per_occ = _q2(schedule.amount)
+
+    def _result(occs=(), early=(), paid_d=(), unpaid=(), paid_a=_D_ZERO_Q2, up_a=_D_ZERO_Q2, tot=_D_ZERO_Q2) -> CycleScheduleEvaluation:
+        return CycleScheduleEvaluation(
+            schedule.schedule_id, schedule.name, cat, schedule.currency, schedule.cadence,
+            schedule.rule_kind, schedule.source, schedule.service_key, per_occ,
+            occs, early, paid_d, unpaid, paid_a, up_a, tot,
+        )
+
+    if cycle_end < cycle_start or per_occ <= _D_ZERO:
+        return _result()
+
+    linked_as_of = [t for t in posted_transactions if t.schedule_id == schedule.schedule_id and t.tx_date <= as_of_date]
+    if lookup is None:
+        ranges: List[Tuple[date, date]] = [(cycle_start, cycle_end)]
+        if linked_as_of:
+            pad = timedelta(days=_linked_search_padding_days(schedule))
+            min_d = min(cycle_start, *(t.tx_date for t in linked_as_of))
+            max_d = max(cycle_end, *(t.tx_date for t in linked_as_of))
+            ranges.append((min_d - pad if min_d > date.min + pad else date.min, max_d + pad if max_d < date.max - pad else date.max))
+        lookup = ScheduleOccurrenceLookup(schedule, ranges)
+
+    occurrences = tuple(lookup.between(cycle_start, cycle_end))
+    if not occurrences:
+        return _result()
+
+    before_cycle = [t for t in linked_as_of if t.tx_date < cycle_start]
+    in_cycle = [t for t in linked_as_of if t.tx_date >= cycle_start]
+    settled_early_set, _ = find_settled_occurrences(schedule, before_cycle, cycle_start, cycle_end, lookup)
+    settled_in_raw, settled_in_txs = find_settled_occurrences(schedule, in_cycle, cycle_start, cycle_end, lookup)
+    settled_in_set = settled_in_raw - settled_early_set
+
+    settled_early = tuple(d for d in occurrences if d in settled_early_set)
+    settled_in_cycle = tuple(d for d in occurrences if d in settled_in_set)
+    unpaid = tuple(d for d in occurrences if d not in settled_early_set and d not in settled_in_set)
+
+    seen_tx_ids: set[str] = set()
+    paid_actual = _D_ZERO
+    for occ_d in settled_in_cycle:
+        for t in settled_in_txs.get(occ_d, ()):
+            if t.transaction_id not in seen_tx_ids:
+                seen_tx_ids.add(t.transaction_id)
+                paid_actual += _q2(t.amount)
+    paid_actual = _q2(paid_actual)
+    sched_paid_need = _q2(Decimal(len(settled_in_cycle)) * per_occ)
+    upcoming_amt = _q2(Decimal(len(unpaid)) * per_occ)
+    return _result(occurrences, settled_early, settled_in_cycle, unpaid, paid_actual, upcoming_amt, _q2(max(sched_paid_need, paid_actual) + upcoming_amt))
+
+
+def allocate_cent_exact(total_amount: Decimal, weights: Sequence[Decimal]) -> List[Decimal]:
+    """Deterministically allocate `total_amount` in exact cents reusing `money.allocate_proportional`."""
+    if not weights:
+        return []
+    total_q = _q2(total_amount)
+    clean_w = [w if w > _D_ZERO else _D_ZERO for w in weights]
+    if total_q <= _D_ZERO or sum(clean_w, _D_ZERO) <= _D_ZERO:
+        return [_D_ZERO_Q2] * len(weights)
+    return allocate_proportional(total_q, clean_w)
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetAllocationRequest:
+    """Single prioritized funding request for Actual Budget-style priority allocation."""
+
+    item_id: str
+    priority: int
+    requested_amount: Decimal
+    remainder_weight: Decimal = _D_ZERO
+    limit_amount: Optional[Decimal] = None
+    existing_amount: Decimal = _D_ZERO
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetAllocationItemResult:
+    """Reconciled unconstrained vs funded allocation for one request."""
+
+    item_id: str
+    priority: int
+    unconstrained_need: Decimal
+    funded_amount: Decimal
+    remainder_added: Decimal
+    total_allocated: Decimal
+    unfunded_shortfall: Decimal
+    limit_capped: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PriorityAllocationSummary:
+    """Complete cent-exact allocation reconciliation across all priorities and remainder weights."""
+
+    available_funds: Optional[Decimal]
+    total_unconstrained_need: Decimal
+    total_funded: Decimal
+    total_remainder_distributed: Decimal
+    total_allocated: Decimal
+    total_unfunded_shortfall: Decimal
+    unallocated_funds: Optional[Decimal]
+    dry_run: bool
+    items: Tuple[BudgetAllocationItemResult, ...]
+
+
+def compute_priority_budget_allocations(
+    requests: Sequence[BudgetAllocationRequest],
+    available_funds: Optional[Decimal],
+    *,
+    dry_run: bool = False,
+) -> PriorityAllocationSummary:
+    """Allocate `available_funds` across prioritized requests with cent-exact reconciliation.
+
+    Adapted from Actual Budget `dryRunCategoryTemplate`, `computeTemplates`, `distributeRemainder`
+    (`goal-template.ts`) and `runTemplatesForPriority`, `runRemainder` (`category-template-context.ts`).
+    """
+    n = len(requests)
+    needs: List[Decimal] = []
+    capped: List[bool] = []
+    headrooms: List[Optional[Decimal]] = []
+    for req in requests:
+        raw = max(_D_ZERO_Q2, _q2(req.requested_amount))
+        if req.limit_amount is not None:
+            hr = max(_D_ZERO_Q2, _q2(max(_D_ZERO_Q2, _q2(req.limit_amount)) - max(_D_ZERO_Q2, _q2(req.existing_amount))))
+            need = min(raw, hr)
+            needs.append(need)
+            capped.append(need < raw)
+            headrooms.append(hr)
+        else:
+            needs.append(raw)
+            capped.append(False)
+            headrooms.append(None)
+
+    tot_need = _q2(sum(needs, _D_ZERO))
+    if dry_run or available_funds is None:
+        items_dry = tuple(
+            BudgetAllocationItemResult(
+                req.item_id, req.priority, needs[i],
+                needs[i] if dry_run else _D_ZERO_Q2, _D_ZERO_Q2,
+                needs[i] if dry_run else _D_ZERO_Q2,
+                _D_ZERO_Q2 if dry_run else needs[i], capped[i],
+            )
+            for i, req in enumerate(requests)
+        )
+        return PriorityAllocationSummary(
+            _q2(available_funds) if available_funds is not None else None,
+            tot_need, tot_need if dry_run else _D_ZERO_Q2, _D_ZERO_Q2,
+            tot_need if dry_run else _D_ZERO_Q2, _D_ZERO_Q2 if dry_run else tot_need,
+            None, dry_run, items_dry,
+        )
+
+    avail_start = max(_D_ZERO_Q2, _q2(available_funds))
+    avail = avail_start
+    funded = [_D_ZERO_Q2] * n
+    rem_added = [_D_ZERO_Q2] * n
+
+    # Pass 1: Ascending priority tiers (computeTemplates / runTemplatesForPriority)
+    by_priority: Dict[int, List[int]] = {}
+    for i, req in enumerate(requests):
+        by_priority.setdefault(req.priority, []).append(i)
+    for prio in sorted(by_priority):
+        idxs = by_priority[prio]
+        tier_need = _q2(sum((needs[i] for i in idxs), _D_ZERO))
+        if tier_need <= _D_ZERO or avail <= _D_ZERO:
+            continue
+        if avail >= tier_need:
+            for i in idxs:
+                funded[i] = needs[i]
+            avail = _q2(avail - tier_need)
+        else:
+            # Largest-remainder on avail < sum(needs) mathematically never exceeds need_i
+            for i, share in zip(idxs, allocate_cent_exact(avail, [needs[i] for i in idxs])):
+                funded[i] = share
+            avail = _D_ZERO_Q2
+
+    # Pass 2: Bounded weighted remainder distribution (distributeRemainder / runRemainder)
+    while avail > _D_ZERO:
+        active = [
+            (i, req.remainder_weight)
+            for i, req in enumerate(requests)
+            if req.remainder_weight > _D_ZERO and (headrooms[i] is None or funded[i] + rem_added[i] < headrooms[i])
+        ]
+        if not active:
+            break
+        before_pass = avail
+        used = _D_ZERO
+        for (i, _), give in zip(active, allocate_cent_exact(avail, [w for _, w in active])):
+            hr = headrooms[i]
+            if hr is not None:
+                give = min(give, max(_D_ZERO_Q2, _q2(hr - funded[i] - rem_added[i])))
+            if give > _D_ZERO:
+                rem_added[i] = _q2(rem_added[i] + give)
+                used += give
+        avail = _q2(avail - used)
+        if avail == before_pass:
+            break
+
+    items_out = tuple(
+        BudgetAllocationItemResult(
+            req.item_id, req.priority, needs[i], funded[i], rem_added[i],
+            _q2(funded[i] + rem_added[i]), max(_D_ZERO_Q2, _q2(needs[i] - funded[i])), capped[i],
+        )
+        for i, req in enumerate(requests)
+    )
+    tot_funded = _q2(sum((it.funded_amount for it in items_out), _D_ZERO))
+    tot_rem = _q2(sum((it.remainder_added for it in items_out), _D_ZERO))
+    tot_unfunded = _q2(sum((it.unfunded_shortfall for it in items_out), _D_ZERO))
+    return PriorityAllocationSummary(
+        avail_start, tot_need, tot_funded, tot_rem, _q2(tot_funded + tot_rem), tot_unfunded, avail, False, items_out,
     )

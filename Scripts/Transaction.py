@@ -3706,8 +3706,20 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             )
             return {"ok": inf_r.get("status") != "period_not_found", **inf_r}
         if feat == "budgets":
-            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency, as_of_date=as_of_d)
-            return {"ok": True, **recommend_budgets(ds, inflation_report=inf_r, currency=args.currency, target_cycle=args.income_cycle)}
+            subs_r = analyze_subscriptions(ds, currency=args.currency, as_of_date=as_of_d)
+            inf_r = analyze_personal_inflation(
+                ds, country=args.country, currency=args.currency, as_of_date=as_of_d, subscription_report=subs_r
+            )
+            bud_r = recommend_budgets(
+                ds,
+                subscription_report=subs_r,
+                inflation_report=inf_r,
+                currency=args.currency,
+                country=args.country,
+                target_cycle=args.income_cycle,
+                as_of_date=as_of_d,
+            )
+            return {"ok": bud_r.get("status") != "target_cycle_not_found", **bud_r}
         if feat == "anomalies":
             return {"ok": True, **detect_anomalies(ds, currency=args.currency, account_id=args.account_id)}
         if feat == "travel":

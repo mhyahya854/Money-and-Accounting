@@ -103,6 +103,7 @@ def generate_full_intelligence_report(
         inflation_report=inflation,
         debt_report=debts,
         currency=currency,
+        country=country,
         target_cycle=income_cycle,
     )
     anomalies = detect_anomalies(
@@ -394,8 +395,12 @@ def render_svg_progress_bars(
     for i, (lbl, cur_v, tgt_v, pct_s, col) in enumerate(rows):
         y = top_pad + i * row_h
         cur_f = _to_float_safe(cur_v)
-        tgt_f = max(_to_float_safe(tgt_v), 0.01)
-        fill_frac = min(1.0, max(0.0, cur_f / tgt_f))
+        raw_tgt_f = _to_float_safe(tgt_v)
+        if raw_tgt_f <= 0.0:
+            fill_frac = 1.0 if cur_f > 0.0 else 0.0
+        else:
+            fill_frac = min(1.0, max(0.0, cur_f / raw_tgt_f))
+        pct_disp = f"{pct_s}%" if (pct_s is not None and str(pct_s) not in ("", "N/A")) else "N/A"
         short_lbl = lbl if len(lbl) <= 23 else lbl[:20] + "..."
         parts.append(
             f'<text x="{left_pad - 8}" y="{y + 16}" text-anchor="end" font-family="Segoe UI, Arial, sans-serif" font-size="11" fill="#334e68">{html.escape(short_lbl)}</text>'
@@ -404,7 +409,7 @@ def render_svg_progress_bars(
         parts.append(f'<rect x="{left_pad}" y="{y + 4}" width="{bar_w * fill_frac:.1f}" height="18" fill="{col}" rx="4"/>')
         parts.append(
             f'<text x="{left_pad + bar_w + 8}" y="{y + 16}" font-family="Segoe UI, Arial, sans-serif" font-size="10.5" fill="#102a43">'
-            f'{html.escape(cur_v)} / {html.escape(tgt_v)} {html.escape(currency)} ({html.escape(pct_s)}%)</text>'
+            f'{html.escape(cur_v)} / {html.escape(tgt_v)} {html.escape(currency)} ({html.escape(pct_disp)})</text>'
         )
     parts.append("</svg>")
     return "\n".join(parts)
@@ -776,16 +781,86 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
     # 5. Budget Recommendations
     bud = feats["5_budget_recommendations"]
     bud_html = ["<h2>5. Budget Recommendations <span class='badge advisory'>ADVISORY ONLY</span></h2>"]
+    if bud.get("status") == "target_cycle_not_found" and not (bud.get("currencies") or {}):
+        bud_html.append(f"<p>{html.escape(str(bud.get('error', 'Target income cycle not found.')))}</p>")
     for ccy, cdata in sorted((bud.get("currencies") or {}).items()):
         if cdata.get("status") != "ok":
+            bud_html.append(f"<p>{html.escape(ccy)}: {html.escape(str(cdata.get('message', 'Insufficient data')))}</p>")
             continue
+        fnd = cdata.get("funding") or {}
+        als = cdata.get("allocation_summary") or {}
+        tot = cdata.get("totals") or {}
+        cb = cdata.get("cycle_boundaries") or {}
+        dc = cdata.get("data_completeness") or {}
+        if fnd.get("funding_status") == "unknown":
+            badge_cls, badge_lbl = "advisory", "FUNDING UNKNOWN"
+        elif fnd.get("funding_is_projected"):
+            badge_cls, badge_lbl = "forecast", "PROJECTED FUNDING"
+        else:
+            badge_cls, badge_lbl = "actual", "ACTUAL FUNDING"
+        bud_html.append(
+            f"<h3>{html.escape(ccy)} — Cycle {html.escape(cdata['target_cycle'])} "
+            f"({html.escape(str(cb.get('start_date', '')))} to {html.escape(str(cb.get('end_date', '')))}, "
+            f"{cdata['income_cycle_days']}d, {html.escape(str(cb.get('boundary_status', '')))}) "
+            f"<span class='badge {badge_cls}'>{badge_lbl}</span></h3>"
+        )
+        bud_html.append(
+            "<table><tr><th>Funding &amp; Allocation Metric</th><th>Amount</th><th>Notes / Status</th></tr>"
+            f"<tr><td>Actual Verified Cycle Income</td><td>{html.escape(str(fnd.get('actual_verified_cycle_income', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Regular: {html.escape(str(fnd.get('actual_regular_allowance_received', '0.00')))} | Additional: {html.escape(str(fnd.get('actual_additional_income_received', '0.00')))} | Gifts (sep): {html.escape(str(fnd.get('actual_monetary_gifts_received', '0.00')))}</td></tr>"
+            f"<tr><td>Projected / Available Cycle Funding</td><td>{html.escape(str(fnd.get('available_funding_for_budget') or 'Unknown'))} {html.escape(ccy)}</td>"
+            f"<td>Basis: {html.escape(str(fnd.get('funding_basis', 'unknown')))} | Pending Allowance: {html.escape(str(fnd.get('expected_regular_allowance_pending') or 'None'))}</td></tr>"
+            f"<tr><td>Existing Unallocated Funds (Separate Reserve)</td><td>{html.escape(str(fnd.get('existing_unallocated_funds') if fnd.get('existing_unallocated_funds') is not None else 'Unknown'))} {html.escape(ccy)}</td>"
+            f"<td>Held Funds Excl: {html.escape(str(fnd.get('held_third_party_funds_excluded', '0.00')))} | Earmarked Savings: {html.escape(str(fnd.get('existing_savings_allocations_earmarked', '0.00')))}</td></tr>"
+            f"<tr><td>Essential Expenditure Need / Feasible</td><td>{html.escape(str(als.get('unconstrained_essential_need', '0.00')))} / {html.escape(str(als.get('feasible_essential_allocation', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Essential Deficit: {html.escape(str(als.get('essential_deficit', '0.00')))}</td></tr>"
+            f"<tr><td>Debt Due in Cycle / Feasible</td><td>{html.escape(str(als.get('unconstrained_debt_due', '0.00')))} / {html.escape(str(als.get('feasible_debt_allocation', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Unpaid Due: {html.escape(str(cdata.get('debt_repayments_due_in_cycle', '0.00')))}</td></tr>"
+            f"<tr><td>Planned Savings / Recommended</td><td>{html.escape(str(als.get('unconstrained_savings_planned', '0.00')))} / {html.escape(str(als.get('feasible_savings_allocation', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Unfunded Savings: {html.escape(str(als.get('unfunded_savings_shortfall', '0.00')))}</td></tr>"
+            f"<tr><td>Discretionary Desired / Feasible</td><td>{html.escape(str(als.get('unconstrained_discretionary_need', '0.00')))} / {html.escape(str(als.get('feasible_discretionary_allocation', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Unfunded Difference: {html.escape(str(als.get('unfunded_discretionary_shortfall', '0.00')))}</td></tr>"
+            f"<tr><td>Total Shortfall / Unallocated Cycle Funds</td><td>{html.escape(str(als.get('total_unfunded_shortfall', '0.00')))} / {html.escape(str(als.get('unallocated_cycle_funds') if als.get('unallocated_cycle_funds') is not None else 'Unknown'))} {html.escape(ccy)}</td>"
+            f"<td>Status: {html.escape(str(als.get('funding_status', 'unknown')))} | Completeness: {html.escape(str(dc.get('status', 'unknown')))} ({dc.get('prior_completed_full_cycles', 0)} prior cycles)</td></tr>"
+            f"<tr><td>Effective Budget vs Actual &amp; Upcoming</td><td>{html.escape(str(tot.get('total_effective_budget', '0.00')))} vs {html.escape(str(tot.get('total_actual_spend', '0.00')))} + {html.escape(str(tot.get('total_upcoming_commitments', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Net Balance: {html.escape(str(tot.get('aggregate_net_budget_balance', '0.00')))} | Sum Category Overspent: {html.escape(str(tot.get('sum_category_overspent', tot.get('total_overspent', '0.00'))))}</td></tr>"
+            "</table>"
+        )
+        if cdata.get("tradeoff_note"):
+            bud_html.append(f"<p><strong>Trade-off &amp; Funding Note:</strong> {html.escape(str(cdata['tradeoff_note']))}</p>")
+        if als.get("alternatives"):
+            bud_html.append("<p><strong>Alternatives:</strong> " + " | ".join(html.escape(a) for a in als["alternatives"]) + "</p>")
+        if als.get("decisions_requiring_owner_approval"):
+            bud_html.append("<p><strong>Owner Approval Required:</strong> " + " | ".join(html.escape(d) for d in als["decisions_requiring_owner_approval"]) + "</p>")
         ch = ((bud.get("charts") or {}).get(ccy) or {}).get("budget_progress") or {}
         rows = []
         for cat in cdata["categories"]:
-            col = "#BE123C" if cat["status"] == "overspent" else ("#B45309" if cat["status"] == "near_limit" else "#047857")
-            rows.append((cat["category"], cat["actual_spend"], cat["effective_budget"], cat["utilization_pct"] or "0", col))
+            col = "#BE123C" if cat["status"] in ("overspent", "projected_overspend") else ("#B45309" if cat["status"] == "near_limit" else "#047857")
+            rows.append((cat["category"], cat["actual_spend"], cat["effective_budget"], cat["utilization_pct"] if cat["utilization_pct"] is not None else "N/A", col))
         if rows:
             bud_html.append(render_svg_progress_bars(ch.get("title", f"Budget Progress ({ccy})"), rows, currency=ccy))
+            bud_html.append(
+                "<table><tr><th>Category</th><th>Tier</th><th>Baseline</th><th>Recommended</th><th>Approved</th>"
+                "<th>Effective (Source)</th><th>Actual</th><th>Upcoming</th><th>Remaining</th>"
+                "<th>Uncommitted</th><th>Overspent</th><th>Util %</th><th>Status</th><th>Rationale</th></tr>"
+            )
+            for cat in cdata["categories"][:100]:
+                bud_html.append(
+                    f"<tr><td>{html.escape(cat['category'])}</td><td>{html.escape(cat['priority_tier'])}</td>"
+                    f"<td>{html.escape(str(cat.get('historical_baseline_spend') or 'N/A'))}</td>"
+                    f"<td>{html.escape(cat['recommended_budget'])}</td>"
+                    f"<td>{html.escape(str(cat['owner_approved_budget']) if cat.get('has_owner_approved_budget') else 'None')}</td>"
+                    f"<td>{html.escape(cat['effective_budget'])} ({html.escape(str(cat.get('effective_budget_source', 'recommended')))})</td>"
+                    f"<td>{html.escape(cat['actual_spend'])}</td>"
+                    f"<td>{html.escape(str(cat.get('upcoming_commitments', '0.00')))}</td>"
+                    f"<td>{html.escape(cat['remaining_budget'])}</td>"
+                    f"<td>{html.escape(str(cat.get('uncommitted_remaining', cat['remaining_budget'])))}</td>"
+                    f"<td>{html.escape(cat['overspent_amount'])}</td>"
+                    f"<td>{html.escape(str(cat['utilization_pct']) + '%' if cat['utilization_pct'] is not None else 'N/A')}</td>"
+                    f"<td>{html.escape(cat['status'])}</td>"
+                    f"<td>{html.escape(str(cat.get('rationale', '')))}</td></tr>"
+                )
+            bud_html.append("</table>")
     sections.append("\n".join(bud_html))
 
     # 6. Anomaly Detection
@@ -1372,33 +1447,91 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
             r += 1
         r += 2
 
-    # Sheet 6: Budgets + BarChart
+    # Sheet 6: Budgets + Summary + Category Progress Table + Native BarChart
     ws_bud = wb.create_sheet("5 Budgets")
     r = 1
     for ccy, cdata in sorted((feats["5_budget_recommendations"].get("currencies") or {}).items()):
         if cdata.get("status") != "ok":
+            set_text_cell(ws_bud, r, 1, f"Budget Recommendations ({ccy}) — {cdata.get('message', 'Insufficient data')}").font = _BOLD_FONT
+            r += 2
             continue
+        fnd = cdata.get("funding") or {}
+        als = cdata.get("allocation_summary") or {}
+        tot = cdata.get("totals") or {}
+        cb = cdata.get("cycle_boundaries") or {}
+        dc = cdata.get("data_completeness") or {}
+        set_text_cell(ws_bud, r, 1, f"Advisory Budget Summary — {cdata['target_cycle']} ({ccy})").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_bud, r, ["Metric", "Value", "Notes / Basis"])
+        r += 1
+        bud_summary_rows = [
+            ("Actual Verified Cycle Income", float(Decimal(fnd.get("actual_verified_cycle_income", "0.00"))), f"Regular: {fnd.get('actual_regular_allowance_received', '0.00')} | Additional: {fnd.get('actual_additional_income_received', '0.00')} | Gifts (sep): {fnd.get('actual_monetary_gifts_received', '0.00')}"),
+            ("Available Cycle Funding", float(Decimal(fnd["available_funding_for_budget"])) if fnd.get("available_funding_for_budget") is not None else None, f"{fnd.get('funding_basis', 'unknown')} (projected={fnd.get('funding_is_projected', False)})"),
+            ("Existing Unallocated Funds", float(Decimal(fnd["existing_unallocated_funds"])) if fnd.get("existing_unallocated_funds") is not None else None, f"Held Excl: {fnd.get('held_third_party_funds_excluded', '0.00')} | Earmarked Savings: {fnd.get('existing_savings_allocations_earmarked', '0.00')}"),
+            ("Essential Need / Feasible", float(Decimal(als.get("unconstrained_essential_need", "0.00"))), f"Feasible: {als.get('feasible_essential_allocation', '0.00')} | Essential Deficit: {als.get('essential_deficit', '0.00')}"),
+            ("Discretionary Need / Feasible", float(Decimal(als.get("unconstrained_discretionary_need", "0.00"))), f"Feasible: {als.get('feasible_discretionary_allocation', '0.00')} | Unfunded: {als.get('unfunded_discretionary_shortfall', '0.00')}"),
+            ("Debt Due in Cycle", float(Decimal(als.get("unconstrained_debt_due", "0.00"))), f"Feasible: {als.get('feasible_debt_allocation', '0.00')} | Unpaid Due: {cdata.get('debt_repayments_due_in_cycle', '0.00')}"),
+            ("Planned Savings Contributions", float(Decimal(als.get("unconstrained_savings_planned", "0.00"))), f"Recommended: {als.get('feasible_savings_allocation', '0.00')} | Unfunded: {als.get('unfunded_savings_shortfall', '0.00')}"),
+            ("Total Unfunded Shortfall", float(Decimal(als.get("total_unfunded_shortfall", "0.00"))), f"Unallocated Cycle Funds: {als.get('unallocated_cycle_funds') if als.get('unallocated_cycle_funds') is not None else 'Unknown'}"),
+            ("Aggregate Net Budget Balance", float(Decimal(tot.get("aggregate_net_budget_balance", "0.00"))), f"Sum Category Remaining: {tot.get('sum_category_remaining_budgets', '0.00')} | Sum Category Overspent: {tot.get('sum_category_overspent', '0.00')}"),
+            ("Cycle Window & Completeness", f"{cb.get('start_date', '')} to {cb.get('end_date', '')} ({cdata['income_cycle_days']}d)", f"Boundary: {cb.get('boundary_status', '')} | Data: {dc.get('status', 'unknown')} ({dc.get('prior_completed_full_cycles', 0)} prior cycles)"),
+        ]
+        for m_lbl, m_val, m_note in bud_summary_rows:
+            set_text_cell(ws_bud, r, 1, m_lbl)
+            if isinstance(m_val, (int, float)):
+                ws_bud.cell(r, 2, m_val)
+            elif m_val is not None:
+                set_text_cell(ws_bud, r, 2, str(m_val))
+            set_text_cell(ws_bud, r, 3, m_note)
+            r += 1
+        r += 1
+
         set_text_cell(ws_bud, r, 1, f"Advisory Budgets vs Actual ({ccy})").font = _BOLD_FONT
         r += 1
-        _write_table_header(ws_bud, r, ["Category", "Recommended", "Actual", "Remaining", "Overspent", "Status"])
+        _write_table_header(
+            ws_bud,
+            r,
+            [
+                "Category",
+                "Effective Budget",
+                "Actual Spend",
+                "Recommended Budget",
+                "Owner Approved",
+                "Upcoming Commitments",
+                "Remaining",
+                "Uncommitted Remaining",
+                "Overspent",
+                "Utilization %",
+                "Source",
+                "Tier",
+                "Status",
+            ],
+        )
         hdr_r = r
         r += 1
         start_r = r
-        for c in cdata["categories"]:
+        for c in cdata["categories"][:500]:
             set_text_cell(ws_bud, r, 1, c["category"])
             ws_bud.cell(r, 2, float(Decimal(c["effective_budget"])))
             ws_bud.cell(r, 3, float(Decimal(c["actual_spend"])))
-            ws_bud.cell(r, 4, float(Decimal(c["remaining_budget"])))
-            ws_bud.cell(r, 5, float(Decimal(c["overspent_amount"])))
-            set_text_cell(ws_bud, r, 6, c["status"])
+            ws_bud.cell(r, 4, float(Decimal(c["recommended_budget"])))
+            ws_bud.cell(r, 5, float(Decimal(c["owner_approved_budget"])) if c.get("has_owner_approved_budget") and c["owner_approved_budget"] is not None else None)
+            ws_bud.cell(r, 6, float(Decimal(c.get("upcoming_commitments", "0.00"))))
+            ws_bud.cell(r, 7, float(Decimal(c["remaining_budget"])))
+            ws_bud.cell(r, 8, float(Decimal(c.get("uncommitted_remaining", c["remaining_budget"]))))
+            ws_bud.cell(r, 9, float(Decimal(c["overspent_amount"])))
+            ws_bud.cell(r, 10, float(Decimal(c["utilization_pct"])) if c.get("utilization_pct") is not None else None)
+            set_text_cell(ws_bud, r, 11, str(c.get("effective_budget_source", "recommended")))
+            set_text_cell(ws_bud, r, 12, str(c.get("priority_tier", "")))
+            set_text_cell(ws_bud, r, 13, c["status"])
             r += 1
         end_r = r - 1
         if end_r >= start_r:
             bc = BarChart()
             bc.title = f"Budget vs Actual ({ccy})"
-            bc.add_data(Reference(ws_bud, min_col=2, max_col=3, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+            bc.add_data(Reference(ws_bud, min_col=2, max_col=4, min_row=hdr_r, max_row=end_r), titles_from_data=True)
             bc.set_categories(Reference(ws_bud, min_col=1, min_row=start_r, max_row=end_r))
-            ws_bud.add_chart(bc, f"H{hdr_r}")
+            ws_bud.add_chart(bc, f"O{hdr_r}")
         r += 2
 
     # Sheet 7: Anomalies (bounded to keep derived Excel fast & safely under row limits at 800k scale)
