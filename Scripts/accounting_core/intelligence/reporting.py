@@ -58,8 +58,12 @@ def generate_full_intelligence_report(
     currency: Optional[str] = None,
     country: Optional[str] = None,
     horizon_cycles: int = 6,
+    horizon_days: Optional[int] = None,
     delayed_income_days: int = 0,
     unexpected_expenditure: Optional[Dict[str, Decimal | str]] = None,
+    unexpected_expenditure_date: Optional[date | str] = None,
+    inflation_shock_pct: Optional[Decimal | str] = None,
+    scenario_country: Optional[str] = None,
     max_drilldown_refs: Optional[int] = 500,
     interval: str = "month",
     forecast_days_override: Optional[int] = None,
@@ -136,10 +140,17 @@ def generate_full_intelligence_report(
         subscription_report=subs_for_currency_models,
         inflation_report=inflation,
         debt_report=debts,
+        travel_report=travel,
         currency=currency,
+        country=country,
         horizon_cycles=horizon_cycles,
+        horizon_days=horizon_days,
         delayed_income_days=delayed_income_days,
         unexpected_expenditure=unexpected_expenditure,
+        unexpected_expenditure_date=unexpected_expenditure_date,
+        inflation_shock_pct=inflation_shock_pct,
+        scenario_country=scenario_country,
+        consolidation_currency=comparison_currency,
     )
     goals = analyze_savings_goals(
         dataset,
@@ -296,6 +307,7 @@ def render_svg_line_chart(
     height: int = 270,
     transition_index: Optional[int] = None,
     transition_label: Optional[str] = None,
+    show_zero_line: bool = False,
 ) -> str:
     """Render deterministic multi-series line chart (`(name, values, color, dashed)`)."""
     all_nums = [_to_float_safe(v) for _, vals, _, _ in series for v in vals if v is not None]
@@ -336,9 +348,11 @@ def render_svg_line_chart(
         _, gy = _xy(0, gv)
         parts.append(f'<line x1="{left_pad}" y1="{gy:.1f}" x2="{left_pad + plot_w}" y2="{gy:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
         parts.append(f'<text x="{left_pad - 6}" y="{gy + 4:.1f}" text-anchor="end" font-family="Segoe UI, Arial, sans-serif" font-size="10" fill="#486581">{gv:.0f}</text>')
-    if min_v < 0 < max_v:
+    if show_zero_line or (min_v < 0 < max_v):
         _, zy = _xy(0, 0.0)
-        parts.append(f'<line x1="{left_pad}" y1="{zy:.1f}" x2="{left_pad + plot_w}" y2="{zy:.1f}" stroke="#b91c1c" stroke-width="1" stroke-dasharray="3,3"/>')
+        parts.append(f'<line x1="{left_pad}" y1="{zy:.1f}" x2="{left_pad + plot_w}" y2="{zy:.1f}" stroke="#b91c1c" stroke-width="1.3" stroke-dasharray="4,3"/>')
+        if show_zero_line:
+            parts.append(f'<text x="{left_pad + plot_w - 4}" y="{zy - 3:.1f}" text-anchor="end" font-family="Segoe UI, Arial, sans-serif" font-size="9.5" font-weight="600" fill="#b91c1c">0.00 Zero Reference</text>')
 
     # Draw series
     for _, vals, s_col, dashed in series:
@@ -1140,30 +1154,7 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
     sections.append(_render_travel_html_section(feats["7_travel_expenditure_analysis"]))
 
     # 8. Financial Forecasting & Runway
-    ff = feats["8_financial_forecasting"]
-    ff_html = ["<h2>8. Financial Forecasting &amp; Cash Runway <span class='badge forecast'>PROJECTION</span></h2>"]
-    for ccy, cdata in sorted((ff.get("currencies") or {}).items()):
-        exp = cdata["scenarios"]["expected"]
-        ff_html.append(
-            f"<h3>{html.escape(ccy)} — Starting Spendable: {cdata['starting_position']['starting_spendable_balance']} | "
-            f"Runway (No New Income): {exp['runway_days_without_new_income']} days | "
-            f"End Balance (Expected): {exp['final_projected_balance']}</h3>"
-        )
-        ch = ((ff.get("charts") or {}).get(ccy) or {}).get("balance_projection_runway") or {}
-        if ch.get("dates"):
-            ff_html.append(
-                render_svg_line_chart(
-                    ch["title"],
-                    ch["dates"],
-                    [
-                        ("Expected", ch["expected_balances"], "#1D4ED8", False),
-                        ("Lower Spending", ch["lower_spending_balances"], "#047857", True),
-                        ("Higher Spending", ch["higher_spending_balances"], "#BE123C", True),
-                    ],
-                    currency=ccy,
-                )
-            )
-    sections.append("\n".join(ff_html))
+    sections.append(_render_financial_forecast_html_section(feats["8_financial_forecasting"]))
 
     # 9. Debt Intelligence
     db = feats["9_debt_intelligence"]
@@ -1230,6 +1221,388 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
 # =============================================================================
 # Derived Native OpenPyXL Report Workbook with Native Charts
 # =============================================================================
+
+
+def _fmt_unknown(val: Any, suffix: str = "") -> str:
+    if val is None or val == "":
+        return "Unknown"
+    return f"{val}{suffix}"
+
+
+def _render_financial_forecast_html_section(ff: Dict[str, Any]) -> str:
+    """Render Feature 8 (Financial Forecasting & Cash Runway) HTML + SVG with full JSON/Excel parity."""
+    parts = [
+        "<h2>8. Financial Forecasting &amp; Cash Runway <span class='badge forecast'>PROJECTION</span></h2>",
+        f"<p><em>{html.escape(str(ff.get('estimate_disclaimer') or 'Deterministic estimate, not a guarantee.'))}</em></p>",
+    ]
+    if ff.get("warnings"):
+        parts.append("<ul>" + "".join(f"<li>{html.escape(str(w))}</li>" for w in ff["warnings"]) + "</ul>")
+
+    for ccy, cdata in sorted((ff.get("currencies") or {}).items()):
+        sp = cdata.get("starting_position") or {}
+        assump = cdata.get("assumptions") or {}
+        if cdata.get("status") != "ok":
+            parts.append(
+                f"<h3>{html.escape(ccy)} — Starting Position <span class='badge advisory'>UNKNOWN BALANCE</span></h3>"
+                "<table><tr><th>Metric</th><th>Value</th></tr>"
+                f"<tr><td>Total Active Cash</td><td>{html.escape(_fmt_unknown(sp.get('total_active_cash_balance'), f' {ccy}'))}</td></tr>"
+                f"<tr><td>Held Funds Excluded</td><td>{html.escape(str(sp.get('held_funds_for_others_excluded', '0.00')))} {html.escape(ccy)}</td></tr>"
+                f"<tr><td>Starting Spendable Cash</td><td>{html.escape(_fmt_unknown(sp.get('starting_spendable_balance'), f' {ccy}'))}</td></tr>"
+                f"<tr><td>Unallocated Spendable Liquidity</td><td>{html.escape(_fmt_unknown(sp.get('unallocated_spendable_liquidity'), f' {ccy}'))}</td></tr>"
+                f"<tr><td>Expected Net Cash Flow Over Horizon</td><td>{html.escape(_fmt_unknown(cdata.get('expected_net_cashflow_over_horizon'), f' {ccy}'))}</td></tr></table>"
+            )
+            if assump.get("uncertainty_notes"):
+                parts.append("<ul>" + "".join(f"<li>{html.escape(str(n))}</li>" for n in assump["uncertainty_notes"]) + "</ul>")
+            continue
+
+        rs = cdata.get("runway_summary") or {}
+        exp = (cdata.get("scenarios") or {}).get("expected") or {}
+        dc = cdata.get("data_completeness") or {}
+        ig = cdata.get("inflation_and_geography") or {}
+        parts.append(
+            f"<h3>{html.escape(ccy)} — Starting Spendable: {html.escape(_fmt_unknown(sp.get('starting_spendable_balance')))} | "
+            f"Unallocated: {html.escape(_fmt_unknown(sp.get('unallocated_spendable_liquidity')))} | "
+            f"Runway (No New Income): {html.escape(_fmt_unknown(rs.get('runway_days_without_additional_income'), ' days'))} | "
+            f"End Unallocated (Expected): {html.escape(_fmt_unknown(exp.get('final_projected_balance')))}</h3>"
+        )
+        # 1. Starting Position Breakdown (Total Cash vs Available Cash)
+        unk_txt = ", ".join(a["display_name"] for a in (sp.get("unknown_balance_accounts") or ())) or "None"
+        parts.append(
+            "<table><tr><th>Starting Financial Position (ACTUAL)</th><th>Amount</th><th>Notes</th></tr>"
+            f"<tr><td>Total Verified Active Cash</td><td>{html.escape(_fmt_unknown(sp.get('total_active_cash_balance'), f' {ccy}'))}</td>"
+            f"<td>Physical Cash: {html.escape(_fmt_unknown(sp.get('physical_cash_balance')))} | Bank/E-Wallet: {html.escape(_fmt_unknown(sp.get('bank_and_ewallet_balance')))}</td></tr>"
+            f"<tr><td>Held Funds for Others (Excluded)</td><td>{html.escape(str(sp.get('held_funds_for_others_excluded', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Advances Held: {html.escape(str(sp.get('held_advances_for_others', '0.00')))} | Received Deposits: {html.escape(str(sp.get('received_refundable_deposits', '0.00')))}</td></tr>"
+            f"<tr><td>Starting Spendable Cash</td><td>{html.escape(_fmt_unknown(sp.get('starting_spendable_balance'), f' {ccy}'))}</td><td>Total Verified Cash minus Held Funds</td></tr>"
+            f"<tr><td>Existing Earmarked Savings</td><td>{html.escape(str(sp.get('allocated_savings_earmarked', '0.00')))} {html.escape(ccy)}</td><td>Reserved for active savings goals</td></tr>"
+            f"<tr><td>Unallocated Spendable Liquidity</td><td>{html.escape(_fmt_unknown(sp.get('unallocated_spendable_liquidity'), f' {ccy}'))}</td><td>Freely available starting cash for runway</td></tr>"
+            f"<tr><td>Receivables &amp; Deposits Paid (Not Yet Cash)</td><td>{html.escape(str(sp.get('outstanding_receivables_total', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Refundable Deposits Paid: {html.escape(str(sp.get('refundable_deposits_paid_to_others', '0.00')))} | Other Receivables: {html.escape(str(sp.get('outstanding_receivables_non_deposit', '0.00')))}</td></tr>"
+            f"<tr><td>Outstanding Payables</td><td>{html.escape(str(sp.get('outstanding_payables_total', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Overdue: {html.escape(str(sp.get('overdue_payables_total', '0.00')))} | Dated: {html.escape(str(sp.get('dated_upcoming_payables_total', '0.00')))} | Undated: {html.escape(str(sp.get('undated_payables_total', '0.00')))}</td></tr>"
+            f"<tr><td>Unknown-Balance Active Accounts</td><td>{len(sp.get('unknown_balance_accounts') or ())}</td><td>{html.escape(unk_txt)}</td></tr></table>"
+        )
+        # 2. Cash Runway & Shortfall Summary
+        parts.append(
+            "<table><tr><th>Cash Runway &amp; Shortfall Metric</th><th>Value</th><th>Basis / Detail</th></tr>"
+            f"<tr><td>Runway Without Additional Income</td><td>{html.escape(_fmt_unknown(rs.get('runway_days_without_additional_income'), ' days'))}</td><td>{html.escape(str(rs.get('runway_basis_without_additional_income') or ''))}</td></tr>"
+            f"<tr><td>Runway With Expected Income</td><td>{html.escape(str(rs.get('runway_with_expected_income') or 'Unknown'))}</td><td>{html.escape(str(exp.get('horizon_statement') or ''))}</td></tr>"
+            f"<tr><td>First Projected Shortfall Date</td><td>{html.escape(str(rs.get('first_shortfall_date_expected') or 'None within horizon'))}</td>"
+            f"<td>Days until shortfall: {html.escape(str(rs.get('days_until_first_shortfall_expected') if rs.get('days_until_first_shortfall_expected') is not None else 'N/A'))} | Max Shortfall: {html.escape(str(rs.get('max_funding_shortfall_expected', '0.00')))} {html.escape(ccy)}</td></tr>"
+            f"<tr><td>Lowest Projected Balance</td><td>{html.escape(str(rs.get('lowest_projected_balance_expected', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>On {html.escape(str(rs.get('lowest_projected_balance_date_expected') or ''))} | Intraday Low: {html.escape(str(exp.get('intraday_lowest_balance', '0.00')))} ({html.escape(str(exp.get('intraday_ordering_assumption') or ''))})</td></tr>"
+            f"<tr><td>Projected Savings Contribution Capacity</td><td>{html.escape(str(rs.get('projected_savings_contribution_capacity', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Advisory Allocated: {html.escape(str(exp.get('total_advisory_savings_allocated', '0.00')))} {html.escape(ccy)}</td></tr>"
+            f"<tr><td>Horizon-End Projected Balances</td><td>Unalloc: {html.escape(str(rs.get('ending_unallocated_balance_expected', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Spendable: {html.escape(str(rs.get('ending_spendable_cash_expected', '0.00')))} | Earmarked Savings: {html.escape(str(rs.get('ending_earmarked_savings_expected', '0.00')))}</td></tr></table>"
+        )
+        # 3. Three-scenario balance chart WITH explicit 0.00 zero-balance reference line
+        ch = ((ff.get("charts") or {}).get(ccy) or {}).get("balance_projection_runway") or {}
+        if ch.get("dates"):
+            parts.append(
+                render_svg_line_chart(
+                    ch["title"], ch["dates"],
+                    [
+                        ("Expected", ch["expected_balances"], "#1D4ED8", False),
+                        ("Lower Spending", ch["lower_spending_balances"], "#047857", True),
+                        ("Higher Spending", ch["higher_spending_balances"], "#BE123C", True),
+                    ],
+                    currency=ccy, show_zero_line=True,
+                )
+            )
+        # 4. Expected Income & Expenditure Timeline
+        proj_rows = exp.get("projection") or []
+        if proj_rows:
+            parts.append(
+                "<table><tr><th>Cycle</th><th>Window</th><th>Start</th><th>Income</th><th>Spending</th><th>Oblig Out/In</th>"
+                "<th>Commitments</th><th>Shock</th><th>Advisory Savings</th><th>End Unalloc</th><th>Spendable</th><th>Earmarked</th><th>Cycle Low</th><th>Shortfall</th></tr>"
+            )
+            for pt in proj_rows[:60]:
+                parts.append(
+                    f"<tr><td>{html.escape(str(pt['label']))}</td><td>{html.escape(str(pt.get('start_date', pt['date'])))}..{html.escape(str(pt['date']))}</td>"
+                    f"<td>{html.escape(str(pt['starting_balance']))}</td><td>{html.escape(str(pt['expected_income']))}</td>"
+                    f"<td>{html.escape(str(pt['expected_spending']))}</td><td>{html.escape(str(pt['scheduled_obligation_outflows']))} / {html.escape(str(pt['scheduled_obligation_inflows']))}</td>"
+                    f"<td>{html.escape(str(pt['known_commitments']))}</td><td>{html.escape(str(pt['unexpected_shock']))}</td>"
+                    f"<td>{html.escape(str(pt['planned_savings_contribution']))}</td><td>{html.escape(str(pt['ending_balance']))}</td>"
+                    f"<td>{html.escape(str(pt.get('projected_spendable_cash', pt['ending_balance'])))}</td><td>{html.escape(str(pt.get('projected_earmarked_savings', '0.00')))}</td>"
+                    f"<td>{html.escape(str(pt.get('lowest_balance_in_cycle', pt['ending_balance'])))}</td><td>{html.escape(str(pt['shortfall']))}</td></tr>"
+                )
+            parts.append("</table>")
+            if len(proj_rows) > 60:
+                parts.append(f"<p><em>Showing first 60 of {len(proj_rows)} cycle timeline rows (complete projection in JSON report).</em></p>")
+        # 5. Delayed-Income, Unexpected-Expenditure & What-If Scenario Comparisons
+        wi = cdata.get("what_if_scenarios") or {}
+        if wi:
+            parts.append(
+                "<table><tr><th>What-If / Stress Scenario</th><th>End Unallocated</th><th>Lowest Balance</th><th>Lowest Date</th>"
+                "<th>First Shortfall</th><th>Max Shortfall</th><th>Status</th></tr>"
+            )
+            for wi_k, wi_v in wi.items():
+                parts.append(
+                    f"<tr><td>{html.escape(wi_k)}</td><td>{html.escape(str(wi_v.get('final_projected_balance', '')))} {html.escape(ccy)}</td>"
+                    f"<td>{html.escape(str(wi_v.get('lowest_projected_balance', '')))}</td><td>{html.escape(str(wi_v.get('lowest_projected_balance_date', '')))}</td>"
+                    f"<td>{html.escape(str(wi_v.get('shortfall_date') or 'None'))}</td><td>{html.escape(str(wi_v.get('max_shortfall_amount', '0.00')))}</td>"
+                    f"<td>{html.escape(str(wi_v.get('shortfall_status', '')))}</td></tr>"
+                )
+            parts.append("</table>")
+        # 6. Upcoming Commitments & Cash-Flow Events (bounded)
+        up_evs = cdata.get("upcoming_events") or []
+        if up_evs:
+            parts.append("<table><tr><th>Date</th><th>Event</th><th>Classification</th><th>Cash Flow</th><th>Personal Net</th><th>Source</th></tr>")
+            for ev in up_evs[:60]:
+                parts.append(
+                    f"<tr><td>{html.escape(str(ev['date']))}</td><td>{html.escape(str(ev['name']))}</td><td>{html.escape(str(ev['classification']))}</td>"
+                    f"<td>{html.escape(str(ev['amount']))} {html.escape(ccy)}</td><td>{html.escape(str(ev['personal_amount']) if ev.get('personal_amount') is not None else '')}</td>"
+                    f"<td>{html.escape(str(ev['source']))}</td></tr>"
+                )
+            parts.append("</table>")
+            if len(up_evs) > 60 or cdata.get("upcoming_events_truncated"):
+                parts.append(f"<p><em>Showing first {min(60, len(up_evs))} of {cdata.get('upcoming_events_total_count', len(up_evs))} scheduled cash-flow events.</em></p>")
+        # 7. Savings Allocation Projections (Advisory)
+        sg_proj = exp.get("savings_goal_projections") or []
+        if sg_proj:
+            parts.append("<table><tr><th>Savings Goal (Advisory)</th><th>Priority</th><th>Starting</th><th>Projected Added</th><th>Deferred</th><th>Ending Alloc</th><th>Remaining Target</th></tr>")
+            for g in sg_proj:
+                parts.append(
+                    f"<tr><td>{html.escape(str(g['name']))}</td><td>{g['priority']}</td><td>{html.escape(str(g['starting_allocation']))}</td>"
+                    f"<td>{html.escape(str(g['projected_contributions']))}</td><td>{html.escape(str(g['deferred_contributions']))}</td>"
+                    f"<td>{html.escape(str(g['projected_ending_allocation']))}</td><td>{html.escape(str(g['remaining_target_at_horizon_end']))}</td></tr>"
+                )
+            parts.append("</table>")
+        # 8. Assumptions, Inflation/Geography, Backtest & Warnings
+        bt = cdata.get("historical_backtest") or {}
+        parts.append(
+            f"<p><strong>Assumptions &amp; Completeness:</strong> Income: {html.escape(_fmt_unknown(assump.get('expected_income_per_cycle'), f' {ccy}'))} ({html.escape(str(assump.get('income_source') or ''))}) | "
+            f"Spending: {html.escape(str(assump.get('spending_history_status') or ''))} | Completed Prior Cycles: {dc.get('completed_prior_full_cycles', 0)} | "
+            f"Observed Inflation (context only): {html.escape(_fmt_unknown(ig.get('observed_historical_inflation_pct'), '%'))} | "
+            f"Owner Future Inflation: {html.escape(_fmt_unknown(ig.get('owner_future_inflation_assumption_pct'), '%'))} | "
+            f"Out-of-Sample Backtest ({bt.get('cycles_evaluated', 0)} cycles) MAE: {html.escape(_fmt_unknown(bt.get('balance_mae'), f' {ccy}'))}</p>"
+        )
+        if assump.get("uncertainty_notes"):
+            parts.append("<ul>" + "".join(f"<li>{html.escape(str(n))}</li>" for n in assump["uncertainty_notes"]) + "</ul>")
+
+    cons = ff.get("optional_consolidated_view")
+    if isinstance(cons, dict):
+        parts.append(
+            f"<h3>Optional Consolidated FX View ({html.escape(str(cons.get('target_currency', '')))}) <span class='badge advisory'>HYPOTHETICAL</span></h3>"
+            f"<p><em>{html.escape(str(cons.get('disclaimer') or ''))}</em></p>"
+            f"<p>Starting Unallocated: {html.escape(_fmt_unknown(cons.get('consolidated_starting_unallocated')))} | "
+            f"Expected Ending: {html.escape(_fmt_unknown(cons.get('consolidated_expected_ending_unallocated')))} | "
+            f"Transfer Fee Assumption: {html.escape(str(cons.get('transfer_fee_pct_assumption', '0')))}%</p>"
+        )
+    return "\n".join(parts)
+
+
+def _num_or_none(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    return float(Decimal(str(val)))
+
+
+def _write_financial_forecast_excel_sheet(ws_ff, ff: Dict[str, Any]) -> None:
+    """Populate derived Excel sheet `8 Financial Forecast` with exact JSON/HTML parity & native LineChart."""
+    r = 1
+    set_text_cell(ws_ff, r, 1, "Financial Forecasting & Cash Runway — Deterministic Estimates (Currency Isolated)").font = _TITLE_FONT
+    r += 1
+    set_text_cell(ws_ff, r, 1, str(ff.get("estimate_disclaimer") or ""))
+    r += 2
+
+    for ccy, cdata in sorted((ff.get("currencies") or {}).items()):
+        sp = cdata.get("starting_position") or {}
+        assump = cdata.get("assumptions") or {}
+        # 1. Starting Position Breakdown (unknown numeric cells left blank None!)
+        set_text_cell(ws_ff, r, 1, f"Starting Financial Position ({ccy}) — ACTUAL").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_ff, r, ["Metric", "Amount", "Notes"])
+        r += 1
+        sp_rows = [
+            ("Total Verified Active Cash", _num_or_none(sp.get("total_active_cash_balance")), "Active accounts with verified balance"),
+            ("Physical Cash Balance", _num_or_none(sp.get("physical_cash_balance")), "Physical Cash accounts"),
+            ("Bank & E-Wallet Balance", _num_or_none(sp.get("bank_and_ewallet_balance")), "Non-cash active accounts"),
+            ("Held Advances for Others (Excluded)", _num_or_none(sp.get("held_advances_for_others")), "Not spendable"),
+            ("Received Refundable Deposits (Excluded)", _num_or_none(sp.get("received_refundable_deposits")), "Not spendable"),
+            ("Total Held Funds Excluded", _num_or_none(sp.get("held_funds_for_others_excluded")), "Deducted once from Total Cash"),
+            ("Starting Spendable Cash", _num_or_none(sp.get("starting_spendable_balance")), "Total Cash minus Held Funds"),
+            ("Existing Earmarked Savings", _num_or_none(sp.get("allocated_savings_earmarked")), "Reserved for active savings goals"),
+            ("Unallocated Spendable Liquidity", _num_or_none(sp.get("unallocated_spendable_liquidity")), "Available cash before future flows"),
+            ("Refundable Deposits Paid to Others", _num_or_none(sp.get("refundable_deposits_paid_to_others")), "Not immediately spendable"),
+            ("Outstanding Receivables (Non-Deposit)", _num_or_none(sp.get("outstanding_receivables_non_deposit")), "Not yet received cash"),
+            ("Outstanding Payables Total", _num_or_none(sp.get("outstanding_payables_total")), f"Overdue: {sp.get('overdue_payables_total', '0.00')} | Dated: {sp.get('dated_upcoming_payables_total', '0.00')} | Undated: {sp.get('undated_payables_total', '0.00')}"),
+            ("Unknown-Balance Active Accounts", len(sp.get("unknown_balance_accounts") or ()), ", ".join(a["display_name"] for a in (sp.get("unknown_balance_accounts") or ())) or "None"),
+        ]
+        for lbl, val, note in sp_rows:
+            set_text_cell(ws_ff, r, 1, lbl)
+            ws_ff.cell(r, 2, val)
+            set_text_cell(ws_ff, r, 3, note)
+            r += 1
+        r += 1
+
+        if cdata.get("status") != "ok":
+            set_text_cell(ws_ff, r, 1, f"Status ({ccy}): {cdata.get('status')} — Starting cash unknown; balance projections omitted.").font = _BOLD_FONT
+            r += 1
+            for n in (assump.get("uncertainty_notes") or ())[:20]:
+                set_text_cell(ws_ff, r, 1, str(n))
+                r += 1
+            r += 1
+            continue
+
+        rs = cdata.get("runway_summary") or {}
+        exp = (cdata.get("scenarios") or {}).get("expected") or {}
+        # 2. Cash Runway & Shortfall Summary
+        set_text_cell(ws_ff, r, 1, f"Cash Runway & Shortfall Summary ({ccy})").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_ff, r, ["Metric", "Value", "Basis / Detail"])
+        r += 1
+        rw_rows = [
+            ("Runway Without Additional Income (Days)", rs.get("runway_days_without_additional_income"), str(rs.get("runway_basis_without_additional_income") or "")),
+            ("Runway With Expected Income", str(rs.get("runway_with_expected_income") or ""), str(exp.get("horizon_statement") or "")),
+            ("First Shortfall Date (Expected)", rs.get("first_shortfall_date_expected") or "None within horizon", f"Days until shortfall: {rs.get('days_until_first_shortfall_expected') if rs.get('days_until_first_shortfall_expected') is not None else 'N/A'}"),
+            ("Lowest Projected Balance (Expected)", _num_or_none(rs.get("lowest_projected_balance_expected")), f"On {rs.get('lowest_projected_balance_date_expected') or ''} | Intraday Low: {exp.get('intraday_lowest_balance', '0.00')}"),
+            ("Max Funding Shortfall (Expected)", _num_or_none(rs.get("max_funding_shortfall_expected")), str(exp.get("intraday_ordering_assumption") or "")),
+            ("Projected Savings Contribution Capacity", _num_or_none(rs.get("projected_savings_contribution_capacity")), f"Advisory Allocated: {exp.get('total_advisory_savings_allocated', '0.00')}"),
+            ("Ending Unallocated Liquidity (Expected)", _num_or_none(rs.get("ending_unallocated_balance_expected")), f"Spendable: {rs.get('ending_spendable_cash_expected', '0.00')} | Earmarked: {rs.get('ending_earmarked_savings_expected', '0.00')}"),
+        ]
+        for lbl, val, note in rw_rows:
+            set_text_cell(ws_ff, r, 1, lbl)
+            if isinstance(val, (int, float)) or val is None:
+                ws_ff.cell(r, 2, val)
+            else:
+                set_text_cell(ws_ff, r, 2, str(val))
+            set_text_cell(ws_ff, r, 3, note)
+            r += 1
+        r += 1
+
+        # 3. Three-Scenario Projected Balance Chart + Zero-Balance Reference Line
+        ch = ((ff.get("charts") or {}).get(ccy) or {}).get("balance_projection_runway") or {}
+        if ch.get("dates"):
+            set_text_cell(ws_ff, r, 1, f"Balance Projection & Runway ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_ff, r, ["Date", "Expected Balance", "Lower-Spend Balance", "Higher-Spend Balance", "Zero Reference (0.00)"])
+            hdr_r = r
+            r += 1
+            start_r = r
+            for dt_s, eb, lb, hb in zip(ch["dates"], ch["expected_balances"], ch["lower_spending_balances"], ch["higher_spending_balances"]):
+                set_text_cell(ws_ff, r, 1, dt_s)
+                ws_ff.cell(r, 2, float(Decimal(eb)))
+                ws_ff.cell(r, 3, float(Decimal(lb)))
+                ws_ff.cell(r, 4, float(Decimal(hb)))
+                ws_ff.cell(r, 5, 0.0)
+                r += 1
+            end_r = r - 1
+            if end_r >= start_r:
+                lc = LineChart()
+                lc.title = f"Balance Projection ({ccy})"
+                lc.add_data(Reference(ws_ff, min_col=2, max_col=5, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+                lc.set_categories(Reference(ws_ff, min_col=1, min_row=start_r, max_row=end_r))
+                ws_ff.add_chart(lc, f"G{hdr_r}")
+            r += 2
+
+        # 4. Expected Income & Expenditure Timeline
+        proj_rows = exp.get("projection") or []
+        if proj_rows:
+            set_text_cell(ws_ff, r, 1, f"Expected Income & Expenditure Timeline ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_ff, r, ["Cycle", "Start", "End", "Opening", "Income", "Spending", "Oblig Out", "Oblig In", "Commitments", "Shock", "Advisory Savings", "End Unalloc", "Spendable", "Earmarked", "Cycle Low", "Shortfall"])
+            r += 1
+            for pt in proj_rows[:125]:
+                set_text_cell(ws_ff, r, 1, str(pt["label"]))
+                set_text_cell(ws_ff, r, 2, str(pt.get("start_date", pt["date"])))
+                set_text_cell(ws_ff, r, 3, str(pt["date"]))
+                for c_i, k_f in enumerate(("starting_balance", "expected_income", "expected_spending", "scheduled_obligation_outflows", "scheduled_obligation_inflows", "known_commitments", "unexpected_shock", "planned_savings_contribution", "ending_balance", "projected_spendable_cash", "projected_earmarked_savings", "lowest_balance_in_cycle", "shortfall"), start=4):
+                    ws_ff.cell(r, c_i, _num_or_none(pt.get(k_f)))
+                r += 1
+            if len(proj_rows) > 125:
+                set_text_cell(ws_ff, r, 1, f"Truncated: showing first 125 of {len(proj_rows)} cycle timeline rows (complete projection in JSON).")
+                r += 1
+            r += 1
+
+        # 5. What-If & Stress-Test Comparisons (Delayed Income, Unexpected Expenditure, etc.)
+        wi = cdata.get("what_if_scenarios") or {}
+        if wi:
+            set_text_cell(ws_ff, r, 1, f"What-If & Stress-Test Comparisons ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_ff, r, ["Scenario", "End Unallocated", "Lowest Balance", "Lowest Date", "First Shortfall", "Max Shortfall", "Status"])
+            r += 1
+            for wi_k, wi_v in wi.items():
+                set_text_cell(ws_ff, r, 1, wi_k)
+                ws_ff.cell(r, 2, _num_or_none(wi_v.get("final_projected_balance")))
+                ws_ff.cell(r, 3, _num_or_none(wi_v.get("lowest_projected_balance")))
+                set_text_cell(ws_ff, r, 4, str(wi_v.get("lowest_projected_balance_date") or ""))
+                set_text_cell(ws_ff, r, 5, str(wi_v.get("shortfall_date") or "None"))
+                ws_ff.cell(r, 6, _num_or_none(wi_v.get("max_shortfall_amount")))
+                set_text_cell(ws_ff, r, 7, str(wi_v.get("shortfall_status") or ""))
+                r += 1
+            r += 1
+
+        # 6. Upcoming Commitments & Cash-Flow Events (bounded)
+        up_evs = cdata.get("upcoming_events") or []
+        if up_evs:
+            set_text_cell(ws_ff, r, 1, f"Upcoming Cash-Flow Events & Commitments ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_ff, r, ["Date", "Event", "Classification", "Cash Flow", "Personal Net", "Source"])
+            r += 1
+            for ev in up_evs[:200]:
+                set_text_cell(ws_ff, r, 1, str(ev["date"]))
+                set_text_cell(ws_ff, r, 2, str(ev["name"]))
+                set_text_cell(ws_ff, r, 3, str(ev["classification"]))
+                ws_ff.cell(r, 4, _num_or_none(ev.get("amount")))
+                ws_ff.cell(r, 5, _num_or_none(ev.get("personal_amount")))
+                set_text_cell(ws_ff, r, 6, str(ev["source"]))
+                r += 1
+            if len(up_evs) > 200 or cdata.get("upcoming_events_truncated"):
+                set_text_cell(ws_ff, r, 1, f"Truncated: showing first {min(200, len(up_evs))} of {cdata.get('upcoming_events_total_count', len(up_evs))} events (complete list in JSON).")
+                r += 1
+            r += 1
+
+        # 7. Savings Allocation Projections (Advisory Only)
+        sg_proj = exp.get("savings_goal_projections") or []
+        if sg_proj:
+            set_text_cell(ws_ff, r, 1, f"Advisory Savings Allocation Projections ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_ff, r, ["Goal", "Priority", "Starting", "Projected Added", "Deferred", "Ending Allocation", "Remaining Target"])
+            r += 1
+            for g in sg_proj:
+                set_text_cell(ws_ff, r, 1, str(g["name"]))
+                ws_ff.cell(r, 2, int(g["priority"]))
+                ws_ff.cell(r, 3, _num_or_none(g.get("starting_allocation")))
+                ws_ff.cell(r, 4, _num_or_none(g.get("projected_contributions")))
+                ws_ff.cell(r, 5, _num_or_none(g.get("deferred_contributions")))
+                ws_ff.cell(r, 6, _num_or_none(g.get("projected_ending_allocation")))
+                ws_ff.cell(r, 7, _num_or_none(g.get("remaining_target_at_horizon_end")))
+                r += 1
+            r += 1
+
+        # 8. Assumptions & Warnings
+        notes = list(assump.get("uncertainty_notes") or ())
+        if notes:
+            set_text_cell(ws_ff, r, 1, f"Assumptions & Data-Completeness Warnings ({ccy})").font = _BOLD_FONT
+            r += 1
+            for n in notes[:40]:
+                set_text_cell(ws_ff, r, 1, str(n))
+                r += 1
+            r += 1
+
+    cons = ff.get("optional_consolidated_view")
+    if isinstance(cons, dict):
+        set_text_cell(ws_ff, r, 1, f"Optional Consolidated FX View ({cons.get('target_currency', '')}) — HYPOTHETICAL").font = _BOLD_FONT
+        r += 1
+        set_text_cell(ws_ff, r, 1, str(cons.get("disclaimer") or ""))
+        r += 1
+        _write_table_header(ws_ff, r, ["Currency", "Native Starting Unalloc", "Native Expected Ending", "FX Pair", "FX Rate", "FX As-Of", "Converted Starting", "Converted Ending"])
+        r += 1
+        for nr in cons.get("native_currencies") or ():
+            set_text_cell(ws_ff, r, 1, str(nr["currency"]))
+            ws_ff.cell(r, 2, _num_or_none(nr.get("native_unallocated_starting")))
+            ws_ff.cell(r, 3, _num_or_none(nr.get("native_expected_ending")))
+            set_text_cell(ws_ff, r, 4, str(nr.get("fx_pair") or ""))
+            ws_ff.cell(r, 5, _num_or_none(nr.get("fx_rate_used")))
+            set_text_cell(ws_ff, r, 6, str(nr.get("fx_as_of") or ""))
+            ws_ff.cell(r, 7, _num_or_none(nr.get("converted_starting")))
+            ws_ff.cell(r, 8, _num_or_none(nr.get("converted_ending")))
+            r += 1
+        set_text_cell(ws_ff, r, 1, f"Consolidated Total ({cons.get('target_currency', '')})").font = _BOLD_FONT
+        ws_ff.cell(r, 7, _num_or_none(cons.get("consolidated_starting_unallocated")))
+        ws_ff.cell(r, 8, _num_or_none(cons.get("consolidated_expected_ending_unallocated")))
 
 
 def _write_travel_excel_sheet(ws_tr, tr: Dict[str, Any]) -> None:
@@ -2118,33 +2491,8 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
     # Sheet 8: Travel (Countries, Confirmed Trips, Cumulative Trip Curves, Categories, Daily, Disclosures & Optional FX)
     _write_travel_excel_sheet(wb.create_sheet("7 Travel"), feats["7_travel_expenditure_analysis"])
 
-    # Sheet 9: Financial Forecast & Runway + LineChart
-    ws_ff = wb.create_sheet("8 Financial Forecast")
-    r = 1
-    for ccy, cdata in sorted((feats["8_financial_forecasting"].get("currencies") or {}).items()):
-        ch = ((feats["8_financial_forecasting"].get("charts") or {}).get(ccy) or {}).get("balance_projection_runway") or {}
-        if not ch.get("dates"):
-            continue
-        set_text_cell(ws_ff, r, 1, f"Balance Projection & Runway ({ccy})").font = _BOLD_FONT
-        r += 1
-        _write_table_header(ws_ff, r, ["Date", "Expected Balance", "Lower-Spend Balance", "Higher-Spend Balance"])
-        hdr_r = r
-        r += 1
-        start_r = r
-        for dt_s, eb, lb, hb in zip(ch["dates"], ch["expected_balances"], ch["lower_spending_balances"], ch["higher_spending_balances"]):
-            set_text_cell(ws_ff, r, 1, dt_s)
-            ws_ff.cell(r, 2, float(Decimal(eb)))
-            ws_ff.cell(r, 3, float(Decimal(lb)))
-            ws_ff.cell(r, 4, float(Decimal(hb)))
-            r += 1
-        end_r = r - 1
-        if end_r >= start_r:
-            lc = LineChart()
-            lc.title = f"Balance Projection ({ccy})"
-            lc.add_data(Reference(ws_ff, min_col=2, max_col=4, min_row=hdr_r, max_row=end_r), titles_from_data=True)
-            lc.set_categories(Reference(ws_ff, min_col=1, min_row=start_r, max_row=end_r))
-            ws_ff.add_chart(lc, f"F{hdr_r}")
-        r += 2
+    # Sheet 9: Financial Forecast & Runway + Native LineChart with Zero-Balance Reference Line
+    _write_financial_forecast_excel_sheet(wb.create_sheet("8 Financial Forecast"), feats["8_financial_forecasting"])
 
     # Sheet 10: Debt Intelligence + BarChart
     ws_db = wb.create_sheet("9 Debt Intelligence")

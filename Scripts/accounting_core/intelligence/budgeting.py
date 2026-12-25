@@ -19,34 +19,45 @@ Financial Forecasting & Cash Runway:
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import date, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..constants import CLOSED_OBLIGATION_STATUSES, TRANSFER_TRANSACTION_TYPES
 from ..money import money_str, to_decimal
+from ..travel import is_transit_country_label, is_transit_status
 from .actual_forecast_primitives import (
     BudgetAllocationRequest,
+    CashFlowEvent,
+    CashFlowProjectionResult,
+    DEFAULT_POSTED_LOOKBACK_DAYS,
     ForecastDateContext,
     ForecastScheduleOccurrence,
     PostedScheduleTransaction,
     ScheduleSpec,
+    TrackingBudgetPeriod,
     build_forecast_date_context,
+    build_future_schedule_occurrences,
     compute_priority_budget_allocations,
     evaluate_cycle_schedule_outflow,
+    index_posted_schedule_transactions,
+    is_schedule_occurrence_posted,
+    parse_recur_config_dict,
+    project_dated_cashflow,
+    project_tracking_budget_forecast,
     select_category_history_cycles,
 )
 from .dataset import (
     D_HUNDRED,
     D_ZERO,
     HELD_FUNDS_OBLIGATION_TYPES,
-    INCOME_TRANSACTION_TYPES,
     IntelligenceDataset,
     PAYABLE_OBLIGATION_TYPES,
     RECEIVABLE_OBLIGATION_TYPES,
     REFUND_TRANSACTION_TYPES,
     TxEntry,
     classify_tx_spending,
+    evaluate_obligation_as_of,
     infer_income_cycles,
     median_decimal,
     normalize_key,
@@ -108,26 +119,6 @@ def _extract_tx_category_amounts(tx: Any, net: Decimal, allocate_fn) -> Sequence
             if cat:
                 by_cat[cat] = by_cat.get(cat, D_ZERO) + amt
     return tuple(by_cat.items())
-
-
-def _extract_currency_inflation_pct(inflation_report: Optional[Dict[str, Any]], ccy: str) -> Optional[Decimal]:
-    """Return latest measured personal inflation % for currency `ccy` ONLY if coverage is not insufficient.
-
-    Retained for Feature 8 (`forecast_financial_position`); Feature 5 uses category- and
-    country-specific `_resolve_category_inflation()`.
-    """
-    if not inflation_report:
-        return None
-    rates: List[Decimal] = []
-    for mkt in (inflation_report.get("markets") or {}).values():
-        if str(mkt.get("currency") or "").upper() != ccy:
-            continue
-        if (mkt.get("coverage") or {}).get("status") == "insufficient_data":
-            continue
-        raw_p = (mkt.get("fixed_basket") or {}).get("personal_inflation_pct")
-        if raw_p is not None:
-            rates.append(to_decimal(raw_p))
-    return median_decimal(rates) if rates else None
 
 
 def _parse_iso_opt(raw: Any) -> Optional[date]:
@@ -464,6 +455,7 @@ def _resolve_cycle_and_boundaries(
     )
     return {
         "active_name": active_meta["income_cycle"],
+        "active_meta": active_meta,
         "prior_full": prior_full,
         "excluded_incomplete_first": len(prior_all) > len(prior_full),
         "is_completed": is_completed,
@@ -710,7 +702,6 @@ def _scan_currency_state(
 ) -> Dict[str, Any]:
     """Single O(N) pass collecting income, spending, outlier counters, balances, and read-only obligations."""
     from .spending import _allocate_item_amounts
-    from .subscriptions import _evaluate_obligation_as_of
 
     pre_cycle_cutoff = cycle_start - ONE_DAY if cycle_start > date.min else date.min
     reg_allow_by_cyc: Dict[str, Decimal] = defaultdict(lambda: D_ZERO)
@@ -760,7 +751,7 @@ def _scan_currency_state(
             for ob in tx.obligations:
                 if ob.currency.upper() != ccy:
                     continue
-                _, rem, st, has_lim = _evaluate_obligation_as_of(ob, effective_as_of, dataset.as_of_date)
+                _, rem, st, has_lim = evaluate_obligation_as_of(ob, effective_as_of, dataset.as_of_date)
                 if has_lim:
                     ob_limitations.append(
                         f"Obligation {ob.obligation_id} ({ob.counterparty}, {ccy}) has undated write-off/forfeiture "
@@ -769,7 +760,7 @@ def _scan_currency_state(
                     )
                 otype = ob.obligation_type
                 if otype in HELD_FUNDS_OBLIGATION_TYPES and dt < cycle_start:
-                    _, pre_rem, pre_st, _ = _evaluate_obligation_as_of(ob, pre_cycle_cutoff, dataset.as_of_date)
+                    _, pre_rem, pre_st, _ = evaluate_obligation_as_of(ob, pre_cycle_cutoff, dataset.as_of_date)
                     if pre_st not in CLOSED_OBLIGATION_STATUSES and pre_rem > D_ZERO:
                         ob_held_pre += pre_rem
                 if otype in PAYABLE_OBLIGATION_TYPES and otype not in HELD_FUNDS_OBLIGATION_TYPES and ob.settlements:
@@ -991,7 +982,6 @@ def _build_currency_budget(
     ccy_prios = cat_prio_cfg.get(ccy) if isinstance(cat_prio_cfg.get(ccy), dict) else (cat_prio_cfg if isinstance(cat_prio_cfg, dict) and all(isinstance(v, int) for v in cat_prio_cfg.values()) else {})
     ccy_rem_w = (cfg.get("budget_remainder_weights") or {}).get(ccy) or {}
     ccy_limits = (cfg.get("budget_category_limits") or {}).get(ccy) or {}
-    exp_allow_cfg = cfg.get("expected_regular_allowance") or {}
 
     all_cats = set(state["all_cats_seen"]) | set(commit_info["ess_commit_by_cat"]) | set(commit_info["non_ess_commit_by_cat"]) | set(ccy_approved)
 
@@ -1012,10 +1002,11 @@ def _build_currency_budget(
     exp_reg_pending: Optional[Decimal] = None
     exp_allow_src = "not_needed_already_received"
     if actual_reg == D_ZERO:
+        cfg_exp_allow = _parse_expected_regular_allowance(cfg, ccy, effective_as_of)
         if cyc_ctx["is_completed"]:
             exp_reg_pending, exp_allow_src = D_ZERO, "completed_cycle_no_regular_allowance"
-        elif ccy in exp_allow_cfg and exp_allow_cfg[ccy] not in (None, ""):
-            exp_reg_pending, exp_allow_src = max(D_ZERO, q2(exp_allow_cfg[ccy])), "owner_configured_expected_allowance"
+        elif cfg_exp_allow is not None:
+            exp_reg_pending, exp_allow_src = cfg_exp_allow, "owner_configured_expected_allowance"
         elif prior_regs:
             exp_reg_pending, exp_allow_src = q2(median_decimal(prior_regs) or D_ZERO), f"median_of_{len(prior_regs)}_prior_regular_allowances"
         else:
@@ -1470,6 +1461,8 @@ def recommend_budgets(
     from .spending import _resolve_global_income_cycles, _slice_dataset_as_of
     from .subscriptions import analyze_subscriptions
 
+    if as_of_date is not None and (isinstance(as_of_date, datetime) or not isinstance(as_of_date, date)):
+        raise ValueError(f"as_of_date must be a datetime.date (not datetime), got {as_of_date!r}.")
     requested_as_of = as_of_date or dataset.as_of_date
     warnings: List[str] = []
     exceeds_cutoff = requested_as_of > dataset.as_of_date
@@ -1660,6 +1653,1562 @@ def recommend_budgets(
     return _envelope("target_cycle_not_found" if (target_cycle_clean is not None and not matched_any) else "ok", currencies_out, charts_out)
 
 
+_MAX_HORIZON_CYCLES = 120
+_MAX_FORECAST_DAYS = 3_660
+_CANCELLED_GOAL_STATUSES = frozenset({"cancelled", "canceled", "archived", "completed"})
+_DAILY_RATE_EVENT_SOURCES = ("feature2_daily_variable_rate", "confirmed_future_location", "explicit_scenario_country")
+_D_365 = Decimal("365")
+
+
+def _parse_strict_nonneg_money_map(raw: Optional[Dict[str, Any]], field_name: str) -> Dict[str, Decimal]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{field_name} must be a mapping of currency -> monetary amount.")
+    out: Dict[str, Decimal] = {}
+    for k, v in raw.items():
+        if isinstance(v, bool) or v is None or (isinstance(v, str) and not v.strip()):
+            raise ValueError(f"{field_name}[{k!r}] must be a non-negative monetary amount, got {v!r}.")
+        ccy = str(k).strip().upper()
+        if not ccy:
+            raise ValueError(f"{field_name} contains a blank currency key.")
+        amt = q2(v)
+        if amt < D_ZERO:
+            raise ValueError(f"{field_name}[{ccy}] cannot be negative, got {amt}.")
+        out[ccy] = amt
+    return out
+
+
+def _cfg_seq(cfg: Dict[str, Any], key: str) -> Sequence[Any]:
+    val = cfg.get(key)
+    return val if isinstance(val, (list, tuple)) else ()
+
+
+def _norm_ccy(val: Any) -> str:
+    return str(val or "").strip().upper()
+
+
+def _safe_opt_money(val: Any) -> Optional[Decimal]:
+    from .spending import _parse_optional_money
+
+    if isinstance(val, bool):
+        return None
+    try:
+        return _parse_optional_money(val)
+    except Exception:
+        return None
+
+
+def _safe_personal_amount(item: Dict[str, Any]) -> Optional[Decimal]:
+    from .spending import _resolve_personal_amount
+
+    if isinstance(item.get("personal_amount"), bool) or isinstance(item.get("amount"), bool):
+        return None
+    try:
+        return _resolve_personal_amount(item)
+    except Exception:
+        return None
+
+
+def _parse_expected_regular_allowance(cfg: Dict[str, Any], ccy: str, effective_as_of: date) -> Optional[Decimal]:
+    """Parse scalar or point-in-time dict `expected_regular_allowance[ccy]` safely (shared by Features 5 & 8)."""
+    exp_map = cfg.get("expected_regular_allowance")
+    if not isinstance(exp_map, dict):
+        return None
+    raw_ea = exp_map.get(ccy)
+    if raw_ea in (None, "") or isinstance(raw_ea, bool):
+        return None
+    if isinstance(raw_ea, dict):
+        ea_conf = _parse_iso_opt(raw_ea.get("confirmed_on") or raw_ea.get("effective_from"))
+        if ea_conf is not None and ea_conf > effective_as_of:
+            return None
+        amt_raw = raw_ea.get("amount")
+        if amt_raw in (None, "") or isinstance(amt_raw, bool):
+            return None
+        try:
+            return max(D_ZERO, q2(amt_raw))
+        except Exception:
+            return None
+    try:
+        return max(D_ZERO, q2(raw_ea))
+    except Exception:
+        return None
+
+
+def _parse_strict_pct(raw: Any, field_name: str, *, lo: Decimal, hi: Decimal) -> Decimal:
+    if isinstance(raw, bool) or raw is None or (isinstance(raw, str) and not raw.strip()):
+        raise ValueError(f"{field_name} must be a finite percentage, got {raw!r}.")
+    val = to_decimal(raw)
+    if val < lo or val > hi:
+        raise ValueError(f"{field_name} must be between {lo} and {hi}, got {val}.")
+    return val
+
+
+def _validate_forecast_inputs(
+    *,
+    horizon_cycles: int,
+    horizon_days: Optional[int],
+    delayed_income_days: int,
+    unexpected_expenditure: Optional[Dict[str, Any]],
+    unexpected_expenditure_date: Optional[date | str],
+    expected_income_override: Optional[Dict[str, Any]],
+    inflation_shock_pct: Optional[Decimal | str],
+    future_inflation_assumptions: Optional[Dict[str, Any]],
+    allowance_reduction_pct: Decimal | str,
+    travel_cost_increase_pct: Decimal | str,
+    essential_cost_increase_pct: Decimal | str,
+    consolidation_currency: Optional[str],
+    fx_transfer_fee_pct: Decimal | str,
+) -> Dict[str, Any]:
+    """Fail-closed validation of Feature 8 parameters (rejects booleans, negatives, NaN/Inf, extremes)."""
+    if isinstance(horizon_cycles, bool) or not isinstance(horizon_cycles, int) or not (1 <= horizon_cycles <= _MAX_HORIZON_CYCLES):
+        raise ValueError(f"horizon_cycles must be an integer between 1 and {_MAX_HORIZON_CYCLES}, got {horizon_cycles!r}.")
+    if horizon_days is not None and (isinstance(horizon_days, bool) or not isinstance(horizon_days, int) or not (1 <= horizon_days <= _MAX_FORECAST_DAYS)):
+        raise ValueError(f"horizon_days must be an integer between 1 and {_MAX_FORECAST_DAYS}, got {horizon_days!r}.")
+    if isinstance(delayed_income_days, bool) or not isinstance(delayed_income_days, int) or not (0 <= delayed_income_days <= _MAX_FORECAST_DAYS):
+        raise ValueError(f"delayed_income_days must be an integer between 0 and {_MAX_FORECAST_DAYS}, got {delayed_income_days!r}.")
+
+    shock_d: Optional[date] = None
+    if unexpected_expenditure_date is not None:
+        shock_d = (
+            unexpected_expenditure_date
+            if (isinstance(unexpected_expenditure_date, date) and not isinstance(unexpected_expenditure_date, datetime))
+            else (None if isinstance(unexpected_expenditure_date, datetime) else _parse_iso_opt(unexpected_expenditure_date))
+        )
+        if shock_d is None:
+            raise ValueError(f"Invalid unexpected_expenditure_date: {unexpected_expenditure_date!r}. Expected ISO YYYY-MM-DD.")
+
+    cons_ccy: Optional[str] = None
+    if consolidation_currency is not None and str(consolidation_currency).strip():
+        cc = str(consolidation_currency).strip().upper()
+        if not (cc.isascii() and cc.isalpha() and len(cc) >= 3):
+            raise ValueError(f"Invalid consolidation_currency {consolidation_currency!r}. Expected ISO code (e.g. 'MYR').")
+        cons_ccy = cc
+
+    owner_infl: Dict[str, Tuple[Decimal, Optional[frozenset[str]]]] = {}
+    if future_inflation_assumptions is not None:
+        if not isinstance(future_inflation_assumptions, dict):
+            raise ValueError("future_inflation_assumptions must be a mapping of currency -> annual % or {annual_pct, categories}.")
+        for k, v in future_inflation_assumptions.items():
+            cc = str(k).strip().upper()
+            if not cc:
+                raise ValueError("future_inflation_assumptions contains a blank currency key.")
+            if isinstance(v, dict):
+                rate = _parse_strict_pct(v.get("annual_pct"), f"future_inflation_assumptions[{cc}].annual_pct", lo=Decimal("-99.99"), hi=Decimal("1000"))
+                raw_cats = v.get("categories")
+                cats = frozenset(str(c).strip() for c in raw_cats if str(c).strip()) if isinstance(raw_cats, list) and raw_cats else None
+                owner_infl[cc] = (rate, cats)
+            else:
+                owner_infl[cc] = (_parse_strict_pct(v, f"future_inflation_assumptions[{cc}]", lo=Decimal("-99.99"), hi=Decimal("1000")), None)
+
+    return {
+        "shocks_map": _parse_strict_nonneg_money_map(unexpected_expenditure, "unexpected_expenditure"),
+        "shock_date": shock_d,
+        "inc_override_map": _parse_strict_nonneg_money_map(expected_income_override, "expected_income_override"),
+        "inflation_shock_pct": _parse_strict_pct(inflation_shock_pct, "inflation_shock_pct", lo=Decimal("-99.99"), hi=Decimal("1000")) if inflation_shock_pct is not None else None,
+        "owner_infl": owner_infl,
+        "allowance_reduction_pct": _parse_strict_pct(allowance_reduction_pct, "allowance_reduction_pct", lo=D_ZERO, hi=D_HUNDRED),
+        "travel_cost_increase_pct": _parse_strict_pct(travel_cost_increase_pct, "travel_cost_increase_pct", lo=Decimal("-100"), hi=Decimal("1000")),
+        "essential_cost_increase_pct": _parse_strict_pct(essential_cost_increase_pct, "essential_cost_increase_pct", lo=Decimal("-100"), hi=Decimal("1000")),
+        "consolidation_currency": cons_ccy,
+        "fx_transfer_fee_pct": _parse_strict_pct(fx_transfer_fee_pct, "fx_transfer_fee_pct", lo=D_ZERO, hi=Decimal("99.99")),
+    }
+
+
+def _empty_hist_slot() -> Dict[str, Any]:
+    return {
+        "entries": [],
+        "inflows_all": {k: D_ZERO for k in ("regular_allowance", "additional_income", "monetary_gifts", "reimbursements", "loans_received", "internal_transfers", "refunds", "held_funds_received")},
+        "reg_allow_by_cyc": defaultdict(lambda: D_ZERO),
+        "reg_allow_count_by_cyc": defaultdict(int),
+        "cyc_spend": defaultdict(lambda: D_ZERO),
+        "acct_bal_by_day": {},  # local_date -> {account_id: balance_after} (<= ~365 days instead of O(N) tuples!)
+        "first_tx_before": {},  # account_id -> balance_before on first canonical tx in work_ds
+        "held_obs": [],
+        "var_total_spend": D_ZERO,
+        "var_essential_spend": D_ZERO,
+        "var_cat_spend": defaultdict(lambda: D_ZERO),
+        "spending_tx_count": 0,
+        "country_spend": defaultdict(lambda: D_ZERO),
+        "latest_country": None,
+        "held_advances": D_ZERO,
+        "received_deposits": D_ZERO,
+        "deposits_paid_to_others": D_ZERO,
+        "receivables_non_deposit": D_ZERO,
+        "overdue_payables": [],
+        "dated_payables": [],
+        "undated_payables": [],
+        "overdue_receivables": [],
+        "dated_receivables": [],
+        "undated_receivables": [],
+        "ob_limitations": [],
+        "open_ob_ids": set(),
+        "closed_ob_ids": set(),
+    }
+
+
+def _scan_forecast_history(
+    work_ds: IntelligenceDataset,
+    *,
+    effective_as_of: date,
+    dataset_as_of: date,
+    target_ccy_filter: Optional[str],
+) -> Tuple[Dict[str, Dict[str, Any]], set[str]]:
+    """Single O(N) read-only scan across all currencies collecting inflows, obligations, spend shares, and backtest snapshots."""
+    essential_cats = work_ds.essential_categories()
+    by_ccy: Dict[str, Dict[str, Any]] = {}
+    seen_all_ccys: set[str] = set()
+
+    for e in work_ds.canonical_entries:
+        tx = e.tx
+        ccy = tx.currency.upper()
+        seen_all_ccys.add(ccy)
+        # Read-only point-in-time obligation evaluation BEFORE currency skip so cross-currency obligations are never lost
+        if tx.obligations:
+            for ob in tx.obligations:
+                ob_ccy = ob.currency.upper()
+                seen_all_ccys.add(ob_ccy)
+                if target_ccy_filter and ob_ccy != target_ccy_filter:
+                    continue
+                oslot = by_ccy.get(ob_ccy)
+                if oslot is None:
+                    oslot = _empty_hist_slot()
+                    by_ccy[ob_ccy] = oslot
+                if ob.obligation_type in HELD_FUNDS_OBLIGATION_TYPES:
+                    oslot["held_obs"].append((tx.local_date, ob))
+                _, rem, st, has_lim = evaluate_obligation_as_of(ob, effective_as_of, dataset_as_of)
+                if has_lim:
+                    oslot["ob_limitations"].append(
+                        f"Obligation {ob.obligation_id} ({ob.counterparty}, {ob_ccy}) has undated write-off/forfeiture "
+                        f"amounts; point-in-time state as of {effective_as_of.isoformat()} reflects dated settlements only "
+                        "(dated write-off tracking remains deferred to Feature 9)."
+                    )
+                if st in CLOSED_OBLIGATION_STATUSES or rem <= D_ZERO:
+                    oslot["closed_ob_ids"].add(ob.obligation_id)
+                    continue
+                oslot["open_ob_ids"].add(ob.obligation_id)
+                due_d = _parse_iso_opt(ob.due_date)
+                ob_rec = {"obligation_id": ob.obligation_id, "obligation_type": ob.obligation_type, "counterparty": ob.counterparty, "remaining_amount": rem, "due_date": due_d, "status": st}
+                if ob.obligation_type in HELD_FUNDS_OBLIGATION_TYPES:
+                    oslot["held_advances" if ob.obligation_type == "advance_held" else "received_deposits"] += rem
+                elif ob.obligation_type in PAYABLE_OBLIGATION_TYPES:
+                    bucket = "undated_payables" if due_d is None else ("overdue_payables" if due_d <= effective_as_of else "dated_payables")
+                    oslot[bucket].append(ob_rec)
+                elif ob.obligation_type in RECEIVABLE_OBLIGATION_TYPES:
+                    oslot["deposits_paid_to_others" if ob.obligation_type == "deposit_recoverable" else "receivables_non_deposit"] += rem
+                    bucket = "undated_receivables" if due_d is None else ("overdue_receivables" if due_d <= effective_as_of else "dated_receivables")
+                    oslot[bucket].append(ob_rec)
+
+        if target_ccy_filter and ccy != target_ccy_filter:
+            continue
+        s = by_ccy.get(ccy)
+        if s is None:
+            s = _empty_hist_slot()
+            by_ccy[ccy] = s
+        s["entries"].append(e)
+        aid = e.account.account_id
+        if aid not in s["first_tx_before"]:
+            s["first_tx_before"][aid] = tx.balance_before
+        day_map = s["acct_bal_by_day"].get(tx.local_date)
+        if day_map is None:
+            s["acct_bal_by_day"][tx.local_date] = {aid: tx.balance_after}
+        else:
+            day_map[aid] = tx.balance_after
+        tt = tx.transaction_type
+        if tx.country:
+            s["latest_country"] = tx.country
+
+        # Separated historical inflow accounting (all 8 buckets distinct; avoid per-row q2 on spending txs!)
+        inf = s["inflows_all"]
+        if tt == "income_regular_allowance":
+            amt = tx.verified_total
+            inf["regular_allowance"] += amt
+            cyc = tx.income_cycle.strip()
+            if cyc:
+                s["reg_allow_by_cyc"][cyc] += amt
+                s["reg_allow_count_by_cyc"][cyc] += 1
+        elif tt in ("income_additional_allowance", "income_salary"):
+            inf["additional_income"] += tx.verified_total
+        elif tt == "gift_monetary_received":
+            inf["monetary_gifts"] += tx.verified_total
+        elif tt in ("shared_payment_reimbursement", "loan_repayment_received", "deposit_returned"):
+            inf["reimbursements"] += tx.verified_total
+        elif tt == "loan_borrowed":
+            inf["loans_received"] += tx.verified_total
+        elif tt in TRANSFER_TRANSACTION_TYPES:
+            if tx.flow_direction == "incoming":
+                inf["internal_transfers"] += tx.verified_total
+        elif tt in REFUND_TRANSACTION_TYPES:
+            inf["refunds"] += tx.verified_total
+        elif tt in ("shared_payment_advance_received", "deposit_received"):
+            inf["held_funds_received"] += tx.verified_total
+        else:
+            eff = work_ds.spending_effect(e)
+            if eff.movement_class == "spending" and eff.personal_net_spend > D_ZERO:
+                pns = eff.personal_net_spend
+                s["spending_tx_count"] += 1
+                cyc = tx.income_cycle.strip()
+                if cyc:
+                    s["cyc_spend"][cyc] += pns
+                if tx.country:
+                    s["country_spend"][tx.country] += pns
+                if tt not in ("subscription_individual", "subscription_shared") and tx.primary_category != "Subscriptions":
+                    s["var_total_spend"] += pns
+                    s["var_cat_spend"][tx.primary_category] += pns
+                    if eff.is_essential or tx.primary_category in essential_cats:
+                        s["var_essential_spend"] += pns
+
+    # Normalize country keys once per currency (outside O(N) loop)
+    for s in by_ccy.values():
+        if s["latest_country"]:
+            s["latest_country"] = s["latest_country"].strip() or None
+        if s["country_spend"]:
+            norm_cs: Dict[str, Decimal] = defaultdict(lambda: D_ZERO)
+            for k, v in s["country_spend"].items():
+                ks = k.strip()
+                if ks:
+                    norm_cs[ks] += v
+            s["country_spend"] = norm_cs
+    return by_ccy, seen_all_ccys
+
+
+def _evaluate_active_goals(
+    goals_cfg: Sequence[Any],
+    *,
+    ccy: str,
+    effective_as_of: date,
+    infl_valid: Optional[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Decimal, Decimal]:
+    """Evaluate active non-cancelled savings goals strictly as of `effective_as_of` (+ Feature 4 repricing)."""
+    repricing_by_gid = {
+        str(gi["goal_id"]): gi
+        for gi in ((infl_valid or {}).get("goal_repricing_impacts") or ())
+        if str(gi.get("currency") or "").upper() == ccy
+    }
+    active: List[Dict[str, Any]] = []
+    tot_earm = tot_plan = D_ZERO
+    for idx_g, g in enumerate(goals_cfg):
+        if not isinstance(g, dict) or _norm_ccy(g.get("currency")) != ccy:
+            continue
+        done_d = _parse_iso_opt(g.get("cancelled_on") or g.get("canceled_on") or g.get("completed_on") or g.get("ended_on") or g.get("archived_on"))
+        if done_d is not None:
+            if done_d <= effective_as_of:
+                continue
+        elif str(g.get("status") or "active").strip().lower() in _CANCELLED_GOAL_STATUSES:
+            continue
+        created_d = _parse_iso_opt(g.get("confirmed_on") or g.get("created_on") or g.get("added_date"))
+        if created_d is not None and created_d > effective_as_of:
+            continue
+        hist = g.get("allocation_history")
+        if isinstance(hist, list):
+            alloc_g = D_ZERO
+            for item in hist:
+                if isinstance(item, dict) and item.get("amount") not in (None, ""):
+                    hd = _parse_iso_opt(item.get("date") or item.get("allocated_on"))
+                    if hd is not None and hd <= effective_as_of:
+                        try:
+                            alloc_g += q2(item["amount"])
+                        except Exception:
+                            pass
+            alloc_g = max(D_ZERO, q2(alloc_g))
+        else:
+            alloc_d = _parse_iso_opt(g.get("allocated_on"))
+            try:
+                alloc_g = D_ZERO if (alloc_d is not None and alloc_d > effective_as_of) else max(D_ZERO, q2(g.get("allocated_amount") or D_ZERO))
+            except Exception:
+                alloc_g = D_ZERO
+        try:
+            tgt_g = q2(g["target_amount"])
+        except Exception:
+            continue
+        if tgt_g <= D_ZERO:
+            continue
+        tot_earm += alloc_g
+        rem_g = max(D_ZERO, q2(tgt_g - alloc_g))
+        raw_plan = g.get("planned_cycle_contribution")
+        plan_g = D_ZERO
+        if raw_plan not in (None, "") and not isinstance(raw_plan, bool):
+            try:
+                plan_g = max(D_ZERO, q2(raw_plan))
+            except Exception:
+                plan_g = D_ZERO
+        plan_g = D_ZERO if (rem_g == D_ZERO and not bool(g.get("allow_overfunding", False))) else (min(plan_g, rem_g) if not bool(g.get("allow_exceed_remaining", False)) else plan_g)
+        tot_plan += plan_g
+        gid = str(g.get("goal_id") or normalize_key(g.get("name")) or f"goal_{idx_g + 1}").strip()
+        prio_raw = g.get("priority")
+        prio = int(prio_raw) if isinstance(prio_raw, int) and not isinstance(prio_raw, bool) and prio_raw >= 0 else 1
+        ri = repricing_by_gid.get(gid)
+        active.append({
+            "goal_id": gid, "name": str(g.get("name") or gid), "priority": prio,
+            "approved_target": tgt_g, "existing_allocation": alloc_g, "remaining_target": rem_g,
+            "planned_cycle_contribution": plan_g,
+            "repricing_scenario": {
+                "revised_target": ri.get("revised_target"), "price_difference": ri.get("price_difference"),
+                "cycles_needed_original": ri.get("cycles_needed_original"), "cycles_needed_revised": ri.get("cycles_needed_revised"),
+                "contribution_required_to_maintain_timeline": ri.get("contribution_required_to_maintain_timeline"),
+                "requires_owner_approval_to_update_target": True,
+            } if ri is not None else None,
+        })
+    active.sort(key=lambda x: (x["priority"], x["name"], x["goal_id"]))
+    return active, q2(tot_earm), q2(tot_plan)
+
+
+def _build_cycle_windows(
+    *,
+    cyc_ctx: Optional[Dict[str, Any]],
+    prior_full: Sequence[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    effective_as_of: date,
+    cycle_days: int,
+    horizon_cycles: int,
+    horizon_days: Optional[int],
+) -> Tuple[date, date, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Build dated forecast windows starting from the remaining portion of the active income cycle."""
+    first_fc = effective_as_of + ONE_DAY if effective_as_of < date.max else date.max
+    cap_end: Optional[date] = None
+    if horizon_days is not None:
+        max_add = (date.max - effective_as_of).days
+        cap_end = effective_as_of + timedelta(days=min(horizon_days, max_add))
+    windows: List[Dict[str, Any]] = []
+    future_cycles: List[Dict[str, Any]] = []
+    next_start = first_fc
+
+    if cyc_ctx is not None:
+        dctx: ForecastDateContext = cyc_ctx["date_ctx"]
+        if dctx.remaining_days > 0 and dctx.first_forecast_date is not None:
+            windows.append({
+                "cycle_index": 1, "label": f"{cyc_ctx['active_name']} (Remaining)",
+                "start_date": dctx.first_forecast_date, "end_date": dctx.forecast_end_date,
+                "is_current_cycle_remainder": True, "boundary_is_confirmed": cyc_ctx["boundary_is_confirmed"],
+                "boundary_status": cyc_ctx["boundary_status"],
+            })
+            next_start = dctx.forecast_end_date + ONE_DAY if dctx.forecast_end_date < date.max else date.max
+
+    future_cfg = sorted(
+        [
+            (s_d, e_d, str(item.get("income_cycle") or f"Cycle {s_d.isoformat()}"))
+            for item in _cfg_seq(cfg, "income_cycles")
+            if isinstance(item, dict)
+            and ((_parse_iso_opt(item.get("confirmed_on") or item.get("added_date")) or effective_as_of) <= effective_as_of)
+            for s_d, e_d in [(_parse_iso_opt(item.get("start_date")), _parse_iso_opt(item.get("end_date")))]
+            if s_d is not None and e_d is not None and e_d >= s_d and s_d >= next_start
+        ],
+        key=lambda x: x[0],
+    )
+    cfg_i = 0
+    next_idx = len(windows) + 1
+    k = 0
+    # When horizon_days is explicit, generate enough cycles to cover cap_end completely (never leave gaps!)
+    max_iters = (_MAX_FORECAST_DAYS + 1) if cap_end is not None else horizon_cycles
+    while k < max_iters:
+        if cap_end is not None and next_start > cap_end:
+            break
+        k += 1
+        while cfg_i < len(future_cfg) and future_cfg[cfg_i][0] < next_start:
+            cfg_i += 1
+        if cfg_i < len(future_cfg) and future_cfg[cfg_i][0] == next_start:
+            fs, fe, flbl = future_cfg[cfg_i]
+            cfg_i += 1
+            w = {"cycle_index": next_idx, "label": flbl, "start_date": fs, "end_date": fe, "is_current_cycle_remainder": False, "boundary_is_confirmed": True, "boundary_status": "owner_confirmed_cycle_config"}
+        else:
+            fs = next_start
+            fe = fs + timedelta(days=cycle_days - 1) if fs <= date.max - timedelta(days=cycle_days - 1) else date.max
+            w = {"cycle_index": next_idx, "label": f"Projected Cycle +{k}", "start_date": fs, "end_date": fe, "is_current_cycle_remainder": False, "boundary_is_confirmed": False, "boundary_status": "estimated_from_history" if prior_full else "estimated_default_30d"}
+        windows.append(w)
+        future_cycles.append(w)
+        next_idx += 1
+        if fe == date.max:
+            break
+        next_start = fe + ONE_DAY
+
+    if cap_end is not None:
+        windows = [dict(w, end_date=min(w["end_date"], cap_end)) for w in windows if w["start_date"] <= cap_end]
+        future_cycles = [w for w in windows if not w["is_current_cycle_remainder"]]
+        return first_fc, cap_end, windows, future_cycles
+    return first_fc, (windows[-1]["end_date"] if windows else first_fc), windows, future_cycles
+
+
+def _build_confirmed_location_map(
+    *,
+    cfg: Dict[str, Any],
+    future_location_schedule: Optional[Sequence[Dict[str, Any]]],
+    travel_patterns: Dict[str, Dict[str, Any]],
+    ccy: str,
+    first_forecast_date: date,
+    horizon_end_date: date,
+    effective_as_of: date,
+    scenario_country: Optional[str],
+    warnings: List[str],
+    single_currency: bool = True,
+) -> Tuple[Dict[date, Tuple[Decimal, str, str]], List[Dict[str, Any]]]:
+    """Map future dates to verified Feature 7 country daily rates ONLY for owner-confirmed locations or explicit scenario."""
+    day_rates: Dict[date, Tuple[Decimal, str, str]] = {}
+    applied: List[Dict[str, Any]] = []
+    pat_by_lo = {k.strip().lower(): (k, v) for k, v in travel_patterns.items()}
+    _unconfirmed_loc_statuses = frozenset({"unconfirmed", "tentative", "draft", "transit", "planned_unconfirmed"})
+    _cancelled_loc_statuses = frozenset({"cancelled", "canceled"})
+
+    def _lookup(ctry_raw: str, override_daily: Any = None) -> Tuple[Optional[Decimal], str, str]:
+        if override_daily not in (None, "") and not isinstance(override_daily, bool):
+            try:
+                ov = q2(override_daily)
+                if ov >= D_ZERO:
+                    return ov, "owner_confirmed_location_daily_override", ctry_raw
+            except Exception:
+                pass
+        hit = pat_by_lo.get(ctry_raw.strip().lower())
+        if hit is None:
+            return None, "no_verified_country_pattern", ctry_raw
+        canon_c, ccy_map = hit
+        c_pat = ccy_map.get(ccy) if isinstance(ccy_map, dict) else None
+        if not isinstance(c_pat, dict):
+            return None, f"no_{ccy}_pattern_for_{canon_c}", canon_c
+        ver_d, rel = c_pat.get("verified_daily_living_cost"), str(c_pat.get("pattern_reliability") or "")
+        if ver_d is not None and rel in ("verified_confirmed_stay", "partial_confirmed_stay_coverage"):
+            return q2(ver_d), f"feature7_{rel}", canon_c
+        return None, f"unverified_pattern_{rel or 'active_days_only'}", canon_c
+
+    def _fill(win_s: date, win_e: date, rate: Decimal, cname: str, src: str, confirmed: bool) -> None:
+        d_cur = win_s
+        while d_cur <= win_e:
+            day_rates[d_cur] = (rate, cname, src)
+            if d_cur == date.max:
+                break
+            d_cur += ONE_DAY
+        applied.append({"country": cname, "start_date": win_s.isoformat(), "end_date": win_e.isoformat(), "daily_rate": money_str(rate), "source": src, "is_confirmed": confirmed})
+
+    if scenario_country and scenario_country.strip():
+        rate, src, cname = _lookup(scenario_country.strip())
+        if rate is not None:
+            _fill(first_forecast_date, horizon_end_date, rate, cname, f"explicit_scenario_country:{cname}:{src}", False)
+        else:
+            warnings.append(f"Scenario country '{scenario_country}' has no verified {ccy} daily living cost pattern in Feature 7 ({src}); retained baseline daily rate.")
+        return day_rates, applied
+
+    caller_sched = future_location_schedule if isinstance(future_location_schedule, (list, tuple)) else ()
+    # Lowest-to-highest precedence so explicit caller `future_location_schedule` wins on overlapping dates
+    for src_list in (_cfg_seq(cfg, "travel_trips"), _cfg_seq(cfg, "future_locations"), caller_sched):
+        for item in src_list:
+            if not isinstance(item, dict):
+                continue
+            loc_st = str(item.get("status") or "").strip().lower()
+            if (
+                item.get("confirmed") is False
+                or loc_st in _unconfirmed_loc_statuses
+                or is_transit_status(item.get("status"))
+                or is_transit_status(item.get("trip_type"))
+                or is_transit_status(item.get("period_type"))
+            ):
+                continue
+            canc_d = _parse_iso_opt(item.get("cancelled_on") or item.get("canceled_on"))
+            if canc_d is not None:
+                if canc_d <= effective_as_of:
+                    continue
+            elif loc_st in _cancelled_loc_statuses:
+                continue
+            conf_d = _parse_iso_opt(item.get("confirmed_on") or item.get("added_date") or item.get("recorded_at"))
+            if conf_d is not None and conf_d > effective_as_of:
+                continue
+            item_ccy = str(item.get("currency") or "").strip().upper()
+            if item_ccy and item_ccy != ccy:
+                continue
+            ctry_s = str(item.get("country") or "").strip()
+            if not ctry_s or is_transit_country_label(ctry_s):
+                continue
+            s_d = _parse_iso_opt(item.get("start_date") or item.get("from"))
+            raw_end = item.get("end_date") if item.get("end_date") not in (None, "") else item.get("until")
+            if raw_end not in (None, ""):
+                e_d = _parse_iso_opt(raw_end)
+                if e_d is None:
+                    warnings.append(f"Ignored future location '{ctry_s or 'unknown'}' with invalid end_date {raw_end!r}.")
+                    continue
+            else:
+                e_d = horizon_end_date
+            if not ctry_s or s_d is None or e_d < s_d:
+                continue
+            win_s, win_e = max(first_forecast_date, s_d), min(horizon_end_date, e_d)
+            if win_e < win_s:
+                continue
+            raw_ov = item.get("daily_budget_override") if item.get("daily_budget_override") not in (None, "") else item.get("expected_daily_spend")
+            eff_ov: Any = None
+            if isinstance(raw_ov, dict):
+                eff_ov = next((v for k, v in raw_ov.items() if str(k).strip().upper() == ccy), None)
+            elif raw_ov not in (None, ""):
+                if item_ccy == ccy or single_currency:
+                    eff_ov = raw_ov
+                else:
+                    warnings.append(f"Ignored currency-ambiguous daily_budget_override for '{ctry_s}' in multi-currency forecast; specify 'currency' or a per-currency map.")
+            rate, src, cname = _lookup(ctry_s, eff_ov)
+            if rate is not None:
+                _fill(win_s, win_e, rate, cname, f"confirmed_future_location:{cname}:{src}", True)
+            else:
+                warnings.append(f"Confirmed future location {cname} ({win_s.isoformat()}..{win_e.isoformat()}) lacks a verified {ccy} daily pattern ({src}); baseline variable rate kept.")
+    return day_rates, applied
+
+
+def _resolve_regular_allowance(
+    *,
+    ccy: str,
+    prior_full_cycles: Sequence[Dict[str, Any]],
+    active_cycle_name: Optional[str],
+    reg_allow_by_cyc: Dict[str, Decimal],
+    reg_allow_count_by_cyc: Dict[str, int],
+    inc_override_map: Dict[str, Decimal],
+    cfg: Dict[str, Any],
+    effective_as_of: date,
+    ccy_entries: Sequence[TxEntry],
+    future_cycles: Sequence[Dict[str, Any]],
+    first_forecast_date: date,
+    horizon_end_date: date,
+) -> Dict[str, Any]:
+    """Resolve regular allowance events strictly from completed cycles or owner schedules/overrides."""
+    from .spending import _is_schedule_completed_as_of
+
+    multi_cycles = sum(1 for c in prior_full_cycles if reg_allow_count_by_cyc.get(c["income_cycle"], 0) > 1)
+    active_reg = q2(reg_allow_by_cyc.get(active_cycle_name or "", D_ZERO))
+    inc_events: List[CashFlowEvent] = []
+
+    cfg_inc_scheds = [
+        sc for sc in _cfg_seq(cfg, "income_schedules")
+        if isinstance(sc, dict) and _norm_ccy(sc.get("currency")) == ccy
+        and not _is_schedule_completed_as_of(sc, effective_as_of)
+    ]
+    if ccy not in inc_override_map and cfg_inc_scheds:
+        needed = {str(t) for sc in cfg_inc_scheds for t in (sc.get("posted_transaction_ids") or sc.get("transaction_ids") or ())}
+        tx_by_id = {e.tx.transaction_id: e for e in ccy_entries if e.tx.transaction_id in needed} if needed else {}
+        specs: List[ScheduleSpec] = []
+        posted: List[PostedScheduleTransaction] = []
+        for idx, sc in enumerate(cfg_inc_scheds):
+            conf_d = _parse_iso_opt(sc.get("confirmed_on") or sc.get("added_date"))
+            if conf_d is not None and conf_d > effective_as_of:
+                continue
+            rc, cad = parse_recur_config_dict(sc.get("recurrence") or sc)
+            if rc is None or sc.get("amount") in (None, ""):
+                continue
+            try:
+                amt = q2(sc["amount"])
+            except Exception:
+                continue
+            if amt <= D_ZERO:
+                continue
+            sid = str(sc.get("schedule_id") or f"inc:{ccy}:{idx + 1}").strip()
+            for tid in sc.get("posted_transaction_ids") or sc.get("transaction_ids") or ():
+                if str(tid) in tx_by_id:
+                    ent = tx_by_id[str(tid)]
+                    posted.append(PostedScheduleTransaction(sid, ent.tx.local_date, ent.tx.transaction_id, q2(ent.tx.verified_total)))
+            specs.append(ScheduleSpec(sid, str(sc.get("name") or "Regular Allowance"), ccy, amt, rc, cad or rc.frequency, bool(sc.get("exact_date", False)), DEFAULT_POSTED_LOOKBACK_DAYS, category="Income", source="owner_confirmed_income_schedule"))
+        if specs:
+            occs, _ = build_future_schedule_occurrences(specs, window_start=first_forecast_date, window_end=horizon_end_date, posted_by_schedule_id=index_posted_schedule_transactions(posted))
+            for o in occs:
+                inc_events.append(CashFlowEvent(o.occurrence_date, o.amount, ccy, "regular_allowance", o.schedule_name, "owner_confirmed_income_schedule", is_confirmed=True, schedule_id=o.schedule_id, category="Income"))
+            return {
+                "events": inc_events, "expected_per_cycle": q2(sum((s.amount for s in specs), D_ZERO)),
+                "income_known": True, "income_confirmed": True, "income_source": "owner_confirmed_income_schedule",
+                "allowance_change_detected": False, "previous_allowance_level": None,
+                "partial_current_cycle_allowance": False, "missing_current_cycle_allowance": False,
+                "active_cycle_regular_allowance_received": active_reg, "multi_allowance_cycles": multi_cycles,
+            }
+
+    prior_reg_vals = [q2(reg_allow_by_cyc[c["income_cycle"]]) for c in prior_full_cycles if reg_allow_by_cyc.get(c["income_cycle"], D_ZERO) > D_ZERO]
+    change_detected, prev_level = False, None
+    cfg_allow_val = _parse_expected_regular_allowance(cfg, ccy, effective_as_of)
+
+    if ccy in inc_override_map:
+        exp_amt, inc_known, inc_conf, inc_src = inc_override_map[ccy], True, True, "caller_override"
+    elif cfg_allow_val is not None:
+        exp_amt, inc_known, inc_conf, inc_src = cfg_allow_val, True, True, "owner_configured_expected_allowance"
+    elif prior_reg_vals:
+        exp_amt = q2(median_decimal(prior_reg_vals) or D_ZERO)
+        inc_known, inc_conf, inc_src = True, False, f"median_of_{len(prior_reg_vals)}_completed_regular_allowance_cycles"
+        if len(prior_reg_vals) >= 3:
+            tail, head_med = prior_reg_vals[-2:], q2(median_decimal(prior_reg_vals[:-2]) or D_ZERO)
+            tail_med = q2(median_decimal(tail) or D_ZERO)
+            if tail_med > D_ZERO and head_med > D_ZERO and abs(tail[1] - tail[0]) <= q2(tail_med * Decimal("0.05")) and abs(tail_med - head_med) > q2(head_med * Decimal("0.05")):
+                exp_amt, change_detected, prev_level = tail_med, True, head_med
+                inc_src = f"recent_allowance_level_change_from_{money_str(head_med)}_to_{money_str(tail_med)}"
+    else:
+        exp_amt, inc_known, inc_conf, inc_src = None, False, False, "unknown_no_verified_regular_allowance_history"
+
+    if exp_amt is not None and exp_amt > D_ZERO:
+        for w in future_cycles:
+            if first_forecast_date <= w["start_date"] <= horizon_end_date:
+                inc_events.append(CashFlowEvent(w["start_date"], exp_amt, ccy, "regular_allowance", f"Expected Regular Allowance ({w['label']})", inc_src, is_confirmed=inc_conf, category="Income"))
+
+    has_exp = exp_amt is not None and exp_amt > D_ZERO
+    return {
+        "events": inc_events, "expected_per_cycle": exp_amt, "income_known": inc_known, "income_confirmed": inc_conf,
+        "income_source": inc_src, "allowance_change_detected": change_detected, "previous_allowance_level": prev_level,
+        "partial_current_cycle_allowance": bool(has_exp and D_ZERO < active_reg < q2(exp_amt * Decimal("0.95"))),
+        "missing_current_cycle_allowance": bool(has_exp and active_cycle_name and active_reg == D_ZERO and bool(prior_reg_vals)),
+        "active_cycle_regular_allowance_received": active_reg, "multi_allowance_cycles": multi_cycles,
+    }
+
+
+def _is_irregular_date_posted(
+    target_d: date,
+    parsed_dates: Sequence[date],
+    posted_dates: Sequence[date],
+    exact_d: bool,
+    lb_d: int,
+) -> bool:
+    """Check early-pay lookback for an irregular confirmed schedule date clamped after any prior date."""
+    if not posted_dates:
+        return False
+    prev_floor = date.min
+    for d in parsed_dates:
+        if d < target_d:
+            prev_floor = (d + ONE_DAY) if d < date.max else date.max
+        else:
+            break
+    lb_td = timedelta(days=lb_d)
+    match_start = target_d if (exact_d or lb_d <= 0) else max(prev_floor, target_d - lb_td if target_d > date.min + lb_td else date.min)
+    return any(match_start <= pd <= target_d for pd in posted_dates)
+
+
+def _collect_commitment_events(
+    *,
+    ccy: str,
+    commitments_cfg: Sequence[Any],
+    effective_as_of: date,
+    first_forecast_date: date,
+    horizon_end_date: date,
+    tx_by_id: Dict[str, TxEntry],
+    schedules_by_id: Dict[str, ScheduleSpec],
+    sid_by_skey: Dict[str, str],
+    posted_by_sid: Dict[str, List[PostedScheduleTransaction]],
+    irreg_meta_by_sid: Dict[str, Tuple[List[date], List[date], bool, int]],
+    open_ob_ids: set[str],
+    closed_ob_ids: set[str],
+    essential_cats: frozenset[str],
+) -> Tuple[List[CashFlowEvent], List[CashFlowEvent], List[Tuple[str, date]], List[Dict[str, Any]], List[Dict[str, str]]]:
+    """Collect deduplicated owner-confirmed future commitments and explicitly dated reimbursements."""
+    from .spending import _is_schedule_completed_as_of
+
+    cm_events: List[CashFlowEvent] = []
+    reimb_events: List[CashFlowEvent] = []
+    confirmed_sched_dates: List[Tuple[str, date]] = []
+    unscheduled_reimbs: List[Dict[str, Any]] = []
+    skipped_cm: List[Dict[str, str]] = []
+    seen_cm_ids: set[str] = set()
+    seen_cm_fps: set[Tuple[str, date, str, Decimal]] = set()
+
+    for idx, cm in enumerate(commitments_cfg):
+        if not isinstance(cm, dict) or _norm_ccy(cm.get("currency")) != ccy or isinstance(cm.get("recurrence"), dict):
+            continue
+        conf_d = _parse_iso_opt(cm.get("confirmed_on") or cm.get("added_date"))
+        exp_d = _parse_iso_opt(cm.get("expected_date"))
+        if (conf_d is not None and conf_d > effective_as_of) or exp_d is None or not (first_forecast_date <= exp_d <= horizon_end_date):
+            continue
+        cm_name = str(cm.get("name") or "Commitment").strip() or "Commitment"
+        cm_id = str(cm.get("commitment_id") or "").strip() or None
+        paid_tid = str(cm.get("paid_transaction_id") or cm.get("transaction_id") or "").strip()
+        linked_ob = str(cm.get("obligation_id") or "").strip() or None
+        if _is_schedule_completed_as_of(cm, effective_as_of):
+            skipped_cm.append({"name": cm_name, "expected_date": exp_d.isoformat(), "reason": f"status_{str(cm.get('status') or 'completed').lower()}"})
+            continue
+        if paid_tid and paid_tid in tx_by_id:
+            skipped_cm.append({"name": cm_name, "expected_date": exp_d.isoformat(), "reason": f"already_paid_transaction_{paid_tid}"})
+            continue
+        if linked_ob and linked_ob in open_ob_ids:
+            skipped_cm.append({"name": cm_name, "expected_date": exp_d.isoformat(), "reason": f"already_tracked_obligation_{linked_ob}"})
+            continue
+        if linked_ob and linked_ob in closed_ob_ids:
+            skipped_cm.append({"name": cm_name, "expected_date": exp_d.isoformat(), "reason": f"already_settled_obligation_{linked_ob}"})
+            continue
+
+        raw_gross, pers_amt = _safe_opt_money(cm.get("amount")), _safe_personal_amount(cm)
+        reimb_amt = _safe_opt_money(cm.get("reimbursable_amount") or cm.get("friend_share")) or D_ZERO
+        if raw_gross is not None:
+            cash_out = raw_gross
+            reimb_amt = min(cash_out, max(D_ZERO, reimb_amt)) if cash_out > D_ZERO else D_ZERO
+            eff_pers = min(cash_out, max(D_ZERO, pers_amt)) if pers_amt is not None else max(D_ZERO, q2(cash_out - reimb_amt))
+            if reimb_amt == D_ZERO and eff_pers < cash_out:
+                reimb_amt = q2(cash_out - eff_pers)
+        elif pers_amt is not None:
+            cash_out = eff_pers = pers_amt
+            reimb_amt = D_ZERO
+        else:
+            continue
+        if cash_out <= D_ZERO:
+            continue
+
+        linked_sid = str(cm.get("schedule_id") or "").strip() or None
+        if linked_sid is None and cm.get("service_key"):
+            skey_c = normalize_key(cm.get("service_key"))
+            linked_sid = sid_by_skey.get(skey_c) or f"sub:{ccy}:{skey_c}"
+        if linked_sid and linked_sid in irreg_meta_by_sid:
+            if _is_irregular_date_posted(exp_d, *irreg_meta_by_sid[linked_sid]):
+                skipped_cm.append({"name": cm_name, "expected_date": exp_d.isoformat(), "reason": f"schedule_already_posted_{linked_sid}"})
+                continue
+        elif linked_sid and linked_sid in posted_by_sid:
+            sobj = schedules_by_id.get(linked_sid) or ScheduleSpec(linked_sid, cm_name, ccy, cash_out, exp_d, "one_time", False, DEFAULT_POSTED_LOOKBACK_DAYS)
+            if is_schedule_occurrence_posted(sobj, exp_d, posted_by_sid[linked_sid]):
+                skipped_cm.append({"name": cm_name, "expected_date": exp_d.isoformat(), "reason": f"schedule_already_posted_{linked_sid}"})
+                continue
+        fp = (ccy, exp_d, normalize_key(cm_name), cash_out)
+        if (cm_id and cm_id in seen_cm_ids) or fp in seen_cm_fps:
+            skipped_cm.append({"name": cm_name, "expected_date": exp_d.isoformat(), "reason": "duplicate_commitment"})
+            continue
+        if cm_id:
+            seen_cm_ids.add(cm_id)
+        seen_cm_fps.add(fp)
+        if linked_sid:
+            confirmed_sched_dates.append((linked_sid, exp_d))
+
+        cat = str(cm.get("category") or "Other").strip() or "Other"
+        is_ess = cat in essential_cats or cm.get("essential") is True
+        cls_name = "travel_expenditure" if (cat == "Travel" or bool(cm.get("trip_id"))) else ("essential_commitment" if is_ess else "planned_purchase")
+        cm_events.append(CashFlowEvent(exp_d, -cash_out, ccy, cls_name, cm_name, "owner_confirmed_future_commitment", is_confirmed=True, is_essential=is_ess, schedule_id=linked_sid, reference_id=cm_id or f"cm_{ccy.lower()}_{idx + 1}", category=cat, personal_amount=eff_pers))
+        if reimb_amt > D_ZERO:
+            r_date = _parse_iso_opt(cm.get("expected_reimbursement_date") or cm.get("reimbursement_due_date"))
+            if r_date is not None and first_forecast_date <= r_date <= horizon_end_date:
+                reimb_events.append(CashFlowEvent(r_date, reimb_amt, ccy, "expected_reimbursement", f"Expected Reimbursement ({cm_name})", "shared_commitment_reimbursement_date", is_confirmed=bool(cm.get("reimbursement_confirmed", False)), reference_id=cm_id))
+            elif r_date is None:
+                unscheduled_reimbs.append({"name": cm_name, "expected_purchase_date": exp_d.isoformat(), "gross_cash_outflow": money_str(cash_out), "personal_expenditure": money_str(eff_pers), "reimbursable_amount": money_str(reimb_amt), "note": "Reimbursement date unknown; full gross outflow applied on purchase date without inventing a repayment date."})
+    return cm_events, reimb_events, confirmed_sched_dates, unscheduled_reimbs, skipped_cm
+
+
+def _collect_additional_income_and_obligation_events(
+    *,
+    ccy: str,
+    cfg: Dict[str, Any],
+    hist_state: Dict[str, Any],
+    tx_by_id: Dict[str, TxEntry],
+    effective_as_of: date,
+    first_forecast_date: date,
+    horizon_end_date: date,
+) -> List[CashFlowEvent]:
+    """Collect confirmed additional income plus overdue/dated payables and dated receivables (excluding held funds)."""
+    from .spending import _is_schedule_completed_as_of
+
+    out: List[CashFlowEvent] = []
+    extra_incomes = (*_cfg_seq(cfg, "confirmed_additional_income"), *_cfg_seq(cfg, "future_income"))
+    for idx, fi in enumerate(extra_incomes):
+        if not isinstance(fi, dict) or _norm_ccy(fi.get("currency")) != ccy or _is_schedule_completed_as_of(fi, effective_as_of):
+            continue
+        conf_d = _parse_iso_opt(fi.get("confirmed_on") or fi.get("added_date"))
+        pid = str(fi.get("received_transaction_id") or fi.get("paid_transaction_id") or fi.get("transaction_id") or "").strip()
+        exp_d, amt = _parse_iso_opt(fi.get("expected_date") or fi.get("date")), _safe_opt_money(fi.get("amount"))
+        if (conf_d is not None and conf_d > effective_as_of) or (pid and pid in tx_by_id) or exp_d is None or amt is None or amt <= D_ZERO or not (first_forecast_date <= exp_d <= horizon_end_date):
+            continue
+        out.append(CashFlowEvent(exp_d, amt, ccy, "confirmed_additional_income", str(fi.get("name") or f"Confirmed Additional Income {idx + 1}"), "owner_confirmed_additional_income", is_confirmed=bool(fi.get("confirmed", True)), category="Income"))
+
+    confirmed_receipt_ids = {str(x).strip() for x in _cfg_seq(cfg, "confirmed_receipts") if str(x).strip()}
+    for ob in hist_state["overdue_payables"]:
+        out.append(CashFlowEvent(first_forecast_date, -ob["remaining_amount"], ccy, "overdue_payable_immediate", f"Overdue Payable — {ob['counterparty']} (due {ob['due_date'].isoformat()})", f"overdue_obligation:{ob['obligation_type']}", is_confirmed=True, is_essential=True, reference_id=ob["obligation_id"]))
+    for ob in hist_state["dated_payables"]:
+        if first_forecast_date <= ob["due_date"] <= horizon_end_date:
+            out.append(CashFlowEvent(ob["due_date"], -ob["remaining_amount"], ccy, "obligation_payable", f"Payable — {ob['counterparty']}", f"dated_obligation:{ob['obligation_type']}", is_confirmed=True, is_essential=True, reference_id=ob["obligation_id"]))
+    for ob in hist_state["dated_receivables"]:
+        if first_forecast_date <= ob["due_date"] <= horizon_end_date:
+            is_dep = ob["obligation_type"] == "deposit_recoverable"
+            out.append(CashFlowEvent(ob["due_date"], ob["remaining_amount"], ccy, "refundable_deposit_return" if is_dep else "expected_reimbursement", f"{'Deposit Return' if is_dep else 'Expected Receipt'} — {ob['counterparty']}", f"dated_obligation:{ob['obligation_type']}", is_confirmed=(ob["obligation_id"] in confirmed_receipt_ids), reference_id=ob["obligation_id"]))
+    return out
+
+
+def _collect_forecast_events_for_currency(
+    *,
+    ccy: str,
+    effective_as_of: date,
+    first_forecast_date: date,
+    horizon_end_date: date,
+    ccy_entries: Sequence[TxEntry],
+    subs_ccy_block: Dict[str, Any],
+    hist_state: Dict[str, Any],
+    cfg: Dict[str, Any],
+    essential_cats: frozenset[str],
+) -> Dict[str, Any]:
+    """Expand recurring schedules, subscriptions, irregular schedules, commitments, and obligations ONCE per currency."""
+    from .spending import _build_cadence_recur_config, _build_recurring_schedules_for_currency, _is_schedule_completed_as_of
+
+    commitments_cfg = list(_cfg_seq(cfg, "future_commitments"))
+    raw_configured = [
+        *_cfg_seq(cfg, "recurring_schedules"),
+        *(cm for cm in commitments_cfg if isinstance(cm, dict) and isinstance(cm.get("recurrence"), dict)),
+    ]
+    configured_schedules: List[Dict[str, Any]] = []
+    completed_cfg_keys: set[str] = set()
+    for sc in raw_configured:
+        if not isinstance(sc, dict):
+            continue
+        conf_d = _parse_iso_opt(sc.get("confirmed_on") or sc.get("added_date"))
+        if conf_d is not None and conf_d > effective_as_of:
+            continue
+        if _is_schedule_completed_as_of(sc, effective_as_of):
+            if _norm_ccy(sc.get("currency")) == ccy:
+                for fld in ("service_key", "subscription_id", "schedule_id", "name", "service"):
+                    nk = normalize_key(sc.get(fld))
+                    if nk:
+                        completed_cfg_keys.add(nk)
+            continue
+        # Validate positive amount & schedule rule before suppressing canonical subscriptions or expanding
+        g_chk, p_chk = _safe_opt_money(sc.get("amount")), _safe_personal_amount(sc)
+        raw_p_chk = _safe_opt_money(sc.get("personal_amount"))
+        if g_chk is not None and g_chk < D_ZERO and not (raw_p_chk is not None and raw_p_chk > D_ZERO):
+            continue
+        eff_chk = g_chk if (g_chk is not None and g_chk > D_ZERO) else p_chk
+        if eff_chk is None or eff_chk <= D_ZERO:
+            continue
+        has_recur = parse_recur_config_dict(sc.get("recurrence") or sc)[0] is not None
+        raw_ir_chk = sc.get("irregular_dates") or sc.get("confirmed_dates")
+        has_irreg = isinstance(raw_ir_chk, (list, tuple)) and any(_parse_iso_opt(x) is not None for x in raw_ir_chk)
+        if not (has_recur or has_irreg):
+            continue
+        configured_schedules.append(sc)
+
+    raw_subs = list(subs_ccy_block.get("subscriptions") or ())
+    proj_non_subs = [r for r in (subs_ccy_block.get("recurring_non_subscriptions") or ()) if r.get("project_in_forecast")]
+    essential_sub_keys = {normalize_key(sc.get("service_key") or sc.get("service") or sc.get("name")) for sc in _cfg_seq(cfg, "subscriptions") if isinstance(sc, dict) and sc.get("essential") is True}
+    essential_sched_ids = {
+        str(sc.get("schedule_id") or f"cfg:{ccy}:{idx + 1}").strip()
+        for idx, sc in enumerate(configured_schedules)
+        if _norm_ccy(sc.get("currency")) == ccy and sc.get("essential") is True
+    }
+    cfg_sched_keys = {
+        normalize_key(sc.get(fld))
+        for sc in configured_schedules if _norm_ccy(sc.get("currency")) == ccy
+        for fld in ("service_key", "subscription_id", "schedule_id", "name", "service") if normalize_key(sc.get(fld))
+    }
+    all_sub_cands = [
+        s for s in (raw_subs + proj_non_subs)
+        if normalize_key(s.get("service_key") or s.get("service")) not in cfg_sched_keys
+        and not (
+            s.get("detection_source") == "owner_confirmed_schedule"
+            and normalize_key(s.get("service_key") or s.get("service")) in completed_cfg_keys
+        )
+    ]
+
+    sub_cash_info: Dict[str, Tuple[Decimal, Decimal, str]] = {}
+    for s in all_sub_cands:
+        skey = str(s.get("service_key") or normalize_key(s.get("service")) or "").strip()
+        smode = str(s.get("shared_billing_role") or s.get("shared_mode") or "individual").strip().lower()
+        p_amt, g_amt = _safe_opt_money(s.get("personal_net_cost_per_cycle")), _safe_opt_money(s.get("latest_amount"))
+        eff_p = p_amt if p_amt is not None else (g_amt or D_ZERO)
+        eff_g = g_amt if g_amt is not None else eff_p
+        if skey:
+            sub_cash_info[skey] = (eff_p if smode == "owner_reimburses_payer" else max(eff_g, eff_p), eff_p, smode)
+
+    cfg_sched_cash_info: Dict[str, Tuple[Decimal, Decimal]] = {}
+    needed_ids: set[str] = set()
+    for sub in all_sub_cands:
+        needed_ids.update(str(t) for t in (sub.get("transaction_ids") or ()))
+    for idx, sc in enumerate(configured_schedules):
+        if _norm_ccy(sc.get("currency")) == ccy:
+            sid = str(sc.get("schedule_id") or f"cfg:{ccy}:{idx + 1}").strip()
+            g_a, p_a = _safe_opt_money(sc.get("amount")), _safe_personal_amount(sc)
+            eff_g = g_a if (g_a is not None and g_a > D_ZERO) else p_a
+            if eff_g is not None and eff_g > D_ZERO:
+                eff_p = min(eff_g, max(D_ZERO, p_a)) if p_a is not None else eff_g
+                cfg_sched_cash_info[sid] = (eff_g, eff_p)
+            needed_ids.update(str(t) for t in (sc.get("posted_transaction_ids") or sc.get("transaction_ids") or ()))
+    extra_inc_cfg = (*_cfg_seq(cfg, "confirmed_additional_income"), *_cfg_seq(cfg, "future_income"))
+    for item in (*commitments_cfg, *extra_inc_cfg):
+        if isinstance(item, dict) and _norm_ccy(item.get("currency")) == ccy:
+            pid = str(item.get("received_transaction_id") or item.get("paid_transaction_id") or item.get("transaction_id") or "").strip()
+            if pid:
+                needed_ids.add(pid)
+    tx_by_id = {e.tx.transaction_id: e for e in ccy_entries if e.tx.transaction_id in needed_ids} if needed_ids else {}
+
+    schedules, posted_by_sid, _, _ = _build_recurring_schedules_for_currency(ccy, all_sub_cands, tx_by_id, configured_schedules, effective_as_of)
+    existing_sids, existing_skeys = {s.schedule_id for s in schedules}, {s.service_key for s in schedules if s.service_key}
+    for s in all_sub_cands:
+        skey = str(s.get("service_key") or normalize_key(s.get("service")) or "").strip()
+        cadence_s = str(s.get("cadence") or "unknown").strip().lower()
+        if (
+            not skey or skey in existing_skeys or s.get("project_in_forecast") is False
+            or cadence_s in ("unknown", "irregular")
+            or str(s.get("status") or "").strip().lower() in ("missing_expected_renewal", "cancelled_confirmed", "ended_confirmed", "insufficient_evidence", "cadence_unverified")
+        ):
+            continue
+        cash_out, eff_p, smode = sub_cash_info.get(skey, (D_ZERO, D_ZERO, "individual"))
+        if not (cash_out > D_ZERO and eff_p == D_ZERO and smode != "owner_reimburses_payer"):
+            continue
+        rc, rkind = (None, "unverified")
+        if isinstance(s.get("recurrence_rule"), dict):
+            parsed_r, _ = parse_recur_config_dict(s["recurrence_rule"])
+            if parsed_r is not None:
+                rc, rkind = parsed_r, "confirmed_calendar_rule"
+        if rc is None:
+            charge_ds = sorted(
+                tx_by_id[str(t)].tx.local_date
+                for t in (s.get("transaction_ids") or ())
+                if str(t) in tx_by_id and tx_by_id[str(t)].tx.local_date <= effective_as_of
+            )
+            last_d = charge_ds[-1] if charge_ds else _parse_iso_opt(s.get("last_charge_date"))
+            nxt_d = _parse_iso_opt(s.get("expected_next_renewal_date"))
+            cad_days_v = int(s["cadence_days"]) if s.get("cadence_days") else None
+            rc, rkind = _build_cadence_recur_config(
+                cadence_s, charge_ds, cadence_days=cad_days_v,
+                observed_intervals=s.get("observed_intervals_days") or (), fallback_anchor=nxt_d or last_d,
+            )
+        if rc is not None:
+            schedules.append(ScheduleSpec(f"sub:{ccy}:{skey}", str(s.get("service") or skey), ccy, cash_out, rc, cadence_s, service_key=skey, rule_kind=rkind, category=s.get("category") or "Subscriptions", source="subscription"))
+    for idx, sc in enumerate(configured_schedules):
+        if _norm_ccy(sc.get("currency")) != ccy:
+            continue
+        sid = str(sc.get("schedule_id") or f"cfg:{ccy}:{idx + 1}").strip()
+        if sid in existing_sids:
+            continue
+        g_a, _ = cfg_sched_cash_info.get(sid, (D_ZERO, D_ZERO))
+        rc, cad = parse_recur_config_dict(sc.get("recurrence") or sc)
+        if g_a > D_ZERO and rc is not None:
+            try:
+                raw_lb = sc.get("lookback_days", DEFAULT_POSTED_LOOKBACK_DAYS)
+                lb_d = max(0, min(30, int(raw_lb))) if raw_lb is not None else DEFAULT_POSTED_LOOKBACK_DAYS
+            except (TypeError, ValueError):
+                lb_d = DEFAULT_POSTED_LOOKBACK_DAYS
+            skey_c = normalize_key(sc.get("service_key")) if sc.get("service_key") else None
+            schedules.append(ScheduleSpec(sid, str(sc.get("name") or sid), ccy, g_a, rc, str(sc.get("cadence") or cad or rc.frequency), bool(sc.get("exact_date", False)), lb_d, service_key=skey_c, category=sc.get("category") or "Other", source="configured_schedule"))
+
+    raw_occs, skipped_posted = build_future_schedule_occurrences(schedules, window_start=first_forecast_date, window_end=horizon_end_date, posted_by_schedule_id=posted_by_sid)
+
+    irregular_events: List[CashFlowEvent] = []
+    irreg_meta_by_sid: Dict[str, Tuple[List[date], List[date], bool, int]] = {}
+    skipped_posted = list(skipped_posted)
+    for idx, sc in enumerate(configured_schedules):
+        if _norm_ccy(sc.get("currency")) != ccy or isinstance(sc.get("recurrence"), dict):
+            continue
+        raw_irreg = sc.get("irregular_dates") or sc.get("confirmed_dates")
+        if not isinstance(raw_irreg, (list, tuple)) or not raw_irreg:
+            continue
+        gross_a, pers_a = _safe_opt_money(sc.get("amount")), _safe_personal_amount(sc)
+        cash_a = gross_a if (gross_a is not None and gross_a > D_ZERO) else pers_a
+        if cash_a is None or cash_a <= D_ZERO:
+            continue
+        sid = str(sc.get("schedule_id") or f"irreg:{ccy}:{idx + 1}").strip()
+        try:
+            raw_lb = sc.get("lookback_days", DEFAULT_POSTED_LOOKBACK_DAYS)
+            lb_d = max(0, min(30, int(raw_lb))) if raw_lb is not None else DEFAULT_POSTED_LOOKBACK_DAYS
+        except (TypeError, ValueError):
+            lb_d = DEFAULT_POSTED_LOOKBACK_DAYS
+        posted_dates = [tx_by_id[str(t)].tx.local_date for t in (sc.get("posted_transaction_ids") or sc.get("transaction_ids") or ()) if str(t) in tx_by_id]
+        cat = str(sc.get("category") or "Other").strip()
+        is_ess = cat in essential_cats or sc.get("essential") is True
+        exact_d = bool(sc.get("exact_date", False))
+        sname = str(sc.get("name") or sid)
+        parsed_dates = sorted({dt_v for raw_d in raw_irreg for dt_v in [_parse_iso_opt(raw_d)] if dt_v is not None})
+        irreg_meta_by_sid[sid] = (parsed_dates, posted_dates, exact_d, lb_d)
+        for dt_v in parsed_dates:
+            if not (first_forecast_date <= dt_v <= horizon_end_date):
+                continue
+            if _is_irregular_date_posted(dt_v, parsed_dates, posted_dates, exact_d, lb_d):
+                skipped_posted.append({"schedule_id": sid, "service": sname, "occurrence_date": dt_v.isoformat(), "reason": "already_posted_within_lookback"})
+                continue
+            eff_pers_a = min(cash_a, max(D_ZERO, pers_a)) if pers_a is not None else cash_a
+            irregular_events.append(CashFlowEvent(dt_v, -cash_a, ccy, "irregular_confirmed_schedule", sname, "owner_confirmed_irregular_schedule", is_confirmed=True, is_essential=is_ess, schedule_id=sid, category=cat, personal_amount=eff_pers_a))
+
+    cm_events, reimb_events, confirmed_sched_dates, unscheduled_reimbs, skipped_cm = _collect_commitment_events(
+        ccy=ccy, commitments_cfg=commitments_cfg, effective_as_of=effective_as_of,
+        first_forecast_date=first_forecast_date, horizon_end_date=horizon_end_date,
+        tx_by_id=tx_by_id, schedules_by_id={s.schedule_id: s for s in schedules},
+        sid_by_skey={s.service_key: s.schedule_id for s in schedules if s.service_key},
+        posted_by_sid=posted_by_sid, irreg_meta_by_sid=irreg_meta_by_sid,
+        open_ob_ids=hist_state["open_ob_ids"], closed_ob_ids=hist_state["closed_ob_ids"],
+        essential_cats=essential_cats,
+    )
+
+    rec_events, suppressed_rec, shared_sub_notes = [], [], []
+    seen_shared_notes: set[str] = set()
+    kept_irregular: List[CashFlowEvent] = []
+    for iev in irregular_events:
+        if iev.schedule_id and any(sid == iev.schedule_id and abs((cm_d - iev.event_date).days) <= DEFAULT_POSTED_LOOKBACK_DAYS for sid, cm_d in confirmed_sched_dates):
+            suppressed_rec.append({"schedule_id": iev.schedule_id, "service": iev.name, "occurrence_date": iev.event_date.isoformat(), "reason": "superseded_by_owner_confirmed_commitment"})
+            continue
+        kept_irregular.append(iev)
+    for occ in raw_occs:
+        if any(sid == occ.schedule_id and abs((cm_d - occ.occurrence_date).days) <= DEFAULT_POSTED_LOOKBACK_DAYS for sid, cm_d in confirmed_sched_dates):
+            suppressed_rec.append({"schedule_id": occ.schedule_id, "service": occ.schedule_name, "occurrence_date": occ.occurrence_date.isoformat(), "reason": "superseded_by_owner_confirmed_commitment"})
+            continue
+        cash_amt = pers_amt = occ.amount
+        if occ.source == "subscription" and occ.service_key and occ.service_key in sub_cash_info:
+            cash_amt, pers_amt, smode = sub_cash_info[occ.service_key]
+            if cash_amt > pers_amt and occ.service_key not in seen_shared_notes:
+                seen_shared_notes.add(occ.service_key)
+                shared_sub_notes.append(f"Shared subscription '{occ.schedule_name}' ({smode}): projected cash outflow uses gross debit {money_str(cash_amt)} {ccy} (personal net {money_str(pers_amt)} {ccy}); unscheduled friend reimbursements are not invented.")
+        elif occ.source == "configured_schedule" and occ.schedule_id in cfg_sched_cash_info:
+            cash_amt, pers_amt = cfg_sched_cash_info[occ.schedule_id]
+        cat = (occ.category or "Subscriptions").strip() or "Subscriptions"
+        is_ess = cat in essential_cats or occ.schedule_id in essential_sched_ids or (occ.service_key is not None and normalize_key(occ.service_key) in essential_sub_keys)
+        cls_name = "subscription" if occ.source == "subscription" else ("essential_commitment" if is_ess else "recurring_commitment")
+        rec_events.append(CashFlowEvent(occ.occurrence_date, -cash_amt, ccy, cls_name, occ.schedule_name, f"{occ.source}:{occ.rule_kind}", is_confirmed=(occ.source == "configured_schedule"), is_essential=is_ess, schedule_id=occ.schedule_id, category=cat, personal_amount=pers_amt))
+
+    inc_ob_events = _collect_additional_income_and_obligation_events(
+        ccy=ccy, cfg=cfg, hist_state=hist_state, tx_by_id=tx_by_id,
+        effective_as_of=effective_as_of, first_forecast_date=first_forecast_date, horizon_end_date=horizon_end_date,
+    )
+    return {"events": rec_events + kept_irregular + cm_events + reimb_events + inc_ob_events, "skipped_posted": skipped_posted, "skipped_commitments": skipped_cm, "suppressed_recurring": suppressed_rec, "unscheduled_reimbursements": unscheduled_reimbs, "shared_sub_notes": shared_sub_notes}
+
+
+def _allocate_advisory_savings(
+    *,
+    ccy: str,
+    proj_pre: CashFlowProjectionResult,
+    cycle_windows: Sequence[Dict[str, Any]],
+    active_goals: Sequence[Dict[str, Any]],
+) -> Tuple[List[CashFlowEvent], Dict[str, Decimal], Dict[str, Decimal], Dict[str, Decimal], Decimal]:
+    """O(D) priority-bounded advisory savings allocation that never causes a shortfall or double-counts capacity."""
+    rem_map = {g["goal_id"]: g["remaining_target"] for g in active_goals}
+    add_map = {g["goal_id"]: D_ZERO for g in active_goals}
+    def_map = {g["goal_id"]: D_ZERO for g in active_goals}
+    pts = proj_pre.data_points
+    if not pts:
+        return [], rem_map, add_map, def_map, D_ZERO
+
+    n = len(pts)
+    suf_min = [D_ZERO] * n
+    cur = min(pts[-1].ending_balance, pts[-1].intraday_low_balance)
+    suf_min[-1] = cur
+    for i in range(n - 2, -1, -1):
+        v = min(pts[i].ending_balance, pts[i].intraday_low_balance)
+        if v < cur:
+            cur = v
+        suf_min[i] = cur
+    idx_by_date = {pt.point_date: i for i, pt in enumerate(pts)}
+
+    sav_events: List[CashFlowEvent] = []
+    cum_sav = cum_cap_claimed = D_ZERO
+    for w in cycle_windows:
+        e_idx = idx_by_date.get(w["end_date"])
+        if e_idx is None:
+            continue
+        safe_floor = suf_min[e_idx]
+        inc_cap = max(D_ZERO, q2(safe_floor - cum_cap_claimed))
+        cum_cap_claimed = q2(cum_cap_claimed + inc_cap)
+        safe_cap = max(D_ZERO, q2(safe_floor - cum_sav))
+        reqs = [BudgetAllocationRequest(g["goal_id"], g["priority"], min(g["planned_cycle_contribution"], rem_map[g["goal_id"]])) for g in active_goals if rem_map[g["goal_id"]] > D_ZERO and g["planned_cycle_contribution"] > D_ZERO]
+        if not reqs:
+            continue
+        ares = compute_priority_budget_allocations(reqs, safe_cap)
+        for it in ares.items:
+            if it.total_allocated > D_ZERO:
+                rem_map[it.item_id] = max(D_ZERO, q2(rem_map[it.item_id] - it.total_allocated))
+                add_map[it.item_id] = q2(add_map[it.item_id] + it.total_allocated)
+                cum_sav = q2(cum_sav + it.total_allocated)
+                sav_events.append(CashFlowEvent(w["end_date"], -it.total_allocated, ccy, "savings_contribution", f"Advisory Savings Allocation ({it.item_id})", "advisory_priority_savings_allocation", is_confirmed=False, reference_id=it.item_id))
+            if it.unfunded_shortfall > D_ZERO:
+                def_map[it.item_id] = q2(def_map[it.item_id] + it.unfunded_shortfall)
+    return sav_events, rem_map, add_map, def_map, cum_cap_claimed
+
+
+def _simulate_cashflow_scenario(
+    *,
+    scenario_name: str,
+    ccy: str,
+    as_of: date,
+    starting_unallocated: Decimal,
+    starting_earmarked_savings: Decimal,
+    cycle_windows: Sequence[Dict[str, Any]],
+    first_forecast_date: date,
+    horizon_end_date: date,
+    base_events: Sequence[CashFlowEvent],
+    daily_var_rate: Decimal,
+    scenario_ratio: Decimal,
+    essential_var_share: Decimal,
+    location_day_rates: Dict[date, Tuple[Decimal, str, str]],
+    spending_history_status: str,
+    active_goals: Sequence[Dict[str, Any]],
+    delay_allowance_days: int = 0,
+    allowance_scale: Decimal = _D_ONE,
+    drop_all_future_income: bool = False,
+    drop_uncertain_receipts: bool = False,
+    shock_amount: Decimal = D_ZERO,
+    shock_date: Optional[date] = None,
+    travel_scale: Decimal = _D_ONE,
+    essential_scale: Decimal = _D_ONE,
+    annual_inflation_rate: Decimal = D_ZERO,
+    inflation_var_share: Decimal = _D_ONE,
+    allocate_savings: bool = True,
+    post_horizon_daily_burn: Decimal = D_ZERO,
+    cycle_days_nominal: int = 30,
+    detailed: bool = True,
+) -> Dict[str, Any]:
+    """Single shared event-driven dated simulation engine for ALL primary and what-if scenarios."""
+    transformed: List[CashFlowEvent] = []
+    delayed_beyond: List[Dict[str, Any]] = []
+    dropped_unc = D_ZERO
+
+    for ev in base_events:
+        amt, ev_d, cls = ev.amount, ev.event_date, ev.classification
+        if cls in ("regular_allowance", "confirmed_additional_income"):
+            if drop_all_future_income:
+                continue
+            if cls == "regular_allowance":
+                if allowance_scale != _D_ONE:
+                    amt = q2(amt * allowance_scale)
+                if delay_allowance_days > 0:
+                    shifted = ev_d + timedelta(days=delay_allowance_days)
+                    if shifted > horizon_end_date:
+                        delayed_beyond.append({"name": ev.name, "original_date": ev_d.isoformat(), "projected_arrival_date": shifted.isoformat(), "amount": money_str(amt)})
+                        continue
+                    ev_d = shifted
+                if amt <= D_ZERO:
+                    continue
+        elif cls in ("expected_reimbursement", "refundable_deposit_return") and amt > D_ZERO:
+            if drop_uncertain_receipts and not ev.is_confirmed:
+                dropped_unc += amt
+                continue
+        elif amt < D_ZERO:
+            if cls == "travel_expenditure" and travel_scale != _D_ONE:
+                amt = -q2((-amt) * travel_scale)
+            elif ev.is_essential and cls not in ("overdue_payable_immediate", "obligation_payable") and essential_scale != _D_ONE:
+                amt = -q2((-amt) * essential_scale)
+        transformed.append(
+            ev if (ev_d == ev.event_date and amt == ev.amount) else CashFlowEvent(ev_d, amt, ev.currency, ev.classification, ev.name, ev.source, ev.is_confirmed, ev.is_essential, ev.schedule_id, ev.reference_id, ev.category, ev.personal_amount)
+        )
+
+    shock_in_window = shock_date is not None and first_forecast_date <= shock_date <= horizon_end_date
+    eff_shock_d = shock_date if shock_in_window else first_forecast_date
+    if shock_amount > D_ZERO:
+        shock_src = (
+            "explicit_shock_date" if shock_in_window
+            else ("clamped_to_first_forecast_day_outside_horizon" if shock_date is not None else "disclosed_default_first_forecast_day")
+        )
+        transformed.append(CashFlowEvent(eff_shock_d, -shock_amount, ccy, "unexpected_expenditure", "Unexpected Expenditure Scenario", shock_src, is_confirmed=False))
+
+    ess_var_mult = _D_ONE + (essential_scale - _D_ONE) * essential_var_share
+    eff_annual_infl = annual_inflation_rate * inflation_var_share
+    has_infl = eff_annual_infl != D_ZERO
+
+    def _daily_var(d: date) -> Tuple[Decimal, str, str]:
+        loc = location_day_rates.get(d)
+        if loc is not None:
+            rate, cls, src = (loc[0] * scenario_ratio * travel_scale).quantize(_D_Q4, rounding=ROUND_HALF_UP), "travel_expenditure", loc[2]
+        else:
+            rate, cls, src = (daily_var_rate * ess_var_mult).quantize(_D_Q4, rounding=ROUND_HALF_UP), "variable_spending", "feature2_daily_variable_rate"
+        if has_infl and rate > D_ZERO:
+            infl_mult = max(D_ZERO, _D_ONE + (eff_annual_infl * Decimal(max(0, (d - as_of).days))) / _D_365)
+            rate = (rate * infl_mult).quantize(_D_Q4, rounding=ROUND_HALF_UP)
+            src = f"{src}+inflation"
+        return rate, cls, src
+
+    proj_pre = project_dated_cashflow(starting_balance=starting_unallocated, start_date=first_forecast_date, end_date=horizon_end_date, events=transformed, daily_variable_by_day=_daily_var, currency=ccy, record_variable_events=detailed)
+    sav_events, goal_rem, goal_add, goal_def, tot_sav_cap = (
+        _allocate_advisory_savings(ccy=ccy, proj_pre=proj_pre, cycle_windows=cycle_windows, active_goals=active_goals)
+        if allocate_savings else ([], {g["goal_id"]: g["remaining_target"] for g in active_goals}, {g["goal_id"]: D_ZERO for g in active_goals}, {g["goal_id"]: D_ZERO for g in active_goals}, D_ZERO)
+    )
+    proj = project_dated_cashflow(starting_balance=starting_unallocated, start_date=first_forecast_date, end_date=horizon_end_date, events=[*transformed, *sav_events], daily_variable_by_day=_daily_var, currency=ccy, record_variable_events=detailed) if sav_events else proj_pre
+
+    first_sf = as_of if starting_unallocated < D_ZERO else proj.first_shortfall_date
+    first_intra_sf = as_of if starting_unallocated < D_ZERO else proj.first_intraday_shortfall_date
+    max_sf = max(abs(starting_unallocated) if starting_unallocated < D_ZERO else D_ZERO, proj.max_shortfall)
+    max_intra_sf = max(abs(starting_unallocated) if starting_unallocated < D_ZERO else D_ZERO, proj.max_intraday_shortfall)
+    low_eod_bal, low_eod_d = (starting_unallocated, as_of) if starting_unallocated <= proj.lowest_end_of_day.balance else (proj.lowest_end_of_day.balance, proj.lowest_end_of_day.low_date)
+    low_intra_bal, low_intra_d = (starting_unallocated, as_of) if starting_unallocated <= proj.lowest_intraday.balance else (proj.lowest_intraday.balance, proj.lowest_intraday.low_date)
+    same_day_risks = [pt.point_date.isoformat() for pt in proj.data_points if pt.intraday_low_balance < D_ZERO and pt.ending_balance >= D_ZERO]
+    days_until_sf = (first_sf - as_of).days if first_sf is not None else None
+    total_sav_added = q2(sum(goal_add.values(), D_ZERO))
+    final_earmarked = q2(starting_earmarked_savings + total_sav_added)
+    final_spendable = q2(proj.ending_balance + final_earmarked)
+    horizon_days_actual = (horizon_end_date - as_of).days
+
+    runway_days: Optional[int] = None
+    runway_basis = "see_no_additional_income_scenario"
+    if drop_all_future_income:
+        if starting_unallocated <= D_ZERO:
+            runway_days, runway_basis = 0, "already_at_or_below_zero"
+        elif first_sf is not None:
+            runway_days, runway_basis = max(0, (first_sf - as_of).days - 1), "exact_dated_cashflow_shortfall"
+        elif post_horizon_daily_burn > D_ZERO:
+            extra_d = int((proj.ending_balance / post_horizon_daily_burn).to_integral_value(rounding=ROUND_FLOOR))
+            runway_days, runway_basis = horizon_days_actual + max(0, extra_d), "dated_horizon_plus_floored_burn_rate"
+        else:
+            runway_basis = "verified_zero_expenditure_no_burn" if spending_history_status == "verified_zero_spending" else "insufficient_spending_history"
+
+    if starting_unallocated < D_ZERO:
+        runway_with_inc, sf_status = "0 days (unallocated liquidity already in deficit)", "already_in_deficit"
+    elif first_sf is not None:
+        runway_with_inc, sf_status = f"{days_until_sf} days until first projected shortfall ({first_sf.isoformat()})", "shortfall_projected_within_horizon"
+    elif same_day_risks:
+        runway_with_inc, sf_status = f"no_end_of_day_shortfall_within_{horizon_days_actual}d_horizon (intraday ordering risk on {same_day_risks[0]})", "intraday_ordering_risk_within_horizon"
+    else:
+        runway_with_inc, sf_status = f"no_shortfall_within_{horizon_days_actual}d_horizon", "no_shortfall_within_horizon"
+
+    # Fast summary-only path for what-if / auxiliary runway scenarios (skips discarded daily/cycle serialization!)
+    if not detailed:
+        return {
+            "scenario": scenario_name,
+            "final_projected_balance": money_str(proj.ending_balance),
+            "final_projected_spendable_cash": money_str(final_spendable),
+            "lowest_projected_balance": money_str(low_eod_bal),
+            "lowest_projected_balance_date": low_eod_d.isoformat(),
+            "shortfall_status": sf_status,
+            "shortfall_date": first_sf.isoformat() if first_sf is not None else None,
+            "days_until_first_shortfall": days_until_sf,
+            "max_shortfall_amount": money_str(max_sf),
+            "runway_days_without_new_income": runway_days,
+            "runway_cycles_without_new_income": str((Decimal(runway_days) / Decimal(max(1, cycle_days_nominal))).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)) if runway_days is not None else None,
+            "runway_basis": runway_basis,
+            "income_delayed_beyond_horizon": delayed_beyond,
+            "uncertain_receipts_excluded_total": money_str(q2(dropped_unc)),
+        }
+
+    shortfall_contributors: List[Dict[str, Any]] = []
+    if first_sf is not None and first_sf > as_of:
+        c_by_k: Dict[Tuple[str, str, str], Decimal] = defaultdict(lambda: D_ZERO)
+        for pt in proj.data_points:
+            if pt.point_date > first_sf:
+                break
+            for ev in pt.events:
+                if ev.amount < D_ZERO:
+                    c_by_k[(ev.classification, ev.name, f"through_{first_sf.isoformat()}" if ev.source.startswith(_DAILY_RATE_EVENT_SOURCES) else ev.event_date.isoformat())] += -ev.amount
+        shortfall_contributors = [{"classification": k[0], "name": k[1], "date": k[2], "amount": money_str(q2(v))} for k, v in sorted(c_by_k.items(), key=lambda kv: (-kv[1], kv[0][2], kv[0][1]))[:25]]
+
+    points_out: List[Dict[str, Any]] = [{
+        "cycle_index": 0, "label": "Starting Position", "start_date": as_of.isoformat(), "date": as_of.isoformat(),
+        "data_kind": "actual_starting_balance", "boundary_is_confirmed": True,
+        "starting_balance": money_str(starting_unallocated), "expected_income": "0.00", "expected_spending": "0.00",
+        "scheduled_obligation_outflows": "0.00", "scheduled_obligation_inflows": "0.00", "known_commitments": "0.00",
+        "unexpected_shock": "0.00", "planned_savings_contribution": "0.00",
+        "ending_balance": money_str(starting_unallocated), "projected_spendable_cash": money_str(q2(starting_unallocated + starting_earmarked_savings)),
+        "projected_earmarked_savings": money_str(starting_earmarked_savings), "lowest_balance_in_cycle": money_str(starting_unallocated),
+        "lowest_balance_date": as_of.isoformat(), "intra_cycle_delayed_income_trough": money_str(starting_unallocated),
+        "shortfall": "0.00" if starting_unallocated >= D_ZERO else money_str(abs(starting_unallocated)),
+    }]
+    tracking_periods: List[TrackingBudgetPeriod] = []
+    tot_in_all = tot_out_ex_sav = D_ZERO
+    running_earm = starting_earmarked_savings
+    pt_i, n_pts = 0, len(proj.data_points)
+    for w in cycle_windows:
+        while pt_i < n_pts and proj.data_points[pt_i].point_date < w["start_date"]:
+            pt_i += 1
+        c_pts = []
+        while pt_i < n_pts and proj.data_points[pt_i].point_date <= w["end_date"]:
+            c_pts.append(proj.data_points[pt_i])
+            pt_i += 1
+        if not c_pts:
+            continue
+        c_low_pt = min(c_pts, key=lambda p: p.ending_balance)
+        c_intra_low = min(p.intraday_low_balance for p in c_pts)
+        c_inc = c_sp = c_ob_out = c_ob_in = c_cm = c_sh = c_sav = D_ZERO
+        for pt in c_pts:
+            for ev in pt.events:
+                a, cl = ev.amount, ev.classification
+                if cl in ("regular_allowance", "confirmed_additional_income"):
+                    c_inc += a
+                elif cl in ("expected_reimbursement", "refundable_deposit_return"):
+                    c_ob_in += a
+                elif cl in ("overdue_payable_immediate", "obligation_payable"):
+                    c_ob_out += -a
+                elif cl in ("planned_purchase", "essential_commitment", "travel_expenditure", "irregular_confirmed_schedule") and not ev.source.startswith(_DAILY_RATE_EVENT_SOURCES):
+                    c_cm += -a
+                elif cl == "unexpected_expenditure":
+                    c_sh += -a
+                elif cl == "savings_contribution":
+                    c_sav += -a
+                elif a < D_ZERO:
+                    c_sp += -a
+        c_inc, c_sp, c_ob_out, c_ob_in, c_cm, c_sh, c_sav = q2(c_inc), q2(c_sp), q2(c_ob_out), q2(c_ob_in), q2(c_cm), q2(c_sh), q2(c_sav)
+        tot_in_all += c_inc + c_ob_in
+        tot_out_ex_sav += c_sp + c_ob_out + c_cm + c_sh
+        running_earm = q2(running_earm + c_sav)
+        points_out.append({
+            "cycle_index": w["cycle_index"], "label": w["label"], "start_date": w["start_date"].isoformat(), "date": w["end_date"].isoformat(),
+            "data_kind": "forecast", "is_current_cycle_remainder": w["is_current_cycle_remainder"],
+            "boundary_is_confirmed": w["boundary_is_confirmed"], "boundary_status": w["boundary_status"],
+            "starting_balance": money_str(c_pts[0].opening_balance), "expected_income": money_str(c_inc), "expected_spending": money_str(c_sp),
+            "scheduled_obligation_outflows": money_str(c_ob_out), "scheduled_obligation_inflows": money_str(c_ob_in),
+            "known_commitments": money_str(c_cm), "unexpected_shock": money_str(c_sh), "planned_savings_contribution": money_str(c_sav),
+            "ending_balance": money_str(c_pts[-1].ending_balance), "projected_spendable_cash": money_str(q2(c_pts[-1].ending_balance + running_earm)),
+            "projected_earmarked_savings": money_str(running_earm), "lowest_balance_in_cycle": money_str(c_low_pt.ending_balance),
+            "lowest_balance_date": c_low_pt.point_date.isoformat(), "intra_cycle_delayed_income_trough": money_str(min(c_low_pt.ending_balance, c_intra_low)),
+            "shortfall": money_str(max(D_ZERO, q2(-c_low_pt.ending_balance))),
+        })
+        tracking_periods.append(TrackingBudgetPeriod(w["label"], w["end_date"], q2(c_inc + c_ob_in), q2(c_sp + c_ob_out + c_cm + c_sh + c_sav)))
+
+    _, tb_low = project_tracking_budget_forecast(starting_balance=starting_unallocated, start_date=as_of, periods=tracking_periods)
+
+    earm_by_d: Dict[date, Decimal] = {}
+    for se in sav_events:
+        earm_by_d[se.event_date] = q2(earm_by_d.get(se.event_date, D_ZERO) + (-se.amount))
+    step = max(1, n_pts // 366) if n_pts > 400 else 1
+    key_dates = {w["end_date"] for w in cycle_windows} | {low_eod_d, low_intra_d, horizon_end_date} | ({first_sf} if first_sf else set()) | ({first_intra_sf} if first_intra_sf else set())
+    daily_ser: List[Dict[str, Any]] = [{"date": as_of.isoformat(), "data_kind": "actual_starting_balance", "unallocated_balance": money_str(starting_unallocated), "spendable_cash": money_str(q2(starting_unallocated + starting_earmarked_savings)), "earmarked_savings": money_str(starting_earmarked_savings), "intraday_low_balance": money_str(starting_unallocated)}]
+    run_earm_d = starting_earmarked_savings
+    for i_p, pt in enumerate(proj.data_points):
+        if pt.point_date in earm_by_d:
+            run_earm_d = q2(run_earm_d + earm_by_d[pt.point_date])
+        if step == 1 or (i_p % step == 0) or (pt.point_date in key_dates):
+            daily_ser.append({"date": pt.point_date.isoformat(), "data_kind": "forecast", "unallocated_balance": money_str(pt.ending_balance), "spendable_cash": money_str(q2(pt.ending_balance + run_earm_d)), "earmarked_savings": money_str(run_earm_d), "intraday_low_balance": money_str(pt.intraday_low_balance)})
+
+    reconciled_end = q2(starting_unallocated + tot_in_all - tot_out_ex_sav - total_sav_added) == proj.ending_balance and q2(proj.ending_balance + final_earmarked) == final_spendable
+    return {
+        "scenario": scenario_name, "daily_variable_rate": str(daily_var_rate),
+        "cycle_spending_baseline": money_str(q2(daily_var_rate * Decimal(cycle_days_nominal))),
+        "final_projected_balance": money_str(proj.ending_balance), "final_projected_unallocated_liquidity": money_str(proj.ending_balance),
+        "final_projected_spendable_cash": money_str(final_spendable), "final_projected_earmarked_savings": money_str(final_earmarked),
+        "lowest_projected_balance": money_str(low_eod_bal), "lowest_projected_balance_date": low_eod_d.isoformat(),
+        "intraday_lowest_balance": money_str(low_intra_bal), "intraday_lowest_balance_date": low_intra_d.isoformat(),
+        "intraday_ordering_assumption": "outflows_before_inflows_conservative_check",
+        "has_same_day_ordering_shortfall_risk": bool(same_day_risks), "same_day_ordering_risk_dates": same_day_risks[:50],
+        "shortfall_status": sf_status, "shortfall_date": first_sf.isoformat() if first_sf is not None else None,
+        "days_until_first_shortfall": days_until_sf,
+        "first_intraday_shortfall_date": first_intra_sf.isoformat() if first_intra_sf is not None else None,
+        "days_until_first_intraday_shortfall": (first_intra_sf - as_of).days if first_intra_sf is not None else None,
+        "max_shortfall_amount": money_str(max_sf), "max_intraday_shortfall_amount": money_str(max_intra_sf),
+        "runway_days_without_new_income": runway_days,
+        "runway_cycles_without_new_income": str((Decimal(runway_days) / Decimal(max(1, cycle_days_nominal))).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)) if runway_days is not None else None,
+        "runway_basis": runway_basis, "runway_with_expected_income": runway_with_inc,
+        "horizon_statement": (
+            f"No shortfall is projected within the evaluated {horizon_days_actual}-day horizon (estimate only; does not guarantee indefinite sustainability)."
+            if first_sf is None
+            else f"First projected shortfall occurs on {first_sf.isoformat()} (in {days_until_sf} day(s)); maximum shortfall {money_str(max_sf)} {ccy}."
+        ),
+        "shortfall_contributors": shortfall_contributors, "projected_savings_contribution_capacity": money_str(q2(tot_sav_cap)),
+        "total_advisory_savings_allocated": money_str(total_sav_added),
+        "savings_goal_projections": [
+            {
+                "goal_id": g["goal_id"], "name": g["name"], "priority": g["priority"],
+                "starting_allocation": money_str(g["existing_allocation"]), "projected_contributions": money_str(goal_add[g["goal_id"]]),
+                "deferred_contributions": money_str(goal_def[g["goal_id"]]), "projected_ending_allocation": money_str(q2(g["existing_allocation"] + goal_add[g["goal_id"]])),
+                "remaining_target_at_horizon_end": money_str(goal_rem[g["goal_id"]]), "repricing_scenario": g["repricing_scenario"], "advisory_only": True,
+            }
+            for g in active_goals
+        ],
+        "income_delayed_beyond_horizon": delayed_beyond, "uncertain_receipts_excluded_total": money_str(q2(dropped_unc)),
+        "tracking_budget_lowest_balance": money_str(tb_low.balance), "tracking_budget_lowest_date": tb_low.low_date.isoformat(),
+        "reconciled": reconciled_end, "projection": points_out, "daily_timeline": daily_ser, "daily_timeline_truncated": step > 1,
+    }
+
+
+def _run_financial_position_backtest(
+    *,
+    work_ds: IntelligenceDataset,
+    ccy: str,
+    completed_full: Sequence[Dict[str, Any]],
+    acct_bal_by_day: Dict[date, Dict[str, Decimal]],
+    first_tx_before: Dict[str, Decimal],
+    held_obs: Sequence[Tuple[date, Any]],
+    cyc_spend: Dict[str, Decimal],
+    reg_allow_by_cyc: Dict[str, Decimal],
+    dataset_as_of: date,
+) -> Dict[str, Any]:
+    """Strictly out-of-sample expanding-window financial-position backtest reusing the single history scan (read-only)."""
+    if len(completed_full) < 2:
+        return {"evaluation_method": "out_of_sample_expanding_window", "cycles_evaluated": 0, "balance_mae": None, "comparisons": []}
+    ccy_accts = [
+        (acc.account_id, acc.status, _parse_iso_opt(acc.actual_opening_date), _parse_iso_opt(acc.closing_date))
+        for acc in work_ds.accounts
+        if acc.currency.upper() == ccy
+    ]
+    acct_bal: Dict[str, Decimal] = {}
+    cyc_end_sp: Dict[str, Decimal] = {}
+    sorted_days = sorted(acct_bal_by_day.items())
+    b_idx, n_b = 0, len(sorted_days)
+    h_idx, n_h = 0, len(held_obs)
+    active_held: List[Any] = []
+
+    for c in completed_full:
+        cname, c_end = c["income_cycle"], c["end_date"]
+        while b_idx < n_b and sorted_days[b_idx][0] <= c_end:
+            acct_bal.update(sorted_days[b_idx][1])
+            b_idx += 1
+        while h_idx < n_h and held_obs[h_idx][0] <= c_end:
+            active_held.append(held_obs[h_idx][1])
+            h_idx += 1
+        cash_sum = D_ZERO
+        for aid, status, open_d, close_d in ccy_accts:
+            if open_d is not None and open_d > c_end:
+                continue
+            if not (status == "Active" or (status == "Closed" and close_d is not None and c_end < close_d)):
+                continue
+            if aid in acct_bal:
+                cash_sum += acct_bal[aid]
+            elif aid in first_tx_before:
+                if open_d is not None and open_d <= c_end:
+                    cash_sum += first_tx_before[aid]
+            else:
+                raw_b = work_ds.account_balances.get(aid)
+                if raw_b is not None and (open_d is None or open_d <= c_end):
+                    cash_sum += raw_b
+        h_sum = sum((rem for ob in active_held for _, rem, st, _ in [evaluate_obligation_as_of(ob, c_end, dataset_as_of)] if st not in CLOSED_OBLIGATION_STATUSES and rem > D_ZERO), D_ZERO)
+        cyc_end_sp[cname] = q2(cash_sum - h_sum)
+
+    comparisons, abs_errs = [], []
+    for idx in range(1, len(completed_full)):
+        prev_c, cur_c, prior_slice = completed_full[idx - 1], completed_full[idx], completed_full[:idx]
+        start_sp, actual_end_sp = cyc_end_sp[prev_c["income_cycle"]], cyc_end_sp[cur_c["income_cycle"]]
+        p_incs = [q2(reg_allow_by_cyc[p["income_cycle"]]) for p in prior_slice if reg_allow_by_cyc.get(p["income_cycle"], D_ZERO) > D_ZERO]
+        pred_inc = q2(median_decimal(p_incs) or D_ZERO) if p_incs else D_ZERO
+        pred_sp = q2(median_decimal([q2(cyc_spend[p["income_cycle"]]) for p in prior_slice]) or D_ZERO)
+        pred_end_sp = q2(start_sp + pred_inc - pred_sp)
+        err = q2(actual_end_sp - pred_end_sp)
+        abs_errs.append(abs(err))
+        comparisons.append({
+            "income_cycle": cur_c["income_cycle"], "assumptions_cutoff_date": (cur_c["start_date"] - ONE_DAY).isoformat(),
+            "starting_actual_spendable": money_str(start_sp), "forecast_income": money_str(pred_inc),
+            "forecast_spending": money_str(pred_sp), "forecast_ending_spendable": money_str(pred_end_sp),
+            "actual_ending_spendable": money_str(actual_end_sp), "balance_error": money_str(err),
+        })
+    mae = q2(sum(abs_errs, D_ZERO) / Decimal(len(abs_errs))) if abs_errs else None
+    return {"evaluation_method": "out_of_sample_expanding_window", "cycles_evaluated": len(comparisons), "balance_mae": money_str(mae) if mae is not None else None, "comparisons": comparisons}
+
+
+def _build_optional_consolidated_view(
+    *,
+    target_ccy: str,
+    currencies_out: Dict[str, Any],
+    raw_fx: Any,
+    effective_as_of: date,
+    fx_transfer_fee_pct: Decimal,
+) -> Dict[str, Any]:
+    """Optional FX-consolidated view reusing Feature 4's validated offline FX rates (never automatic)."""
+    from .inflation import _parse_validated_fx_rates
+
+    validated_fx, fx_issues = _parse_validated_fx_rates(raw_fx, effective_as_of)
+    fee_mult = _D_ONE - (fx_transfer_fee_pct / D_HUNDRED)
+    native_rows, missing_pairs = [], []
+    tot_start = tot_end = D_ZERO
+    all_ok = True
+
+    for ccy, cdata in sorted(currencies_out.items()):
+        u_raw = (cdata.get("starting_position") or {}).get("unallocated_spendable_liquidity")
+        e_raw = ((cdata.get("scenarios") or {}).get("expected") or {}).get("final_projected_unallocated_liquidity")
+        pk = f"{ccy}->{target_ccy}"
+        if ccy == target_ccy:
+            rate_d, as_of_s, fee_app = _D_ONE, effective_as_of.isoformat(), D_ZERO
+        elif pk in validated_fx:
+            rate_d, r_d = validated_fx[pk]
+            as_of_s, fee_app = r_d.isoformat(), fx_transfer_fee_pct
+        else:
+            missing_pairs.append(pk)
+            all_ok = False
+            native_rows.append({"currency": ccy, "native_unallocated_starting": u_raw, "native_expected_ending": e_raw, "fx_pair": pk, "fx_rate_used": None, "fx_as_of": None, "converted_starting": None, "converted_ending": None})
+            continue
+        if u_raw is None or e_raw is None:
+            all_ok = False
+            native_rows.append({"currency": ccy, "native_unallocated_starting": u_raw, "native_expected_ending": e_raw, "fx_pair": pk, "fx_rate_used": str(rate_d), "fx_as_of": as_of_s, "converted_starting": None, "converted_ending": None})
+            continue
+        u_dec, e_dec = to_decimal(u_raw), to_decimal(e_raw)
+        conv_u = q2(u_dec * rate_d * (fee_mult if ccy != target_ccy and u_dec > D_ZERO else _D_ONE))
+        conv_e = q2(e_dec * rate_d * (fee_mult if ccy != target_ccy and e_dec > D_ZERO else _D_ONE))
+        tot_start, tot_end = tot_start + conv_u, tot_end + conv_e
+        native_rows.append({"currency": ccy, "native_unallocated_starting": u_raw, "native_expected_ending": e_raw, "fx_pair": pk, "fx_rate_used": str(rate_d), "fx_as_of": as_of_s, "transfer_fee_pct_applied": str(fee_app), "converted_starting": money_str(conv_u), "converted_ending": money_str(conv_e)})
+
+    return {
+        "target_currency": target_ccy, "is_hypothetical_consolidated_view": True, "does_not_execute_currency_exchange": True,
+        "transfer_fee_pct_assumption": str(fx_transfer_fee_pct), "all_currencies_converted": all_ok and bool(native_rows),
+        "consolidated_starting_unallocated": money_str(q2(tot_start)) if (all_ok and native_rows) else None,
+        "consolidated_expected_ending_unallocated": money_str(q2(tot_end)) if (all_ok and native_rows) else None,
+        "missing_fx_pairs": missing_pairs, "fx_validation_issues": fx_issues, "native_currencies": native_rows,
+        "disclaimer": "Hypothetical consolidated view using explicit owner-supplied offline FX rates; native currencies remain isolated and funds in another currency are NOT automatically assumed available to cover shortfalls.",
+    }
+
+
+def _wi_summary(sc: Dict[str, Any], extra: Dict[str, Any], *, include_runway: bool = False) -> Dict[str, Any]:
+    return {
+        **extra,
+        "final_projected_balance": sc["final_projected_balance"],
+        "final_projected_spendable_cash": sc["final_projected_spendable_cash"],
+        "lowest_projected_balance": sc["lowest_projected_balance"],
+        "lowest_projected_balance_date": sc["lowest_projected_balance_date"],
+        "shortfall_date": sc["shortfall_date"],
+        "days_until_first_shortfall": sc["days_until_first_shortfall"],
+        "max_shortfall_amount": sc["max_shortfall_amount"],
+        "runway_days_without_new_income": sc["runway_days_without_new_income"] if include_runway else None,
+        "shortfall_status": sc["shortfall_status"],
+    }
+
+
 def forecast_financial_position(
     dataset: IntelligenceDataset,
     *,
@@ -1667,350 +3216,464 @@ def forecast_financial_position(
     subscription_report: Optional[Dict[str, Any]] = None,
     inflation_report: Optional[Dict[str, Any]] = None,
     debt_report: Optional[Dict[str, Any]] = None,
+    travel_report: Optional[Dict[str, Any]] = None,
     currency: Optional[str] = None,
+    country: Optional[str] = None,
+    as_of_date: Optional[date] = None,
     horizon_cycles: int = 6,
+    horizon_days: Optional[int] = None,
     delayed_income_days: int = 0,
     unexpected_expenditure: Optional[Dict[str, Decimal | str]] = None,
-    inflation_shock_pct: Optional[Decimal] = None,
+    unexpected_expenditure_date: Optional[date | str] = None,
+    inflation_shock_pct: Optional[Decimal | str] = None,
+    future_inflation_assumptions: Optional[Dict[str, Any]] = None,
     expected_income_override: Optional[Dict[str, Decimal | str]] = None,
+    allowance_reduction_pct: Decimal | str = Decimal("20"),
+    travel_cost_increase_pct: Decimal | str = Decimal("25"),
+    essential_cost_increase_pct: Decimal | str = Decimal("15"),
+    future_location_schedule: Optional[Sequence[Dict[str, Any]]] = None,
+    scenario_country: Optional[str] = None,
+    include_uncertain_receivables: bool = True,
+    consolidation_currency: Optional[str] = None,
+    fx_rates_override: Optional[Dict[str, Any]] = None,
+    fx_transfer_fee_pct: Decimal | str = D_ZERO,
 ) -> Dict[str, Any]:
-    """Feature 8 — Future Financial-Position Forecasting & Cash Runway.
+    """Feature 8 — Dated Financial-Position Forecasting & Cash Runway (read-only, exact Decimal).
 
-    Explicitly distinct from Spending Forecasting: models future spendable cash
-    balances, financial runway, shortfalls, delayed-income troughs, unexpected
-    expenditure shocks, recurring payments, due obligations, savings contributions,
-    and personal inflation across expected, lower-spending, and higher-spending scenarios.
+    Distinct from Feature 2 (Spending Forecasting): models verified starting liquidity (net of
+    held funds and earmarked savings, without double-subtracting or fabricating unknown balances),
+    dated cash flows starting from the remaining portion of the current income cycle, gross vs
+    personal shared cash outflows, conservative intraday ordering, priority advisory savings
+    allocations, Feature 4 personal inflation separation, Feature 7 confirmed-location expenditure
+    patterns, exact floored cash runway, out-of-sample backtesting, and configurable stress tests
+    using one shared event-driven engine adapted from Actual Budget (`forecast-projection.ts`).
     """
-    from .debt_goals import analyze_debts
-    from .spending import forecast_spending
+    from .inflation import analyze_personal_inflation
+    from .spending import _resolve_global_income_cycles, _slice_dataset_as_of, forecast_spending
     from .subscriptions import analyze_subscriptions
+    from .travel_analysis import analyze_travel_expenditure
 
-    as_of = dataset.as_of_date
-    subs_data = subscription_report or analyze_subscriptions(dataset, currency=currency)
-    sf_data = spending_forecast_report or forecast_spending(dataset, subscription_report=subs_data, currency=currency)
-    debt_data = debt_report or analyze_debts(dataset, currency=currency)
+    val = _validate_forecast_inputs(
+        horizon_cycles=horizon_cycles, horizon_days=horizon_days, delayed_income_days=delayed_income_days,
+        unexpected_expenditure=unexpected_expenditure, unexpected_expenditure_date=unexpected_expenditure_date,
+        expected_income_override=expected_income_override, inflation_shock_pct=inflation_shock_pct,
+        future_inflation_assumptions=future_inflation_assumptions, allowance_reduction_pct=allowance_reduction_pct,
+        travel_cost_increase_pct=travel_cost_increase_pct, essential_cost_increase_pct=essential_cost_increase_pct,
+        consolidation_currency=consolidation_currency, fx_transfer_fee_pct=fx_transfer_fee_pct,
+    )
 
-    cash_map = dataset.currency_cash_balances(active_only=True)
-    held_map = dataset.held_funds_by_currency()
-    spendable_map = dataset.spendable_cash_by_currency()
-    goals_cfg = dataset.config.get("savings_goals") or []
-    commitments_cfg = dataset.config.get("future_commitments") or []
-    shocks_map = {k.upper(): q2(v) for k, v in (unexpected_expenditure or {}).items()}
-    inc_override_map = {k.upper(): q2(v) for k, v in (expected_income_override or {}).items()}
+    if as_of_date is not None and (isinstance(as_of_date, datetime) or not isinstance(as_of_date, date)):
+        raise ValueError(f"as_of_date must be a datetime.date (not datetime), got {as_of_date!r}.")
+    requested_as_of = as_of_date or dataset.as_of_date
+    warnings: List[str] = []
+    exceeds_cutoff = requested_as_of > dataset.as_of_date
+    effective_as_of = dataset.as_of_date if exceeds_cutoff else requested_as_of
+    if exceeds_cutoff:
+        warnings.append(f"Requested as_of_date {requested_as_of.isoformat()} exceeds verified dataset cutoff {dataset.as_of_date.isoformat()}; clamped to {effective_as_of.isoformat()}.")
 
-    # Historical cycle verified income per currency
-    income_by_ccy_cyc: Dict[str, Dict[str, Decimal]] = defaultdict(lambda: defaultdict(lambda: D_ZERO))
-    for e in dataset.filter_entries(currency=currency, include_historical=False):
-        if e.tx.transaction_type in INCOME_TRANSACTION_TYPES:
-            ccy_i = e.tx.currency.upper()
-            cyc_i = e.tx.income_cycle.strip()
-            income_by_ccy_cyc[ccy_i][cyc_i] = q2(income_by_ccy_cyc[ccy_i][cyc_i] + q2(e.tx.verified_total))
+    work_ds = _slice_dataset_as_of(dataset, effective_as_of) if effective_as_of < dataset.as_of_date else dataset
+    ccy_filter = currency.strip().upper() if currency else None
+    cfg = work_ds.config if isinstance(work_ds.config, dict) else {}
+    essential_cats = work_ds.essential_categories()
 
-    all_ccys = sorted(set(cash_map) | set(sf_data.get("currencies") or {}))
-    if currency:
-        all_ccys = [c for c in all_ccys if c == currency.upper()]
+    def _accept_report(
+        rep: Optional[Dict[str, Any]],
+        expected_feat: str,
+        name: str,
+        *,
+        date_field: str = "as_of_date",
+        reject_scope_keys: Tuple[str, ...] = (),
+        allowed_statuses: Tuple[Optional[str], ...] = (None, "ok"),
+    ) -> Optional[Dict[str, Any]]:
+        if rep is None:
+            return None
+        if not isinstance(rep, dict) or rep.get("feature") != expected_feat or rep.get("status") not in allowed_statuses:
+            warnings.append(f"Rejected caller-supplied {name} with incompatible feature/status metadata; recomputing.")
+            return None
+        rd = _parse_iso_opt(rep.get(date_field) or rep.get("as_of_date"))
+        if rd is None or rd != effective_as_of:
+            warnings.append(f"Rejected caller-supplied {name} (as_of={rd.isoformat() if rd else 'missing'} != {effective_as_of.isoformat()}); recomputing strictly as of cutoff.")
+            return None
+        filt = rep.get("filters") or rep.get("filters_applied") or {}
+        if reject_scope_keys:
+            matched_keys = [k for k in reject_scope_keys if filt.get(k) not in (None, "")]
+            if matched_keys:
+                tag = "target-cycle-scoped; " if "target_cycle" in matched_keys else ""
+                warnings.append(f"Rejected scope-filtered {name} ({tag}{', '.join(matched_keys)}) for currency-wide cash forecasting; recomputing.")
+                return None
+        rep_ccy_filt = str(filt.get("currency") or "").strip().upper() or None
+        if rep_ccy_filt is not None and (ccy_filter is None or rep_ccy_filt != ccy_filter):
+            warnings.append(f"Rejected currency-scoped {name} (currency={rep_ccy_filt}, requested={ccy_filter or 'all'}); recomputing.")
+            return None
+        if ccy_filter and expected_feat in ("subscription_intelligence", "spending_forecasts"):
+            rep_ccys = rep.get("currencies") or {}
+            if rep_ccys and ccy_filter not in rep_ccys:
+                warnings.append(f"Caller-supplied {name} omitted requested currency {ccy_filter}; recomputing.")
+                return None
+        return rep
+
+    subs_valid = _accept_report(subscription_report, "subscription_intelligence", "subscription_report", reject_scope_keys=("account_id",))
+    sf_valid = _accept_report(spending_forecast_report, "spending_forecasts", "spending_forecast_report", reject_scope_keys=("target_cycle", "forecast_days_override"), allowed_statuses=(None, "ok", "insufficient_data"))
+    infl_valid = _accept_report(inflation_report, "personal_inflation", "inflation_report", date_field="effective_comparison_cutoff")
+    _ = debt_report  # Obligations are evaluated directly from canonical records via read-only evaluate_obligation_as_of
+
+    subs_data = subs_valid if subs_valid is not None else analyze_subscriptions(dataset, currency=ccy_filter, as_of_date=effective_as_of)
+    sf_data = sf_valid if sf_valid is not None else forecast_spending(work_ds, subscription_report=subs_data, currency=ccy_filter)
+
+    goals_cfg = _cfg_seq(cfg, "savings_goals")
+    if infl_valid is None and (
+        cfg.get("product_quotes")
+        or any(isinstance(g, dict) and (g.get("current_quote_amount") not in (None, "") or g.get("linked_product_key")) for g in goals_cfg)
+    ):
+        infl_valid = analyze_personal_inflation(dataset, country=country, currency=ccy_filter, as_of_date=effective_as_of, subscription_report=subs_data)
+
+    hist_by_ccy, seen_all_ccys = _scan_forecast_history(work_ds, effective_as_of=effective_as_of, dataset_as_of=dataset.as_of_date, target_ccy_filter=ccy_filter)
+    bal_snap_by_ccy = work_ds.currency_balance_snapshot(active_only=True)
+    global_cycles = _resolve_global_income_cycles(work_ds)
+
+    cfg_ccys = {
+        ccy_s
+        for k in ("savings_goals", "future_commitments", "recurring_schedules", "income_schedules", "confirmed_additional_income", "future_income")
+        for item in _cfg_seq(cfg, k)
+        if isinstance(item, dict)
+        and ((_parse_iso_opt(item.get("confirmed_on") or item.get("created_on") or item.get("added_date")) or effective_as_of) <= effective_as_of)
+        for ccy_s in [str(item.get("currency") or "").strip().upper()]
+        if ccy_s
+    }
+    all_ccys = sorted(set(bal_snap_by_ccy) | set(hist_by_ccy) | set((sf_data.get("currencies") or {})) | cfg_ccys | set(val["inc_override_map"]) | set(val["shocks_map"]))
+    is_single_currency = len(set(all_ccys) | seen_all_ccys | {acc.currency.upper() for acc in work_ds.accounts}) <= 1
+    if ccy_filter:
+        all_ccys = [ccy_filter] if ccy_filter in all_ccys else []
+
+    travel_patterns: Dict[str, Dict[str, Any]] = {}
+    if scenario_country or future_location_schedule or _cfg_seq(cfg, "future_locations") or _cfg_seq(cfg, "travel_trips"):
+        tr_valid = _accept_report(travel_report, "travel_expenditure_analysis", "travel_report", reject_scope_keys=("account_id", "country", "income_cycle", "year", "start_date", "end_date", "trip_id"))
+        tr_eff = tr_valid if tr_valid is not None else analyze_travel_expenditure(dataset, currency=ccy_filter, as_of_date=effective_as_of)
+        travel_patterns = (tr_eff.get("integration") or {}).get("country_expenditure_patterns") or {}
 
     currencies_out: Dict[str, Any] = {}
     charts_out: Dict[str, Any] = {}
 
     for ccy in all_ccys:
-        total_cash = q2(cash_map.get(ccy, D_ZERO))
-        held_funds = q2(held_map.get(ccy, D_ZERO))
-        starting_spendable = q2(spendable_map.get(ccy, D_ZERO))
-        allocated_savings = q2(
-            sum((q2(g.get("allocated_amount") or D_ZERO) for g in goals_cfg if str(g.get("currency") or "").upper() == ccy), D_ZERO)
-        )
-        planned_savings_contrib = q2(
-            sum(
-                (
-                    q2(g["planned_cycle_contribution"])
-                    for g in goals_cfg
-                    if str(g.get("currency") or "").upper() == ccy
-                    and g.get("planned_cycle_contribution") not in (None, "")
-                ),
-                D_ZERO,
-            )
-        )
-        unallocated_liquidity = q2(starting_spendable - allocated_savings)
+        ccy_warnings: List[str] = []
+        hist = hist_by_ccy.get(ccy) or _empty_hist_slot()
+        bal_snap = bal_snap_by_ccy.get(ccy) or {"total_verified_cash": None, "physical_cash_balance": None, "bank_and_ewallet_balance": None, "balances_known": False, "all_active_balances_known": False, "known_accounts": [], "unknown_balance_accounts": []}
 
+        held_adv, rec_dep = q2(hist["held_advances"]), q2(hist["received_deposits"])
+        held_tot = q2(held_adv + rec_dep)
+        dep_paid, recv_non_dep = q2(hist["deposits_paid_to_others"]), q2(hist["receivables_non_deposit"])
+        pay_overdue = q2(sum((o["remaining_amount"] for o in hist["overdue_payables"]), D_ZERO))
+        pay_dated = q2(sum((o["remaining_amount"] for o in hist["dated_payables"]), D_ZERO))
+        pay_undated = q2(sum((o["remaining_amount"] for o in hist["undated_payables"]), D_ZERO))
+        active_goals, tot_earmarked, tot_planned_sav = _evaluate_active_goals(goals_cfg, ccy=ccy, effective_as_of=effective_as_of, infl_valid=infl_valid)
+
+        total_cash: Optional[Decimal] = bal_snap["total_verified_cash"]
+        start_spendable = q2(total_cash - held_tot) if total_cash is not None else None
+        start_unallocated = q2(start_spendable - tot_earmarked) if start_spendable is not None else None
+        if not bal_snap["balances_known"]:
+            ccy_warnings.append(f"All active {ccy} accounts have unknown/uninitialized balances; starting cash is explicitly unknown (not assumed 0.00).")
+        elif not bal_snap["all_active_balances_known"]:
+            ccy_warnings.append(f"{len(bal_snap['unknown_balance_accounts'])} active {ccy} account(s) have unknown/uninitialized balances ({', '.join(a['display_name'] for a in bal_snap['unknown_balance_accounts'])}) and are excluded from verified starting cash.")
+        if start_spendable is not None and start_unallocated is not None and start_unallocated < D_ZERO and tot_earmarked > D_ZERO:
+            ccy_warnings.append(f"Existing earmarked savings ({money_str(tot_earmarked)} {ccy}) exceed spendable cash ({money_str(start_spendable)} {ccy}).")
+
+        starting_position = {
+            "data_kind": "actual", "balances_known": bal_snap["balances_known"], "all_active_balances_known": bal_snap["all_active_balances_known"],
+            "total_active_cash_balance": money_str(total_cash) if total_cash is not None else None,
+            "physical_cash_balance": money_str(bal_snap["physical_cash_balance"]) if bal_snap["physical_cash_balance"] is not None else None,
+            "bank_and_ewallet_balance": money_str(bal_snap["bank_and_ewallet_balance"]) if bal_snap["bank_and_ewallet_balance"] is not None else None,
+            "held_advances_for_others": money_str(held_adv), "received_refundable_deposits": money_str(rec_dep),
+            "held_funds_for_others_excluded": money_str(held_tot),
+            "starting_spendable_balance": money_str(start_spendable) if start_spendable is not None else None,
+            "allocated_savings_earmarked": money_str(tot_earmarked),
+            "unallocated_spendable_liquidity": money_str(start_unallocated) if start_unallocated is not None else None,
+            "refundable_deposits_paid_to_others": money_str(dep_paid),
+            "outstanding_receivables_non_deposit": money_str(recv_non_dep), "outstanding_receivables_total": money_str(q2(recv_non_dep + dep_paid)),
+            "outstanding_payables_total": money_str(q2(pay_overdue + pay_dated + pay_undated)),
+            "overdue_payables_total": money_str(pay_overdue), "dated_upcoming_payables_total": money_str(pay_dated), "undated_payables_total": money_str(pay_undated),
+            "unknown_balance_accounts": bal_snap["unknown_balance_accounts"],
+        }
+
+        ccy_entries = hist["entries"]
+        cyc_ctx, _ = _resolve_cycle_and_boundaries(ccy, ccy_entries, global_cycles, None, effective_as_of) if ccy_entries else (None, None)
+        prior_full: List[Dict[str, Any]] = list(cyc_ctx["prior_full"]) if cyc_ctx else []
+        active_is_complete = bool(cyc_ctx and cyc_ctx["active_meta"].get("is_complete") and cyc_ctx["active_meta"]["end_date"] <= effective_as_of)
+        completed_full_all = (
+            [*prior_full, cyc_ctx["active_meta"]]
+            if (active_is_complete and not cyc_ctx["active_meta"].get("is_incomplete_first_cycle"))
+            else prior_full
+        )
         sf_ccy = (sf_data.get("currencies") or {}).get(ccy) or {}
+        if sf_valid is not None and cyc_ctx is not None and (
+            sf_ccy.get("status") == "target_cycle_not_found"
+            or (sf_ccy.get("status") == "ok" and sf_ccy.get("target_cycle") not in (None, cyc_ctx["active_name"]))
+        ):
+            warnings.append(f"Rejected target-cycle-scoped spending_forecast_report for {ccy} ({sf_ccy.get('target_cycle') or sf_ccy.get('status')} != {cyc_ctx['active_name']}); recomputing.")
+            sf_ccy = ((forecast_spending(work_ds, subscription_report=subs_data, currency=ccy).get("currencies") or {}).get(ccy)) or {}
         if sf_ccy.get("status") == "ok":
             nf = sf_ccy["next_full_cycle_forecast"]
-            cycle_days = int(nf["estimated_days"])
-            base_cycle_spend = q2(nf["expected"])
-            low_cycle_spend = q2(nf["lower_bound"])
-            high_cycle_spend = q2(nf["upper_bound"])
-            spend_source = "spending_forecast_next_full_cycle"
+            cycle_days = max(1, int(nf["estimated_days"]))
+            base_dvar, low_dvar, high_dvar = to_decimal(nf.get("daily_variable_rate_expected") or D_ZERO), to_decimal(nf.get("daily_variable_rate_lower") or D_ZERO), to_decimal(nf.get("daily_variable_rate_upper") or D_ZERO)
+            spend_source = "feature2_daily_variable_rate_plus_dated_schedules"
         else:
-            cycle_days = 30
-            base_cycle_spend = low_cycle_spend = high_cycle_spend = D_ZERO
-            spend_source = "no_spending_history"
+            cycle_days, base_dvar, low_dvar, high_dvar, spend_source = (cyc_ctx["cycle_days"] if cyc_ctx else 30), D_ZERO, D_ZERO, D_ZERO, "no_spending_history"
 
-        # Expected verified income per cycle
-        if ccy in inc_override_map:
-            exp_income_per_cycle = inc_override_map[ccy]
-            income_source = "caller_override"
+        spend_hist_status = "observed_spending_history" if hist["spending_tx_count"] > 0 else ("verified_zero_spending" if completed_full_all else "insufficient_spending_history")
+        first_fc, horizon_end, cycle_windows, future_cycles = _build_cycle_windows(cyc_ctx=cyc_ctx, prior_full=completed_full_all, cfg=cfg, effective_as_of=effective_as_of, cycle_days=cycle_days, horizon_cycles=horizon_cycles, horizon_days=horizon_days)
+        horizon_days_span = max(1, (horizon_end - effective_as_of).days)
+
+        allow_info = _resolve_regular_allowance(ccy=ccy, prior_full_cycles=completed_full_all, active_cycle_name=None if active_is_complete else (cyc_ctx["active_name"] if cyc_ctx else None), reg_allow_by_cyc=hist["reg_allow_by_cyc"], reg_allow_count_by_cyc=hist["reg_allow_count_by_cyc"], inc_override_map=val["inc_override_map"], cfg=cfg, effective_as_of=effective_as_of, ccy_entries=ccy_entries, future_cycles=future_cycles, first_forecast_date=first_fc, horizon_end_date=horizon_end)
+        ev_bundle = _collect_forecast_events_for_currency(ccy=ccy, effective_as_of=effective_as_of, first_forecast_date=first_fc, horizon_end_date=horizon_end, ccy_entries=ccy_entries, subs_ccy_block=(subs_data.get("currencies") or {}).get(ccy) or {}, hist_state=hist, cfg=cfg, essential_cats=essential_cats)
+        all_base_events = sorted([*allow_info["events"], *ev_bundle["events"]], key=lambda e: (e.event_date, 0 if e.amount > D_ZERO else 1, e.classification, e.name))
+
+        active_ctry = country.strip() if country else (max(sorted(hist["country_spend"].items()), key=lambda kv: kv[1])[0] if hist["country_spend"] else hist["latest_country"])
+        mkt_lbl, mkt_data, _ = _select_market_for_budget(infl_valid, ccy=ccy, target_country=active_ctry)
+        obs_infl_pct = (mkt_data.get("fixed_basket") or {}).get("personal_inflation_pct") if (mkt_data is not None and (mkt_data.get("coverage") or {}).get("status") != "insufficient_data") else None
+        owner_infl_entry = val["owner_infl"].get(ccy)
+        owner_infl_pct, owner_infl_cats = owner_infl_entry if owner_infl_entry is not None else (None, None)
+        base_annual_infl = (owner_infl_pct / D_HUNDRED) if owner_infl_pct is not None else D_ZERO
+        if owner_infl_cats is not None and hist["var_total_spend"] > D_ZERO:
+            matched_cat_spend = sum((v for k, v in hist["var_cat_spend"].items() if k in owner_infl_cats), D_ZERO)
+            owner_infl_var_share = min(_D_ONE, max(D_ZERO, safe_div(matched_cat_spend, hist["var_total_spend"], scale="0.0001") or D_ZERO))
         else:
-            inc_vals = [v for v in income_by_ccy_cyc.get(ccy, {}).values() if v > D_ZERO]
-            if inc_vals:
-                exp_income_per_cycle = q2(median_decimal(inc_vals) or D_ZERO)
-                income_source = f"median_of_{len(inc_vals)}_verified_cycles"
-            else:
-                exp_income_per_cycle = D_ZERO
-                income_source = "unknown_no_verified_income_history"
+            owner_infl_var_share = _D_ONE if owner_infl_cats is None else D_ZERO
 
-        # Personal inflation per cycle compounding factor
-        measured_infl_pct = _extract_currency_inflation_pct(inflation_report, ccy)
-        extra_shock = to_decimal(inflation_shock_pct) if inflation_shock_pct is not None else D_ZERO
-        total_annual_infl_pct = (measured_infl_pct or D_ZERO) + extra_shock
-        cycles_per_year = Decimal("365") / Decimal(max(1, cycle_days))
-        cycle_infl_rate = (total_annual_infl_pct / D_HUNDRED) / cycles_per_year if total_annual_infl_pct > D_ZERO else D_ZERO
+        loc_day_rates, applied_loc_periods = _build_confirmed_location_map(cfg=cfg, future_location_schedule=future_location_schedule, travel_patterns=travel_patterns, ccy=ccy, first_forecast_date=first_fc, horizon_end_date=horizon_end, effective_as_of=effective_as_of, scenario_country=scenario_country, warnings=ccy_warnings, single_currency=is_single_currency)
+        raw_ess_share = safe_div(hist["var_essential_spend"], hist["var_total_spend"], scale="0.0001") if hist["var_total_spend"] > D_ZERO else None
+        ess_var_share = raw_ess_share if raw_ess_share is not None else Decimal("0.5000")
+        rec_daily_burn = safe_div(sum((-e.amount for e in ev_bundle["events"] if e.classification in ("subscription", "recurring_commitment", "essential_commitment") and e.schedule_id), D_ZERO), Decimal(horizon_days_span), scale="0.0001") or D_ZERO
 
-        # Index scheduled obligations with explicit due dates & known future commitments
-        ccy_obs = (debt_data.get("currencies") or {}).get(ccy, {}).get("obligations") or []
-        scheduled_payables: List[Tuple[date, Decimal, str]] = []
-        scheduled_receivables: List[Tuple[date, Decimal, str]] = []
-        for ob in ccy_obs:
-            if ob["due_status"] in ("closed", "due_date_unknown") or not ob["due_date"]:
-                continue
-            dd = date.fromisoformat(ob["due_date"])
-            amt = q2(ob["remaining_amount"])
-            if amt <= D_ZERO:
-                continue
-            # Exclude `held_for_others` here because `starting_spendable` ALREADY excluded held funds
-            if ob["direction"] == "owner_owes":
-                scheduled_payables.append((dd, amt, ob["obligation_id"]))
-            elif ob["direction"] == "owed_to_owner":
-                scheduled_receivables.append((dd, amt, ob["obligation_id"]))
+        uncertainty_notes = list(ccy_warnings)
+        if not allow_info["income_known"]:
+            uncertainty_notes.append("No verified regular allowance history or schedule in this currency; expected regular allowance is explicitly unknown (conservatively projected as 0.00).")
+        if allow_info["partial_current_cycle_allowance"]:
+            uncertainty_notes.append("Current cycle regular allowance received so far is below the historical regular level; no unconfirmed remainder payment was invented.")
+        if allow_info["missing_current_cycle_allowance"]:
+            uncertainty_notes.append("No regular allowance has been recorded in the active cycle yet; arrival date is not invented.")
+        if spend_hist_status == "insufficient_spending_history":
+            uncertainty_notes.append("Insufficient spending history in this currency; variable spending is projected as 0.00.")
+        elif spend_hist_status == "verified_zero_spending":
+            uncertainty_notes.append("Completed cycles show verified zero personal spending; variable spending is 0.00.")
+        if hist["dated_receivables"]:
+            uncertainty_notes.append(f"{len(hist['dated_receivables'])} dated receivable(s) are included as uncertain expected receipts; see 'failed_reimbursement' scenario for conservative view without them.")
+        if hist["overdue_receivables"]:
+            uncertainty_notes.append(f"{len(hist['overdue_receivables'])} overdue receivable(s) were NOT assumed collected in future projections.")
+        if hist["undated_payables"] or hist["undated_receivables"]:
+            uncertainty_notes.append(f"Undated obligations disclosed separately (payables: {len(hist['undated_payables'])}, receivables: {len(hist['undated_receivables'])}); no payment dates were invented.")
+        uncertainty_notes.extend(ev_bundle["shared_sub_notes"])
+        uncertainty_notes.extend(hist["ob_limitations"])
 
-        ccy_commitments: List[Tuple[date, Decimal, str]] = []
-        for cm in commitments_cfg:
-            if str(cm.get("currency") or "").upper() != ccy or not cm.get("expected_date"):
-                continue
-            try:
-                ccy_commitments.append((date.fromisoformat(str(cm["expected_date"])), q2(cm["amount"]), str(cm.get("name") or "Commitment")))
-            except Exception:
-                continue
+        upcoming_ser = [{"date": ev.event_date.isoformat(), "amount": money_str(ev.amount), "currency": ev.currency, "classification": ev.classification, "name": ev.name, "source": ev.source, "is_confirmed": ev.is_confirmed, "is_essential": ev.is_essential, "personal_amount": money_str(ev.personal_amount) if ev.personal_amount is not None else None} for ev in all_base_events[:250]]
 
-        shock_amt = shocks_map.get(ccy, D_ZERO)
-
-        def _simulate_scenario(scenario_name: str, cycle_spend_base: Decimal, *, apply_delay: int, apply_shock: Decimal) -> Dict[str, Any]:
-            bal = starting_spendable
-            points: List[Dict[str, Any]] = [
-                {
-                    "cycle_index": 0,
-                    "date": as_of.isoformat(),
-                    "data_kind": "actual_starting_balance",
-                    "starting_balance": money_str(bal),
-                    "expected_income": "0.00",
-                    "expected_spending": "0.00",
-                    "scheduled_obligation_outflows": "0.00",
-                    "scheduled_obligation_inflows": "0.00",
-                    "known_commitments": "0.00",
-                    "unexpected_shock": "0.00",
-                    "planned_savings_contribution": "0.00",
-                    "ending_balance": money_str(bal),
-                    "intra_cycle_delayed_income_trough": money_str(bal),
-                    "shortfall": "0.00" if bal >= D_ZERO else money_str(abs(bal)),
-                }
-            ]
-            first_shortfall_date: Optional[str] = None
-            max_shortfall = D_ZERO if bal >= D_ZERO else abs(bal)
-            if bal < D_ZERO:
-                first_shortfall_date = as_of.isoformat()
-
-            for k in range(1, max(1, horizon_cycles) + 1):
-                win_start = as_of + timedelta(days=(k - 1) * cycle_days)
-                win_end = as_of + timedelta(days=k * cycle_days)
-                infl_factor = (Decimal("1") + cycle_infl_rate) ** k
-                cycle_spend = q2(cycle_spend_base * infl_factor)
-
-                # Obligations & commitments due in window (cycle 1 includes today == win_start plus already-overdue payables)
-                if k == 1:
-                    ob_out = q2(sum((amt for dd, amt, _ in scheduled_payables if dd <= win_end), D_ZERO))
-                    ob_in = q2(sum((amt for dd, amt, _ in scheduled_receivables if win_start <= dd <= win_end), D_ZERO))
-                    cm_out = q2(sum((amt for dd, amt, _ in ccy_commitments if win_start <= dd <= win_end), D_ZERO))
-                else:
-                    ob_out = q2(sum((amt for dd, amt, _ in scheduled_payables if win_start < dd <= win_end), D_ZERO))
-                    ob_in = q2(sum((amt for dd, amt, _ in scheduled_receivables if win_start < dd <= win_end), D_ZERO))
-                    cm_out = q2(sum((amt for dd, amt, _ in ccy_commitments if win_start < dd <= win_end), D_ZERO))
-                sh_out = apply_shock if k == 1 else D_ZERO
-
-                # Delayed income trough: if income arrives `apply_delay` days late in cycle 1,
-                # spending during those delay days drains balance BEFORE income arrives!
-                daily_burn = safe_div(cycle_spend, Decimal(cycle_days), scale="0.0001") or D_ZERO
-                if k == 1 and apply_delay > 0:
-                    delay_drain = q2(daily_burn * Decimal(apply_delay))
-                    trough = q2(bal - delay_drain - ob_out - cm_out - sh_out)
-                else:
-                    trough = q2(bal - cycle_spend - ob_out - cm_out - sh_out + exp_income_per_cycle + ob_in)
-
-                end_bal = q2(bal + exp_income_per_cycle + ob_in - cycle_spend - ob_out - cm_out - sh_out)
-                worst_pt = min(trough, end_bal)
-                shortfall = max(D_ZERO, q2(-worst_pt))
-                if shortfall > D_ZERO:
-                    if first_shortfall_date is None:
-                        first_shortfall_date = (
-                            (win_start + timedelta(days=apply_delay)).isoformat()
-                            if (k == 1 and apply_delay > 0 and trough < D_ZERO)
-                            else win_end.isoformat()
-                        )
-                    max_shortfall = max(max_shortfall, shortfall)
-
-                # Potential savings contribution feasible in this cycle without dipping below 0
-                feasible_savings = min(planned_savings_contrib, max(D_ZERO, end_bal))
-
-                points.append(
-                    {
-                        "cycle_index": k,
-                        "date": win_end.isoformat(),
-                        "data_kind": "forecast",
-                        "starting_balance": money_str(bal),
-                        "expected_income": money_str(exp_income_per_cycle),
-                        "expected_spending": money_str(cycle_spend),
-                        "scheduled_obligation_outflows": money_str(ob_out),
-                        "scheduled_obligation_inflows": money_str(ob_in),
-                        "known_commitments": money_str(cm_out),
-                        "unexpected_shock": money_str(sh_out),
-                        "planned_savings_contribution": money_str(feasible_savings),
-                        "ending_balance": money_str(end_bal),
-                        "intra_cycle_delayed_income_trough": money_str(trough),
-                        "shortfall": money_str(shortfall),
-                    }
-                )
-                bal = end_bal
-
-            # Runway without any new income
-            daily_rate = safe_div(cycle_spend_base, Decimal(cycle_days), scale="0.0001")
-            if starting_spendable <= D_ZERO:
-                runway_days_zero_inc: Optional[int] = 0
-                runway_cycles_zero_inc: Optional[str] = "0.00"
-            elif daily_rate and daily_rate > D_ZERO:
-                runway_days_zero_inc = int((starting_spendable / daily_rate).to_integral_value(rounding=ROUND_HALF_UP))
-                runway_cycles_zero_inc = str(safe_div(starting_spendable, cycle_spend_base, scale="0.01"))
-            else:
-                runway_days_zero_inc = None
-                runway_cycles_zero_inc = None
-
-            # Runway WITH expected income
-            net_burn_per_cycle = q2(cycle_spend_base - exp_income_per_cycle)
-            if net_burn_per_cycle <= D_ZERO and first_shortfall_date is None:
-                runway_with_inc = "sustainable_positive_cashflow"
-            elif net_burn_per_cycle > D_ZERO and starting_spendable > D_ZERO:
-                runway_with_inc = f"{safe_div(starting_spendable, net_burn_per_cycle, scale='0.01')} cycles"
-            elif starting_spendable <= D_ZERO:
-                runway_with_inc = "0.00 cycles (already in deficit)"
-            else:
-                runway_with_inc = "shortfall_in_horizon"
-
-            return {
-                "scenario": scenario_name,
-                "cycle_spending_baseline": money_str(cycle_spend_base),
-                "final_projected_balance": money_str(bal),
-                "runway_days_without_new_income": runway_days_zero_inc,
-                "runway_cycles_without_new_income": runway_cycles_zero_inc,
-                "runway_with_expected_income": runway_with_inc,
-                "shortfall_date": first_shortfall_date,
-                "max_shortfall_amount": money_str(max_shortfall),
-                "projection": points,
+        if start_unallocated is None or start_spendable is None:
+            net_ev_flow = q2(sum((e.amount for e in all_base_events), D_ZERO) - q2(base_dvar * Decimal(horizon_days_span)))
+            currencies_out[ccy] = {
+                "currency": ccy, "status": "unknown_starting_balance", "forecast_kind": "financial_position_and_runway",
+                "horizon_cycles": horizon_cycles, "horizon_days": horizon_days_span, "cycle_days": cycle_days,
+                "starting_position": starting_position, "expected_net_cashflow_over_horizon": money_str(net_ev_flow),
+                "assumptions": {"expected_income_per_cycle": money_str(allow_info["expected_per_cycle"]) if allow_info["expected_per_cycle"] is not None else None, "income_known": allow_info["income_known"], "income_confirmed": allow_info["income_confirmed"], "income_source": allow_info["income_source"], "spending_source": spend_source, "spending_history_status": spend_hist_status, "uncertainty_notes": uncertainty_notes},
+                "upcoming_events": upcoming_ser, "upcoming_events_total_count": len(all_base_events), "scenarios": {}, "what_if_scenarios": {}, "stress_tests": {},
             }
+            continue
 
-        sc_expected = _simulate_scenario("expected", base_cycle_spend, apply_delay=delayed_income_days, apply_shock=shock_amt)
-        sc_lower = _simulate_scenario("lower_spending", low_cycle_spend, apply_delay=delayed_income_days, apply_shock=shock_amt)
-        sc_higher = _simulate_scenario("higher_spending", high_cycle_spend, apply_delay=delayed_income_days, apply_shock=shock_amt)
-
-        # Dedicated stress what-if comparisons (if caller didn't already supply delay/shock, show +14d delay & +25% shock impact!)
-        what_if_delay_days = delayed_income_days if delayed_income_days > 0 else 14
-        what_if_delay = _simulate_scenario(
-            f"what_if_delayed_income_{what_if_delay_days}d",
-            base_cycle_spend,
-            apply_delay=what_if_delay_days,
-            apply_shock=D_ZERO,
+        shock_amt = val["shocks_map"].get(ccy, D_ZERO)
+        eff_shock_date_disp = (
+            val["shock_date"]
+            if (val["shock_date"] is not None and first_fc <= val["shock_date"] <= horizon_end)
+            else first_fc
         )
-        what_if_shock_amt = shock_amt if shock_amt > D_ZERO else q2(base_cycle_spend * Decimal("0.25"))
-        what_if_shock = _simulate_scenario(
-            "what_if_unexpected_expenditure",
-            base_cycle_spend,
-            apply_delay=0,
-            apply_shock=what_if_shock_amt,
-        )
+        if shock_amt > D_ZERO and val["shock_date"] is not None and val["shock_date"] != eff_shock_date_disp:
+            uncertainty_notes.append(
+                f"Specified unexpected_expenditure_date ({val['shock_date'].isoformat()}) lies outside forecast window "
+                f"[{first_fc.isoformat()}, {horizon_end.isoformat()}]; applied on {eff_shock_date_disp.isoformat()}."
+            )
+        raw_low_r = safe_div(low_dvar, base_dvar, scale="0.0001") if base_dvar > D_ZERO else None
+        raw_high_r = safe_div(high_dvar, base_dvar, scale="0.0001") if base_dvar > D_ZERO else None
+        low_ratio = raw_low_r if raw_low_r is not None else Decimal("0.85")
+        high_ratio = raw_high_r if raw_high_r is not None else Decimal("1.15")
 
-        uncertainty_notes: List[str] = []
-        if income_source == "unknown_no_verified_income_history":
-            uncertainty_notes.append(
-                "No verified recurring income found in this currency; expected future income set conservatively to 0.00."
+        scen_ctry_rates = [to_decimal(p["daily_rate"]) for p in applied_loc_periods if not p.get("is_confirmed")]
+        scen_ctry_base = scen_ctry_rates[0] if scen_ctry_rates else None
+
+        def _sim(name: str, dvar: Decimal, ratio: Decimal, **kw: Any) -> Dict[str, Any]:
+            eff_post_var = (scen_ctry_base * ratio).quantize(_D_Q4, rounding=ROUND_HALF_UP) if scen_ctry_base is not None else dvar
+            return _simulate_cashflow_scenario(
+                scenario_name=name, ccy=ccy, as_of=effective_as_of, starting_unallocated=start_unallocated,
+                starting_earmarked_savings=tot_earmarked, cycle_windows=cycle_windows, first_forecast_date=first_fc,
+                horizon_end_date=horizon_end, base_events=all_base_events, daily_var_rate=dvar, scenario_ratio=ratio,
+                essential_var_share=ess_var_share, location_day_rates=loc_day_rates, spending_history_status=spend_hist_status,
+                active_goals=active_goals, post_horizon_daily_burn=eff_post_var + rec_daily_burn, cycle_days_nominal=cycle_days, **kw,
             )
-        if spend_source == "no_spending_history":
-            uncertainty_notes.append("No spending history found in this currency; projected expenses are 0.00.")
-        if scheduled_receivables:
-            uncertainty_notes.append(
-                f"{len(scheduled_receivables)} receivable(s) with explicit due dates are included; actual collection timing may vary."
-            )
+
+        base_drop_unc = not include_uncertain_receivables
+        sc_expected = _sim("expected", base_dvar, _D_ONE, delay_allowance_days=delayed_income_days, shock_amount=shock_amt, shock_date=val["shock_date"], annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc)
+        sc_lower = _sim("lower_spending", low_dvar, low_ratio, delay_allowance_days=delayed_income_days, shock_amount=shock_amt, shock_date=val["shock_date"], annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc)
+        sc_higher = _sim("higher_spending", high_dvar, high_ratio, delay_allowance_days=delayed_income_days, shock_amount=shock_amt, shock_date=val["shock_date"], annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc)
+
+        clean_base = delayed_income_days == 0 and shock_amt == D_ZERO
+        has_unc_rec = any(e.classification in ("expected_reimbursement", "refundable_deposit_return") and e.amount > D_ZERO and not e.is_confirmed for e in all_base_events)
+        has_travel = bool(loc_day_rates) or any(e.classification == "travel_expenditure" for e in all_base_events)
+
+        wi_no_inc = _sim("no_additional_income", base_dvar, _D_ONE, drop_all_future_income=True, drop_uncertain_receipts=True, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, allocate_savings=False, detailed=False)
+        wi_delay_days = delayed_income_days if delayed_income_days > 0 else 14
+        wi_delay = sc_expected if (delayed_income_days > 0 and shock_amt == D_ZERO) else _sim(f"delayed_allowance_{wi_delay_days}d", base_dvar, _D_ONE, delay_allowance_days=wi_delay_days, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+        wi_reduced = _sim("reduced_allowance", base_dvar, _D_ONE, allowance_scale=_D_ONE - val["allowance_reduction_pct"] / D_HUNDRED, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+        wi_shock_amt = shock_amt if shock_amt > D_ZERO else q2(max(base_dvar * Decimal(cycle_days), D_ZERO) * Decimal("0.25"))
+        wi_shock = sc_expected if (shock_amt > D_ZERO and delayed_income_days == 0) else _sim("unexpected_expenditure", base_dvar, _D_ONE, shock_amount=wi_shock_amt, shock_date=val["shock_date"], annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+        wi_travel = sc_expected if (clean_base and not has_travel) else _sim("increased_travel_costs", base_dvar, _D_ONE, travel_scale=_D_ONE + val["travel_cost_increase_pct"] / D_HUNDRED, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+        wi_essential = _sim("increased_essential_expenditure", base_dvar, _D_ONE, essential_scale=_D_ONE + val["essential_cost_increase_pct"] / D_HUNDRED, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+        wi_failed_reimb = sc_expected if (clean_base and (base_drop_unc or not has_unc_rec)) else _sim("failed_reimbursement", base_dvar, _D_ONE, drop_uncertain_receipts=True, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, detailed=False)
+        shock_infl_pct = val["inflation_shock_pct"] if val["inflation_shock_pct"] is not None else Decimal("10")
+        eff_shock_infl_pct = max(owner_infl_pct, shock_infl_pct) if owner_infl_pct is not None else shock_infl_pct
+        eff_shock_infl = eff_shock_infl_pct / D_HUNDRED
+        wi_infl = sc_expected if (clean_base and eff_shock_infl == base_annual_infl and owner_infl_var_share == _D_ONE) else _sim("inflation_shock", base_dvar, _D_ONE, annual_inflation_rate=eff_shock_infl, inflation_var_share=_D_ONE, drop_uncertain_receipts=base_drop_unc, detailed=False)
+
+        wi_no_inc_low = _sim("no_additional_income_lower", low_dvar, low_ratio, drop_all_future_income=True, drop_uncertain_receipts=True, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, allocate_savings=False, detailed=False)
+        wi_no_inc_high = _sim("no_additional_income_higher", high_dvar, high_ratio, drop_all_future_income=True, drop_uncertain_receipts=True, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, allocate_savings=False, detailed=False)
+        for sc_obj, ni_obj in ((sc_expected, wi_no_inc), (sc_lower, wi_no_inc_low), (sc_higher, wi_no_inc_high)):
+            sc_obj["runway_days_without_new_income"] = ni_obj["runway_days_without_new_income"]
+            sc_obj["runway_cycles_without_new_income"] = ni_obj["runway_cycles_without_new_income"]
+            sc_obj["runway_basis"] = ni_obj["runway_basis"]
+
+        backtest = _run_financial_position_backtest(work_ds=work_ds, ccy=ccy, completed_full=completed_full_all, acct_bal_by_day=hist["acct_bal_by_day"], first_tx_before=hist["first_tx_before"], held_obs=hist["held_obs"], cyc_spend=hist["cyc_spend"], reg_allow_by_cyc=hist["reg_allow_by_cyc"], dataset_as_of=dataset.as_of_date)
+        reconciliation = {
+            "starting_spendable_reconciled": q2(total_cash - held_tot) == start_spendable,
+            "unallocated_liquidity_reconciled": q2(start_spendable - tot_earmarked) == start_unallocated,
+            "expected_ending_balance_reconciled": bool(sc_expected["reconciled"]),
+            "all_invariants_reconciled": q2(total_cash - held_tot) == start_spendable and q2(start_spendable - tot_earmarked) == start_unallocated and bool(sc_expected["reconciled"]),
+        }
 
         currencies_out[ccy] = {
-            "currency": ccy,
-            "status": "ok",
-            "forecast_kind": "financial_position_and_runway",
-            "horizon_cycles": horizon_cycles,
-            "cycle_days": cycle_days,
-            "starting_position": {
-                "data_kind": "actual",
-                "total_active_cash_balance": money_str(total_cash),
-                "held_funds_for_others_excluded": money_str(held_funds),
-                "starting_spendable_balance": money_str(starting_spendable),
-                "allocated_savings_earmarked": money_str(allocated_savings),
-                "unallocated_spendable_liquidity": money_str(unallocated_liquidity),
+            "currency": ccy, "status": "ok", "forecast_kind": "financial_position_and_runway",
+            "horizon_cycles": horizon_cycles, "horizon_days": horizon_days_span, "horizon_start_date": first_fc.isoformat(), "horizon_end_date": horizon_end.isoformat(), "cycle_days": cycle_days,
+            "starting_position": starting_position,
+            "income_intelligence": {
+                "expected_regular_allowance_per_cycle": money_str(allow_info["expected_per_cycle"]) if allow_info["expected_per_cycle"] is not None else None,
+                "income_known": allow_info["income_known"], "income_confirmed": allow_info["income_confirmed"], "income_source": allow_info["income_source"],
+                "allowance_change_detected": allow_info["allowance_change_detected"],
+                "previous_allowance_level": money_str(allow_info["previous_allowance_level"]) if allow_info["previous_allowance_level"] is not None else None,
+                "current_cycle_regular_allowance_received": money_str(allow_info["active_cycle_regular_allowance_received"]),
+                "current_cycle_partial_allowance_detected": allow_info["partial_current_cycle_allowance"],
+                "current_cycle_missing_allowance_detected": allow_info["missing_current_cycle_allowance"],
+                "multi_allowance_completed_cycles": allow_info["multi_allowance_cycles"],
+                "historical_inflows_separated": {k: money_str(q2(v)) for k, v in hist["inflows_all"].items()},
+            },
+            "obligations_disclosure": {
+                "held_funds_excluded_from_future_outflows": money_str(held_tot),
+                "overdue_payables_scheduled_immediately": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "due_date": o["due_date"].isoformat(), "remaining_amount": money_str(o["remaining_amount"])} for o in hist["overdue_payables"]],
+                "overdue_receivables_excluded_from_projection": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "due_date": o["due_date"].isoformat(), "remaining_amount": money_str(o["remaining_amount"])} for o in hist["overdue_receivables"]],
+                "undated_payables": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "remaining_amount": money_str(o["remaining_amount"])} for o in hist["undated_payables"]],
+                "undated_receivables": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "remaining_amount": money_str(o["remaining_amount"])} for o in hist["undated_receivables"]],
+                "unscheduled_shared_reimbursements": ev_bundle["unscheduled_reimbursements"],
+                "historical_obligation_limitations": hist["ob_limitations"],
+            },
+            "inflation_and_geography": {
+                "observed_historical_inflation_pct": obs_infl_pct, "observed_inflation_market": mkt_lbl,
+                "observed_inflation_note": "Historical observed price change only; not automatically extrapolated as guaranteed future inflation.",
+                "owner_future_inflation_assumption_pct": str(owner_infl_pct) if owner_infl_pct is not None else None,
+                "owner_future_inflation_categories": sorted(owner_infl_cats) if owner_infl_cats is not None else None,
+                "owner_future_inflation_variable_share": str(owner_infl_var_share),
+                "inflation_shock_scenario_pct": str(eff_shock_infl_pct),
+                "confirmed_future_location_periods": applied_loc_periods,
+            },
+            "runway_summary": {
+                "current_unallocated_spendable_cash": money_str(start_unallocated),
+                "current_spendable_cash_including_savings": money_str(start_spendable),
+                "days_until_first_shortfall_expected": sc_expected["days_until_first_shortfall"],
+                "first_shortfall_date_expected": sc_expected["shortfall_date"],
+                "lowest_projected_balance_expected": sc_expected["lowest_projected_balance"],
+                "lowest_projected_balance_date_expected": sc_expected["lowest_projected_balance_date"],
+                "max_funding_shortfall_expected": sc_expected["max_shortfall_amount"],
+                "runway_days_without_additional_income": wi_no_inc["runway_days_without_new_income"],
+                "runway_basis_without_additional_income": wi_no_inc["runway_basis"],
+                "runway_with_expected_income": sc_expected["runway_with_expected_income"],
+                "projected_savings_contribution_capacity": sc_expected["projected_savings_contribution_capacity"],
+                "ending_unallocated_balance_expected": sc_expected["final_projected_unallocated_liquidity"],
+                "ending_spendable_cash_expected": sc_expected["final_projected_spendable_cash"],
+                "ending_earmarked_savings_expected": sc_expected["final_projected_earmarked_savings"],
+                "shortfall_contributors": sc_expected["shortfall_contributors"],
             },
             "assumptions": {
-                "expected_income_per_cycle": money_str(exp_income_per_cycle),
-                "income_source": income_source,
-                "spending_source": spend_source,
-                "measured_personal_inflation_pct": str(measured_infl_pct) if measured_infl_pct is not None else None,
-                "extra_inflation_shock_pct": str(extra_shock) if extra_shock != D_ZERO else None,
-                "planned_savings_contribution_per_cycle": money_str(planned_savings_contrib),
+                "expected_income_per_cycle": money_str(allow_info["expected_per_cycle"]) if allow_info["expected_per_cycle"] is not None else None,
+                "income_known": allow_info["income_known"], "income_source": allow_info["income_source"],
+                "spending_source": spend_source, "spending_history_status": spend_hist_status,
+                "measured_personal_inflation_pct": obs_infl_pct,
+                "owner_future_inflation_pct": str(owner_infl_pct) if owner_infl_pct is not None else None,
+                "extra_inflation_shock_pct": str(val["inflation_shock_pct"]) if val["inflation_shock_pct"] is not None else None,
+                "planned_savings_contribution_per_cycle": money_str(tot_planned_sav),
                 "delayed_income_days_applied": delayed_income_days,
                 "unexpected_expenditure_applied": money_str(shock_amt),
+                "unexpected_expenditure_date": eff_shock_date_disp.isoformat() if shock_amt > D_ZERO else None,
+                "include_uncertain_receivables_in_expected": include_uncertain_receivables,
+                "intraday_ordering_assumption": "outflows_before_inflows_conservative_check",
                 "uncertainty_notes": uncertainty_notes,
             },
-            "scenarios": {
-                "expected": sc_expected,
-                "lower_spending": sc_lower,
-                "higher_spending": sc_higher,
+            "data_completeness": {
+                "balances_known": bal_snap["balances_known"], "all_active_balances_known": bal_snap["all_active_balances_known"],
+                "unknown_balance_account_count": len(bal_snap["unknown_balance_accounts"]), "completed_prior_full_cycles": len(completed_full_all),
+                "income_known": allow_info["income_known"], "spending_history_status": spend_hist_status,
+                "historical_obligation_limitations_count": len(hist["ob_limitations"]),
+            },
+            "deduplication_summary": {
+                "skipped_already_posted_schedules": ev_bundle["skipped_posted"],
+                "skipped_or_paid_commitments": ev_bundle["skipped_commitments"],
+                "suppressed_duplicate_recurring": ev_bundle["suppressed_recurring"],
+            },
+            "upcoming_events": upcoming_ser, "upcoming_events_total_count": len(all_base_events), "upcoming_events_truncated": len(all_base_events) > len(upcoming_ser),
+            "scenarios": {"expected": sc_expected, "lower_spending": sc_lower, "higher_spending": sc_higher},
+            "what_if_scenarios": {
+                "no_additional_income": _wi_summary(wi_no_inc, {"assumption": "zero_future_income_conservative"}, include_runway=True),
+                "delayed_allowance": _wi_summary(wi_delay, {"delay_days": wi_delay_days, "income_delayed_beyond_horizon": wi_delay["income_delayed_beyond_horizon"]}),
+                "reduced_allowance": _wi_summary(wi_reduced, {"reduction_pct": str(val["allowance_reduction_pct"])}),
+                "unexpected_expenditure": _wi_summary(wi_shock, {"shock_amount": money_str(wi_shock_amt), "assumption_date": eff_shock_date_disp.isoformat()}),
+                "increased_travel_costs": _wi_summary(wi_travel, {"increase_pct": str(val["travel_cost_increase_pct"])}),
+                "increased_essential_expenditure": _wi_summary(wi_essential, {"increase_pct": str(val["essential_cost_increase_pct"])}),
+                "failed_reimbursement": _wi_summary(wi_failed_reimb, {"uncertain_receipts_excluded_total": wi_failed_reimb["uncertain_receipts_excluded_total"]}),
+                "inflation_shock": _wi_summary(wi_infl, {"annual_inflation_shock_pct": str(eff_shock_infl_pct)}),
             },
             "stress_tests": {
                 "delayed_income": {
-                    "delay_days": what_if_delay_days,
-                    "cycle1_trough_balance": what_if_delay["projection"][1]["intra_cycle_delayed_income_trough"]
-                    if len(what_if_delay["projection"]) > 1
-                    else money_str(starting_spendable),
-                    "shortfall_date": what_if_delay["shortfall_date"],
-                    "max_shortfall_amount": what_if_delay["max_shortfall_amount"],
+                    "delay_days": wi_delay_days, "cycle1_trough_balance": wi_delay["lowest_projected_balance"],
+                    "lowest_balance_date": wi_delay["lowest_projected_balance_date"], "shortfall_date": wi_delay["shortfall_date"],
+                    "max_shortfall_amount": wi_delay["max_shortfall_amount"], "income_delayed_beyond_horizon": wi_delay["income_delayed_beyond_horizon"],
                 },
                 "unexpected_expenditure": {
-                    "shock_amount": money_str(what_if_shock_amt),
-                    "final_projected_balance": what_if_shock["final_projected_balance"],
-                    "shortfall_date": what_if_shock["shortfall_date"],
-                    "max_shortfall_amount": what_if_shock["max_shortfall_amount"],
+                    "shock_amount": money_str(wi_shock_amt), "assumption_date": eff_shock_date_disp.isoformat(),
+                    "final_projected_balance": wi_shock["final_projected_balance"], "lowest_projected_balance": wi_shock["lowest_projected_balance"],
+                    "shortfall_date": wi_shock["shortfall_date"], "max_shortfall_amount": wi_shock["max_shortfall_amount"],
                 },
             },
+            "historical_backtest": backtest, "reconciliation": reconciliation,
         }
 
         charts_out[ccy] = {
             "balance_projection_runway": {
-                "chart_type": "line",
-                "title": f"Projected Spendable Balance & Runway ({ccy})",
-                "currency": ccy,
-                "dates": [pt["date"] for pt in sc_expected["projection"]],
+                "chart_type": "line", "title": f"Projected Unallocated Cash Balance & Runway ({ccy})", "currency": ccy,
+                "zero_reference_line": "0.00", "dates": [pt["date"] for pt in sc_expected["projection"]],
                 "expected_balances": [pt["ending_balance"] for pt in sc_expected["projection"]],
                 "lower_spending_balances": [pt["ending_balance"] for pt in sc_lower["projection"]],
                 "higher_spending_balances": [pt["ending_balance"] for pt in sc_higher["projection"]],
+                "expected_spendable_cash": [pt["projected_spendable_cash"] for pt in sc_expected["projection"]],
+                "expected_earmarked_savings": [pt["projected_earmarked_savings"] for pt in sc_expected["projection"]],
             }
         }
 
+    optional_consolidated = (
+        _build_optional_consolidated_view(
+            target_ccy=val["consolidation_currency"], currencies_out=currencies_out,
+            raw_fx=fx_rates_override if fx_rates_override is not None else (cfg.get("fx_rates") or {}),
+            effective_as_of=effective_as_of, fx_transfer_fee_pct=val["fx_transfer_fee_pct"],
+        )
+        if val["consolidation_currency"] is not None else None
+    )
+
     return {
-        "feature": "financial_forecasting",
-        "as_of_date": as_of.isoformat(),
-        "distinction": "Projects future spendable cash balance and financial runway (distinct from expense-only spending forecasts).",
-        "currencies": currencies_out,
-        "charts": charts_out,
+        "feature": "financial_forecasting", "status": "ok",
+        "as_of_date": effective_as_of.isoformat(), "requested_as_of_date": requested_as_of.isoformat(),
+        "dataset_verified_cutoff": dataset.as_of_date.isoformat(), "as_of_date_exceeds_dataset_cutoff": exceeds_cutoff,
+        "distinction": "Projects future spendable & unallocated cash balance, dated cash flows, and financial runway (distinct from expense-only spending forecasts).",
+        "estimate_disclaimer": "All financial forecasts, runway durations, and scenario projections are deterministic estimates based on verified canonical history and stated assumptions, not guarantees.",
+        "currency_isolation": "strict_per_currency_no_automatic_cross_currency_offset",
+        "warnings": warnings, "currencies": currencies_out,
+        "optional_consolidated_view": optional_consolidated, "charts": charts_out,
     }

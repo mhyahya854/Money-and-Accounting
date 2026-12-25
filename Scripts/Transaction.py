@@ -3637,6 +3637,14 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         end_d = date.fromisoformat(args.period_end) if args.period_end else None
         ds = load_intelligence_dataset(paths, registry, as_of_date=as_of_d)
         feat = args.intel_feature or "all"
+        shock_map: Optional[Dict[str, str]] = None
+        if args.unexpected_expenditure:
+            shock_map = {}
+            for part in str(args.unexpected_expenditure).split(","):
+                if ":" not in part:
+                    raise ValueError(f"Expected CCY:AMOUNT in --unexpected-expenditure, got {part!r}.")
+                k_ccy, v_amt = part.split(":", 1)
+                shock_map[k_ccy.strip().upper()] = v_amt.strip()
 
         if feat == "all":
             rep = generate_full_intelligence_report(
@@ -3649,7 +3657,12 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 currency=args.currency,
                 country=args.country,
                 horizon_cycles=args.horizon_cycles,
+                horizon_days=args.horizon_days,
                 delayed_income_days=args.delayed_income_days,
+                unexpected_expenditure=shock_map,
+                unexpected_expenditure_date=args.unexpected_expenditure_date,
+                inflation_shock_pct=args.inflation_shock_pct,
+                scenario_country=args.scenario_country,
                 interval=args.interval,
                 forecast_days_override=args.forecast_days,
                 trip_id=args.trip_id,
@@ -3752,8 +3765,37 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             )
             return {"ok": tr_res.get("status", "ok") == "ok", **tr_res}
         if feat == "financial-forecast":
-            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency, as_of_date=as_of_d)
-            return {"ok": True, **forecast_financial_position(ds, inflation_report=inf_r, currency=args.currency, horizon_cycles=args.horizon_cycles, delayed_income_days=args.delayed_income_days)}
+            subs_r = analyze_subscriptions(ds, currency=args.currency, as_of_date=as_of_d)
+            sf_r = forecast_spending(ds, subscription_report=subs_r, currency=args.currency)
+            inf_r = analyze_personal_inflation(
+                ds, country=args.country, currency=args.currency, as_of_date=as_of_d, subscription_report=subs_r
+            )
+            tr_r = (
+                analyze_travel_expenditure(ds, currency=args.currency, as_of_date=as_of_d, inflation_report=inf_r)
+                if (args.scenario_country or (ds.config.get("future_locations") if isinstance(ds.config, dict) else None) or (ds.config.get("travel_trips") if isinstance(ds.config, dict) else None))
+                else None
+            )
+            return {
+                "ok": True,
+                **forecast_financial_position(
+                    ds,
+                    spending_forecast_report=sf_r,
+                    subscription_report=subs_r,
+                    inflation_report=inf_r,
+                    travel_report=tr_r,
+                    currency=args.currency,
+                    country=args.country,
+                    as_of_date=as_of_d,
+                    horizon_cycles=args.horizon_cycles,
+                    horizon_days=args.horizon_days,
+                    delayed_income_days=args.delayed_income_days,
+                    unexpected_expenditure=shock_map,
+                    unexpected_expenditure_date=args.unexpected_expenditure_date,
+                    inflation_shock_pct=args.inflation_shock_pct,
+                    scenario_country=args.scenario_country,
+                    consolidation_currency=args.comparison_currency,
+                ),
+            }
         if feat == "debts":
             return {"ok": True, **analyze_debts(ds, currency=args.currency, as_of_date=as_of_d)}
         if feat == "savings-goals":
@@ -3887,7 +3929,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--duplicate-window-hours", type=int, default=48, help="Duplicate-charge detection window in hours (default: 48).")
     p.add_argument("--max-alerts", type=int, default=10_000, help="Maximum retained alert details in Anomaly Detection output (default: 10000).")
     p.add_argument("--horizon-cycles", type=int, default=6, help="Projection horizon in income cycles.")
+    p.add_argument("--horizon-days", type=int, default=None, help="Optional explicit projection horizon cap in days.")
     p.add_argument("--delayed-income-days", type=int, default=0, help="What-if delayed income days for runway stress test.")
+    p.add_argument("--unexpected-expenditure", default=None, help="Optional comma-separated CCY:AMOUNT shock map (e.g. MYR:250.00).")
+    p.add_argument("--unexpected-expenditure-date", default=None, help="Optional ISO YYYY-MM-DD date for unexpected expenditure scenario.")
+    p.add_argument("--inflation-shock-pct", default=None, help="Optional annual inflation stress-test percentage (e.g. 10).")
+    p.add_argument("--scenario-country", default=None, help="Optional explicit country scenario using Feature 7 verified living-cost patterns.")
     p.add_argument("--export-dir", default=None, help="Optional project-relative directory to export JSON/HTML/XLSX intelligence reports.")
     p.add_argument("--obligation-id", default=None, help="Obligation ID (e.g., OB-05-01) for due-date updates.")
     p.add_argument("--due-date", default=None, help="Explicitly agreed ISO YYYY-MM-DD due date (omit to clear).")

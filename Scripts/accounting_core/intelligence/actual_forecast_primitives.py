@@ -9,7 +9,7 @@ Upstream provenance:
 - License: MIT
 - Local archive: C:\\Users\\mhyah\\Desktop\\Finance Scripts Test\\Actual Budget
   (preserved under owner-authorized local path because external drive E: was not
-  mounted during Feature 2 implementation; reused untouched in Features 3 and 5)
+  mounted during Feature 2 implementation; reused untouched in Features 3, 5, and 8)
 - Adapted source files:
   - packages/loot-core/src/server/schedules/occurrences.ts (`getScheduleDates`)
   - packages/loot-core/src/shared/schedules.ts (`recurConfigToRSchedule` short-month
@@ -19,7 +19,12 @@ Upstream provenance:
   - packages/loot-core/src/server/forecast/forecast-schedules.ts
     (`getFutureOccurrenceDates`, `buildFutureScheduleOccurrences`)
   - packages/loot-core/src/server/forecast/forecast-projection.ts
-    (`buildForecastDateContext`, `indexScheduleOccurrences`)
+    (`buildForecastDateContext`, `indexScheduleOccurrences`,
+    `buildAccountForecastDataPoints`, `calculateLowestBalance`, `projectForecastData`)
+  - packages/loot-core/src/server/forecast/forecast-tracking-budget.ts
+    (`projectTrackingBudgetForecast`)
+  - packages/loot-core/src/server/forecast/forecast-accounts.ts
+    (active account balance aggregation model, without AQL/SQLite)
   - packages/loot-core/src/server/schedules/find-schedules.ts
     (`getRank`, `matchSchedules`, `schedulesForPattern`, `weekly`, `every2weeks`,
     `monthly`, `monthlyLastDay`, `findStartDate`, `findSchedules`)
@@ -79,7 +84,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..money import allocate_proportional
 from .fava_primitives import ONE_DAY
@@ -1784,3 +1789,249 @@ def compute_priority_budget_allocations(
     return PriorityAllocationSummary(
         avail_start, tot_need, tot_funded, tot_rem, _q2(tot_funded + tot_rem), tot_unfunded, avail, False, items_out,
     )
+
+
+# =============================================================================
+# Feature 8 Dated Cash-Flow & Runway Primitives (adapted from Actual Budget
+# forecast-projection.ts and forecast-tracking-budget.ts)
+# =============================================================================
+
+
+@dataclass(frozen=True, slots=True)
+class CashFlowEvent:
+    """Single dated cash-flow event with explicit classification, confirmation, and source."""
+
+    event_date: date
+    amount: Decimal  # Signed: >0 inflow, <0 outflow
+    currency: str
+    classification: str
+    name: str
+    source: str
+    is_confirmed: bool = False
+    is_essential: bool = False
+    schedule_id: Optional[str] = None
+    reference_id: Optional[str] = None
+    category: Optional[str] = None
+    personal_amount: Optional[Decimal] = None
+
+
+@dataclass(frozen=True, slots=True)
+class DailyBalancePoint:
+    """Single calendar day's balance trajectory and conservative intraday liquidity low."""
+
+    point_date: date
+    opening_balance: Decimal
+    inflows: Decimal
+    outflows: Decimal  # Non-negative magnitude of outflows on this day
+    net_change: Decimal
+    ending_balance: Decimal
+    intraday_low_balance: Decimal  # Conservative ordering: all day outflows before day inflows
+    events: Tuple[CashFlowEvent, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LowestBalanceResult:
+    """Minimum projected balance and exact date (`calculateLowestBalance`)."""
+
+    balance: Decimal
+    low_date: date
+    is_intraday_low: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CashFlowProjectionResult:
+    """Complete dated daily balance trajectory and shortfall envelope (`projectForecastData`)."""
+
+    starting_balance: Decimal
+    start_date: date
+    end_date: date
+    data_points: Tuple[DailyBalancePoint, ...]
+    lowest_end_of_day: LowestBalanceResult
+    lowest_intraday: LowestBalanceResult
+    first_shortfall_date: Optional[date]
+    first_intraday_shortfall_date: Optional[date]
+    max_shortfall: Decimal
+    max_intraday_shortfall: Decimal
+    ending_balance: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class TrackingBudgetPeriod:
+    """Cycle/period income-vs-expense summary (`forecast-tracking-budget.ts`)."""
+
+    label: str
+    end_date: date
+    budgeted_income: Decimal
+    budgeted_expenses: Decimal
+
+
+def calculate_lowest_balance(
+    points: Sequence[DailyBalancePoint],
+    fallback_date: date,
+    fallback_balance: Decimal,
+    *,
+    use_intraday: bool = False,
+) -> LowestBalanceResult:
+    """Find the earliest date reaching the minimum balance without floating-point Infinity.
+
+    Adapted from Actual Budget `calculateLowestBalance` (`forecast-projection.ts`).
+    """
+    fb = _q2(fallback_balance)
+    if not points:
+        return LowestBalanceResult(balance=fb, low_date=fallback_date, is_intraday_low=use_intraday)
+    best_bal = points[0].intraday_low_balance if use_intraday else points[0].ending_balance
+    best_d = points[0].point_date
+    for pt in points[1:]:
+        cand = pt.intraday_low_balance if use_intraday else pt.ending_balance
+        if cand < best_bal:
+            best_bal = cand
+            best_d = pt.point_date
+    return LowestBalanceResult(balance=_q2(best_bal), low_date=best_d, is_intraday_low=use_intraday)
+
+
+def project_dated_cashflow(
+    *,
+    starting_balance: Decimal,
+    start_date: date,
+    end_date: date,
+    events: Sequence[CashFlowEvent],
+    daily_variable_by_day: Optional[Callable[[date], Tuple[Decimal, str, str]]] = None,
+    currency: str = "",
+    record_variable_events: bool = True,
+) -> CashFlowProjectionResult:
+    """Project day-by-day running balances and shortfalls over inclusive `[start_date, end_date]`.
+
+    Adapted from Actual Budget `projectForecastData` & `buildAccountForecastDataPoints`
+    (`forecast-projection.ts`), extended with exact unrounded variable-rate accumulation
+    (zero daily quantization drift) and conservative same-day outflows-before-inflows
+    intraday trough detection so unknown intraday ordering never hides a liquidity shortfall.
+    """
+    start_q = _q2(starting_balance)
+    if end_date < start_date:
+        fb_eod = LowestBalanceResult(balance=start_q, low_date=start_date, is_intraday_low=False)
+        fb_intra = LowestBalanceResult(balance=start_q, low_date=start_date, is_intraday_low=True)
+        sf_d = start_date if start_q < _D_ZERO else None
+        sf_m = abs(start_q) if start_q < _D_ZERO else _D_ZERO_Q2
+        return CashFlowProjectionResult(start_q, start_date, end_date, (), fb_eod, fb_intra, sf_d, sf_d, sf_m, sf_m, start_q)
+
+    events_by_day: Dict[date, List[CashFlowEvent]] = {}
+    for ev in events:
+        if start_date <= ev.event_date <= end_date:
+            events_by_day.setdefault(ev.event_date, []).append(ev)
+
+    points: List[DailyBalancePoint] = []
+    cum_var_raw = _D_ZERO
+    prev_var_q = _D_ZERO_Q2
+    running_bal = start_q
+    first_sf: Optional[date] = None
+    first_intra_sf: Optional[date] = None
+    max_sf = _D_ZERO_Q2
+    max_intra_sf = _D_ZERO_Q2
+
+    cur_d = start_date
+    while cur_d <= end_date:
+        open_bal = running_bal
+        day_in = _D_ZERO
+        day_out = _D_ZERO
+        day_evs: List[CashFlowEvent] = list(events_by_day.get(cur_d, ()))
+
+        for ev in day_evs:
+            aq = _q2(ev.amount)
+            if aq > _D_ZERO:
+                day_in += aq
+            elif aq < _D_ZERO:
+                day_out += -aq
+
+        if daily_variable_by_day is not None:
+            var_rate, var_cls, var_src = daily_variable_by_day(cur_d)
+            if var_rate > _D_ZERO:
+                cum_var_raw += var_rate
+                new_var_q = _q2(cum_var_raw)
+                var_today = _q2(new_var_q - prev_var_q)
+                prev_var_q = new_var_q
+                if var_today > _D_ZERO:
+                    day_out += var_today
+                    if record_variable_events:
+                        day_evs.append(
+                            CashFlowEvent(
+                                event_date=cur_d,
+                                amount=-var_today,
+                                currency=currency,
+                                classification=var_cls,
+                                name="Projected Variable Expenditure" if var_cls == "variable_spending" else "Projected Location Expenditure",
+                                source=var_src,
+                                is_confirmed=False,
+                                is_essential=False,
+                            )
+                        )
+
+        day_in_q = _q2(day_in)
+        day_out_q = _q2(day_out)
+        net_q = _q2(day_in_q - day_out_q)
+        intra_low = _q2(open_bal - day_out_q)
+        running_bal = _q2(open_bal + net_q)
+
+        if running_bal < _D_ZERO:
+            if first_sf is None:
+                first_sf = cur_d
+            if -running_bal > max_sf:
+                max_sf = -running_bal
+        if intra_low < _D_ZERO:
+            if first_intra_sf is None:
+                first_intra_sf = cur_d
+            if -intra_low > max_intra_sf:
+                max_intra_sf = -intra_low
+
+        points.append(
+            DailyBalancePoint(
+                point_date=cur_d,
+                opening_balance=open_bal,
+                inflows=day_in_q,
+                outflows=day_out_q,
+                net_change=net_q,
+                ending_balance=running_bal,
+                intraday_low_balance=intra_low,
+                events=tuple(day_evs),
+            )
+        )
+        if cur_d == date.max:
+            break
+        cur_d = cur_d + ONE_DAY
+
+    low_eod = calculate_lowest_balance(points, start_date, start_q, use_intraday=False)
+    low_intra = calculate_lowest_balance(points, start_date, start_q, use_intraday=True)
+    return CashFlowProjectionResult(
+        starting_balance=start_q,
+        start_date=start_date,
+        end_date=end_date,
+        data_points=tuple(points),
+        lowest_end_of_day=low_eod,
+        lowest_intraday=low_intra,
+        first_shortfall_date=first_sf,
+        first_intraday_shortfall_date=first_intra_sf,
+        max_shortfall=_q2(max_sf),
+        max_intraday_shortfall=_q2(max_intra_sf),
+        ending_balance=running_bal,
+    )
+
+
+def project_tracking_budget_forecast(
+    *,
+    starting_balance: Decimal,
+    start_date: date,
+    periods: Sequence[TrackingBudgetPeriod],
+) -> Tuple[Tuple[Tuple[str, date, Decimal], ...], LowestBalanceResult]:
+    """Cycle/period-level budgeted balance rollup (`forecast-tracking-budget.ts`)."""
+    running = _q2(starting_balance)
+    if not periods:
+        return (), LowestBalanceResult(balance=running, low_date=start_date, is_intraday_low=False)
+    pts: List[Tuple[str, date, Decimal]] = []
+    best_bal = running
+    best_d = start_date
+    for per in periods:
+        running = _q2(running + _q2(per.budgeted_income) - _q2(per.budgeted_expenses))
+        pts.append((per.label, per.end_date, running))
+        if running < best_bal:
+            best_bal = running
+            best_d = per.end_date
+    return tuple(pts), LowestBalanceResult(balance=best_bal, low_date=best_d, is_intraday_low=False)

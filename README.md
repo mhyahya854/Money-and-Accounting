@@ -230,7 +230,8 @@ python Scripts\Transaction.py --command intelligence --intel-feature anomalies -
 python Scripts\Transaction.py --command intelligence --intel-feature anomalies --anomaly-mode retrospective --duplicate-window-hours 48 --country "Malaysia"
 python Scripts\Transaction.py --command intelligence --intel-feature travel --as-of-date 2027-03-10 --country "Saudi Arabia"
 python Scripts\Transaction.py --command intelligence --intel-feature travel --trip-id "P-KSA-1" --comparison-currency MYR
-python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-cycles 6 --delayed-income-days 10
+python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-cycles 6 --delayed-income-days 14
+python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-days 90 --unexpected-expenditure "MYR:250.00" --unexpected-expenditure-date 2027-02-15 --inflation-shock-pct 10 --scenario-country "Malaysia"
 
 # Prospective Savings Goal configuration & optional explicit Obligation Due Dates (owner-approved)
 python Scripts\Transaction.py --command set-goal --payload goal.json --approve
@@ -319,6 +320,6 @@ git config core.hooksPath .githooks
 
 - **PaddleOCR** (`v3.8.0`, commit `5cf92330404ea5860077b488557bdce2268e980e`): `https://github.com/PaddlePaddle/PaddleOCR` — Apache-2.0 (complete offline source archived separately on external drive `E:\Source Codes\PaddleOCR\`).
 - **PaddlePaddle** (`3.4.0` CPU) & **PaddleX** (`3.8.0`): Apache-2.0.
-- **Actual Budget** (`v26.4.0-1266-g9f48aa39b`, commit `9f48aa39b69ba1c28b1b2124dfa689f04613e4df`): `https://github.com/actualbudget/actual` — MIT (`Copyright James Long`; bounded schedule recurrence, pattern discovery, observation-window trimming, settled-occurrence accounting, and priority/remainder budgeting primitives adapted in `Scripts/accounting_core/intelligence/actual_forecast_primitives.py`).
+- **Actual Budget** (`v26.4.0-1266-g9f48aa39b`, commit `9f48aa39b69ba1c28b1b2124dfa689f04613e4df`): `https://github.com/actualbudget/actual` — MIT (`Copyright James Long`; bounded schedule recurrence, pattern discovery, observation-window trimming, settled-occurrence accounting, priority/remainder budgeting, and dated cash-flow projection/lowest-balance/tracking-budget forecasting primitives adapted in `Scripts/accounting_core/intelligence/actual_forecast_primitives.py`).
 - **Fava** (commit `80e87ed`): `https://github.com/beancount/fava` — MIT (currency-separated inventory, hierarchical category tree, calendar interval, binary-search date-slicing, and cumulative line-chart primitives adapted in `Scripts/accounting_core/intelligence/fava_primitives.py` and reused across Feature 1 Spending Analysis and Feature 7 Travel Expenditure Analysis).
 - **OpenPyXL**: MIT. **Pillow**: MIT-CMU. **PyMuPDF**: AGPL-3.0. **PyYAML**: MIT. **pytest**: MIT.

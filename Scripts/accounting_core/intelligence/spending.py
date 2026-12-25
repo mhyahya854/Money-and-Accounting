@@ -841,7 +841,29 @@ _CADENCE_MONTH_STEPS: Dict[str, Tuple[str, int]] = {
     "semiannual": ("monthly", 6),
     "annual": ("yearly", 1),
 }
-_COMPLETED_COMMITMENT_STATUSES = frozenset({"paid", "completed", "cancelled", "canceled", "settled"})
+_COMPLETED_COMMITMENT_STATUSES = frozenset({"paid", "completed", "cancelled", "canceled", "settled", "received", "ended", "inactive", "stopped"})
+
+
+def _is_schedule_completed_as_of(item: Dict[str, Any], effective_as_of: date) -> bool:
+    done_d = _parse_optional_iso_date(
+        item.get("paid_date")
+        or item.get("received_date")
+        or item.get("completed_on")
+        or item.get("settled_on")
+        or item.get("ended_on")
+        or item.get("cancelled_on")
+        or item.get("canceled_on")
+    )
+    if done_d is not None:
+        return done_d <= effective_as_of
+    if item.get("completed") is True or str(item.get("status") or "").strip().lower() in _COMPLETED_COMMITMENT_STATUSES:
+        rec = item.get("recurrence") if isinstance(item.get("recurrence"), dict) else item
+        if str(rec.get("end_mode") or "").strip().lower() == "on_date":
+            rec_end = _parse_optional_iso_date(rec.get("end_date"))
+            if rec_end is not None:
+                return rec_end <= effective_as_of
+        return True
+    return False
 
 
 def _parse_optional_money(value: Any) -> Optional[Decimal]:
@@ -908,6 +930,7 @@ def _slice_dataset_as_of(dataset: IntelligenceDataset, cutoff: date) -> Intellig
                 refunds_by_orig.setdefault(linked[0], []).append(e)
             else:
                 unlinked_refunds.append(e)
+    sliced_balances = dataset.balances_as_of(cutoff)
     return IntelligenceDataset(
         project_root=dataset.project_root,
         as_of_date=cutoff,
@@ -915,7 +938,7 @@ def _slice_dataset_as_of(dataset: IntelligenceDataset, cutoff: date) -> Intellig
         accounts_by_id=dataset.accounts_by_id,
         canonical_entries=canon,
         historical_entries=hist,
-        account_balances=dataset.account_balances,
+        account_balances=sliced_balances,
         refunds_by_original_tx=refunds_by_orig,
         unlinked_refunds=unlinked_refunds,
         config=dataset.config,
@@ -1043,6 +1066,9 @@ def _resolve_global_income_cycles(dataset: IntelligenceDataset) -> List[Dict[str
     cfg_by_name: Dict[str, Dict[str, Any]] = {}
     for item in dataset.config.get("income_cycles") or []:
         if isinstance(item, dict) and str(item.get("income_cycle") or "").strip():
+            conf_d = _parse_optional_iso_date(item.get("confirmed_on") or item.get("added_date"))
+            if conf_d is not None and conf_d > dataset.as_of_date:
+                continue
             cfg_by_name[str(item["income_cycle"]).strip().lower()] = item
 
     any_regular_after_first = any(c["has_regular_allowance"] for c in base_cycles[1:])
@@ -1055,7 +1081,7 @@ def _resolve_global_income_cycles(dataset: IntelligenceDataset) -> List[Dict[str
         if cfg_start is not None:
             rec["start_date"] = min(cfg_start, rec["first_date"])
         rec["confirmed_config_end_date"] = cfg_end
-        if cfg_end is not None and not rec["is_complete"]:
+        if cfg_end is not None and not rec["is_complete"] and cfg_end <= dataset.as_of_date:
             if cfg and cfg.get("is_complete") is True:
                 rec["is_complete"] = True
                 rec["end_date"] = max(rec["last_date"], cfg_end)
@@ -1100,9 +1126,9 @@ def _build_recurring_schedules_for_currency(
 
     # 1. Owner-configured explicit recurring schedules (take precedence over inferred series for same service_key)
     for idx, cfg in enumerate(configured_schedules):
-        if not isinstance(cfg, dict) or str(cfg.get("currency") or "").upper() != ccy:
+        if not isinstance(cfg, dict) or str(cfg.get("currency") or "").strip().upper() != ccy:
             continue
-        if cfg.get("completed") is True or str(cfg.get("status") or "").strip().lower() in _COMPLETED_COMMITMENT_STATUSES:
+        if _is_schedule_completed_as_of(cfg, effective_as_of):
             continue
         added_d = _parse_optional_iso_date(cfg.get("confirmed_on") or cfg.get("added_date"))
         if added_d is not None and added_d > effective_as_of:
@@ -1288,7 +1314,7 @@ def _collect_commitments_for_window(
     confirmed_schedule_dates: List[Tuple[str, date]] = []
 
     for idx, cm in enumerate(commitments):
-        if not isinstance(cm, dict) or str(cm.get("currency") or "").upper() != ccy:
+        if not isinstance(cm, dict) or str(cm.get("currency") or "").strip().upper() != ccy:
             continue
         # Skip recurring entries handled via configured_schedules
         if isinstance(cm.get("recurrence"), dict):
@@ -1318,7 +1344,7 @@ def _collect_commitments_for_window(
         # Check explicit completion / already-paid transaction identity
         status_lo = str(cm.get("status") or "").strip().lower()
         paid_tid = str(cm.get("paid_transaction_id") or cm.get("transaction_id") or "").strip()
-        if cm.get("completed") is True or status_lo in _COMPLETED_COMMITMENT_STATUSES:
+        if _is_schedule_completed_as_of(cm, effective_as_of):
             skipped_commitments.append(
                 {"name": cm_name, "expected_date": exp_d.isoformat(), "reason": f"status_{status_lo or 'completed'}"}
             )
@@ -2335,6 +2361,11 @@ def forecast_spending(
         "status": top_status,
         "as_of_date": dataset.as_of_date.isoformat(),
         "method": "actual_budget_schedule_projection_plus_robust_variable_rate",
+        "filters": {
+            "currency": currency.strip().upper() if currency else None,
+            "target_cycle": target_cycle_clean,
+            "forecast_days_override": forecast_days_override,
+        },
         "currencies": forecasts_out,
         "charts": charts_out,
     }

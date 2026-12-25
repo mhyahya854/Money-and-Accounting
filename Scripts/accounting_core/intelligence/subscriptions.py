@@ -29,7 +29,7 @@ from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from ..models import ObligationRecord, TransactionRecord
+from ..models import TransactionRecord
 from ..money import money_str
 from .actual_forecast_primitives import (
     DEFAULT_POSTED_LOOKBACK_DAYS,
@@ -50,6 +50,7 @@ from .dataset import (
     TxEntry,
     TxSpendingEffect,
     classify_tx_spending,
+    evaluate_obligation_as_of as _evaluate_obligation_as_of,
     median_decimal,
     normalize_key,
     pct,
@@ -87,7 +88,7 @@ _NON_SUBSCRIPTION_PURCHASE_CATEGORIES = frozenset(
 )
 # Variable-spend categories excluded from auto-projecting as fixed recurring bills in Feature 2
 _VARIABLE_ONLY_CATEGORIES = frozenset({"Basic Needs", "Dining", "Gifts", "Clothing", "Travel"})
-_COMPLETED_STATUSES = frozenset({"cancelled", "canceled", "ended", "completed", "inactive", "stopped"})
+_COMPLETED_STATUSES = frozenset({"cancelled", "canceled", "ended", "completed", "inactive", "stopped", "paid", "settled"})
 
 _DEFAULT_UPCOMING_DAYS = 7  # Matches Actual Budget DEFAULT_UPCOMING_SCHEDULE_DAYS
 _MAX_PAYMENT_HISTORY = 240  # Bounded per-subscription payment history in JSON export
@@ -276,49 +277,6 @@ def _next_renewal_date(
 
 def _meaningful_tokens(key: str) -> set[str]:
     return {t for t in key.split("_") if len(t) >= 3 and t not in _GENERIC_NAME_STOPWORDS}
-
-
-def _evaluate_obligation_as_of(
-    ob: ObligationRecord,
-    as_of: date,
-    dataset_as_of: date,
-) -> Tuple[Decimal, Decimal, str, bool]:
-    """Read-only point-in-time obligation state as of `as_of` WITHOUT mutating `ob`."""
-    if ob.obligation_type == "treat" or ob.status in ("TREAT", "NO REPAYMENT REQUIRED"):
-        return D_ZERO, D_ZERO, "TREAT", False
-
-    orig = q2(ob.original_amount)
-    settled = D_ZERO
-    for s in ob.settlements:
-        s_date = _parse_optional_iso_date(s.local_date)
-        if s_date is not None and s_date <= as_of:
-            settled += q2(s.amount)
-    settled = q2(settled)
-
-    forf = q2(ob.forfeited_amount)
-    woff = q2(ob.written_off_amount)
-    has_undated_limitation = False
-    if as_of < dataset_as_of and (forf > D_ZERO or woff > D_ZERO):
-        # Do NOT fabricate historical write-off/forfeiture timing; flag explicitly
-        has_undated_limitation = True
-        eff_forf = eff_woff = D_ZERO
-    else:
-        eff_forf, eff_woff = forf, woff
-
-    remaining = max(D_ZERO, q2(orig - settled - eff_forf - eff_woff))
-    if eff_forf > D_ZERO and eff_woff > D_ZERO and remaining == D_ZERO:
-        st = "FORFEITED / WRITTEN OFF"
-    elif eff_forf > D_ZERO and remaining == D_ZERO:
-        st = "FORFEITED"
-    elif eff_woff > D_ZERO and remaining == D_ZERO:
-        st = "WRITTEN OFF"
-    elif remaining == D_ZERO:
-        st = "RESOLVED"
-    elif settled > D_ZERO or eff_forf > D_ZERO or eff_woff > D_ZERO:
-        st = "PARTIALLY RESOLVED"
-    else:
-        st = "UNRESOLVED"
-    return settled, remaining, st, has_undated_limitation
 
 
 def _index_advance_settlements(
@@ -708,7 +666,14 @@ def _collect_owner_configured_entries(
         elif cad_explicit and cad_explicit not in _CADENCE_BY_NAME and cad_explicit != "daily":
             cad_explicit = cad_from_rc
 
-        cancelled_on = _parse_optional_iso_date(raw.get("cancelled_on") or raw.get("ended_on"))
+        cancelled_on = _parse_optional_iso_date(
+            raw.get("cancelled_on")
+            or raw.get("canceled_on")
+            or raw.get("ended_on")
+            or raw.get("completed_on")
+            or raw.get("paid_date")
+            or raw.get("settled_on")
+        )
         raw_status = str(raw.get("status") or "").strip().lower()
         if cancelled_on is not None:
             is_cancelled_as_of = cancelled_on <= effective_as_of
@@ -2296,6 +2261,10 @@ def analyze_subscriptions(
         "requested_as_of_date": requested_as_of.isoformat(),
         "dataset_verified_cutoff": dataset.as_of_date.isoformat(),
         "as_of_date_exceeds_dataset_cutoff": exceeds_cutoff,
+        "filters": {
+            "currency": currency.strip().upper() if currency else None,
+            "account_id": account_id,
+        },
         "warnings": warnings,
         "currencies": currencies_out,
         "cross_currency_services": cross_currency_services,

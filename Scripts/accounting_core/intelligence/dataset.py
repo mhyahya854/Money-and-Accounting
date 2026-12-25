@@ -29,7 +29,7 @@ from ..constants import (
     TRANSFER_TRANSACTION_TYPES,
 )
 from ..excel_engine import parse_canonical_workbook
-from ..models import AccountRecord, TransactionRecord
+from ..models import AccountRecord, ObligationRecord, TransactionRecord
 from ..money import ZERO, quantize_money
 from ..paths import ProjectPaths, atomic_write_json, discover_account_workbooks, format_unreadable_wb_error
 from ..registry import AccountRegistry
@@ -341,6 +341,105 @@ class IntelligenceDataset:
         self._effect_cache[key] = eff
         return eff
 
+    def balances_as_of(self, cutoff: date) -> Dict[str, Optional[Decimal]]:
+        """Read-only point-in-time account balances strictly `<= cutoff` (zero future leakage)."""
+        if cutoff >= self.as_of_date:
+            return {
+                acc.account_id: (q2(self.account_balances[acc.account_id]) if self.account_balances.get(acc.account_id) is not None else None)
+                for acc in self.accounts
+            }
+        end_excl = cutoff + ONE_DAY if cutoff < date.max else None
+        last_bal: Dict[str, Decimal] = {}
+        first_future: Dict[str, Decimal] = {}
+        for e in slice_entry_dates(self.canonical_entries, None, end_excl):
+            last_bal[e.account.account_id] = q2(e.tx.balance_after)
+        for e in slice_entry_dates(self.canonical_entries, end_excl, None):
+            first_future.setdefault(e.account.account_id, q2(e.tx.balance_before))
+        out: Dict[str, Optional[Decimal]] = {}
+        for acc in self.accounts:
+            aid = acc.account_id
+            open_d = _parse_iso_date_opt(acc.actual_opening_date)
+            if aid in last_bal:
+                out[aid] = last_bal[aid]
+            elif aid in first_future:
+                out[aid] = first_future[aid] if (open_d is not None and open_d <= cutoff) else None
+            else:
+                raw_b = self.account_balances.get(aid)
+                out[aid] = q2(raw_b) if (raw_b is not None and (open_d is None or open_d <= cutoff)) else None
+        return out
+
+    def currency_balance_snapshot(
+        self,
+        *,
+        active_only: bool = True,
+        as_of_date: Optional[date] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Read-only per-currency starting cash breakdown distinguishing Physical Cash and unknown balances.
+
+        Never treats unknown/uninitialized account balances as confirmed zero (`0.00`).
+        """
+        eff_as_of = min(as_of_date, self.as_of_date) if as_of_date is not None else self.as_of_date
+        bals = self.balances_as_of(eff_as_of)
+
+        by_ccy: Dict[str, Dict[str, Any]] = {}
+        for acc in self.accounts:
+            open_d = _parse_iso_date_opt(acc.actual_opening_date)
+            if open_d is not None and open_d > eff_as_of:
+                continue
+            if active_only:
+                close_d = _parse_iso_date_opt(acc.closing_date)
+                is_active_as_of = acc.status == "Active" or (acc.status == "Closed" and close_d is not None and eff_as_of < close_d)
+                if not is_active_as_of:
+                    continue
+            aid = acc.account_id
+            ccy = acc.currency.upper()
+            bal = bals.get(aid)
+
+            slot = by_ccy.setdefault(
+                ccy,
+                {
+                    "total_verified_cash": D_ZERO,
+                    "physical_cash_balance": D_ZERO,
+                    "bank_and_ewallet_balance": D_ZERO,
+                    "has_known_balance": False,
+                    "has_known_physical_cash": False,
+                    "has_known_bank_or_ewallet": False,
+                    "known_accounts": [],
+                    "unknown_balance_accounts": [],
+                },
+            )
+            acc_meta = {
+                "account_id": aid,
+                "display_name": acc.display_name,
+                "account_type": acc.account_type,
+                "status": acc.status,
+            }
+            if bal is None:
+                slot["unknown_balance_accounts"].append(acc_meta)
+            else:
+                slot["total_verified_cash"] = q2(slot["total_verified_cash"] + bal)
+                slot["has_known_balance"] = True
+                if acc.account_type == "Physical Cash":
+                    slot["physical_cash_balance"] = q2(slot["physical_cash_balance"] + bal)
+                    slot["has_known_physical_cash"] = True
+                else:
+                    slot["bank_and_ewallet_balance"] = q2(slot["bank_and_ewallet_balance"] + bal)
+                    slot["has_known_bank_or_ewallet"] = True
+                slot["known_accounts"].append({**acc_meta, "balance": bal})
+
+        out: Dict[str, Dict[str, Any]] = {}
+        for ccy, s in sorted(by_ccy.items()):
+            out[ccy] = {
+                "total_verified_cash": s["total_verified_cash"] if s["has_known_balance"] else None,
+                "physical_cash_balance": s["physical_cash_balance"] if s["has_known_physical_cash"] else None,
+                "bank_and_ewallet_balance": s["bank_and_ewallet_balance"] if s["has_known_bank_or_ewallet"] else None,
+                "balances_known": s["has_known_balance"],
+                "all_active_balances_known": s["has_known_balance"] and len(s["unknown_balance_accounts"]) == 0,
+                "known_accounts": s["known_accounts"],
+                "unknown_balance_accounts": s["unknown_balance_accounts"],
+            }
+        return out
+
     def currency_cash_balances(self, *, active_only: bool = True) -> Dict[str, Decimal]:
         totals: Dict[str, Decimal] = {}
         for acc in self.accounts:
@@ -353,17 +452,27 @@ class IntelligenceDataset:
             totals[ccy] = q2(totals.get(ccy, D_ZERO) + bal)
         return totals
 
-    def held_funds_by_currency(self) -> Dict[str, Decimal]:
-        """Funds currently held in owner accounts that belong to other people (NOT spendable!)."""
+    def held_funds_by_currency(self, *, as_of_date: Optional[date] = None) -> Dict[str, Decimal]:
+        """Funds currently held in owner accounts that belong to other people (NOT spendable!).
+
+        Strictly read-only: evaluates obligations point-in-time via `evaluate_obligation_as_of()`
+        without calling `ObligationRecord.refresh_status()` or mutating any record in memory.
+        """
+        eff_as_of = min(as_of_date, self.as_of_date) if as_of_date is not None else self.as_of_date
+        entries = (
+            self.canonical_entries
+            if eff_as_of >= self.as_of_date
+            else slice_entry_dates(self.canonical_entries, None, eff_as_of + ONE_DAY if eff_as_of < date.max else None)
+        )
         held: Dict[str, Decimal] = {}
-        for e in self.canonical_entries:
+        for e in entries:
             for ob in e.tx.obligations:
-                ob.refresh_status()
-                if ob.status in CLOSED_OBLIGATION_STATUSES:
+                if ob.obligation_type not in HELD_FUNDS_OBLIGATION_TYPES:
                     continue
-                if ob.obligation_type in HELD_FUNDS_OBLIGATION_TYPES and ob.remaining_amount > D_ZERO:
+                _, rem, st, _ = evaluate_obligation_as_of(ob, eff_as_of, self.as_of_date)
+                if st not in CLOSED_OBLIGATION_STATUSES and rem > D_ZERO:
                     ccy = ob.currency.upper()
-                    held[ccy] = q2(held.get(ccy, D_ZERO) + ob.remaining_amount)
+                    held[ccy] = q2(held.get(ccy, D_ZERO) + rem)
         return held
 
     def spendable_cash_by_currency(self) -> Dict[str, Decimal]:
@@ -373,6 +482,53 @@ class IntelligenceDataset:
         for ccy in sorted(set(cash) | set(held)):
             out[ccy] = q2(cash.get(ccy, D_ZERO) - held.get(ccy, D_ZERO))
         return out
+
+
+def evaluate_obligation_as_of(
+    ob: ObligationRecord,
+    as_of: date,
+    dataset_as_of: date,
+) -> Tuple[Decimal, Decimal, str, bool]:
+    """Read-only point-in-time obligation state as of `as_of` WITHOUT mutating `ob`.
+
+    Returns `(settled_amount, remaining_amount, status, has_undated_writeoff_or_forfeiture_limitation)`.
+    Preserves the deferred Feature 9 investigation for undated write-offs/forfeitures.
+    """
+    if ob.obligation_type == "treat" or ob.status in ("TREAT", "NO REPAYMENT REQUIRED"):
+        return D_ZERO, D_ZERO, "TREAT", False
+
+    orig = q2(ob.original_amount)
+    settled = D_ZERO
+    for s in ob.settlements:
+        s_date = _parse_iso_date_opt(s.local_date)
+        if s_date is not None and s_date <= as_of:
+            settled += q2(s.amount)
+    settled = q2(settled)
+
+    forf = q2(ob.forfeited_amount)
+    woff = q2(ob.written_off_amount)
+    has_undated_limitation = False
+    if as_of < dataset_as_of and (forf > D_ZERO or woff > D_ZERO):
+        # Do NOT fabricate historical write-off/forfeiture timing; flag explicitly
+        has_undated_limitation = True
+        eff_forf = eff_woff = D_ZERO
+    else:
+        eff_forf, eff_woff = forf, woff
+
+    remaining = max(D_ZERO, q2(orig - settled - eff_forf - eff_woff))
+    if eff_forf > D_ZERO and eff_woff > D_ZERO and remaining == D_ZERO:
+        st = "FORFEITED / WRITTEN OFF"
+    elif eff_forf > D_ZERO and remaining == D_ZERO:
+        st = "FORFEITED"
+    elif eff_woff > D_ZERO and remaining == D_ZERO:
+        st = "WRITTEN OFF"
+    elif remaining == D_ZERO:
+        st = "RESOLVED"
+    elif settled > D_ZERO or eff_forf > D_ZERO or eff_woff > D_ZERO:
+        st = "PARTIALLY RESOLVED"
+    else:
+        st = "UNRESOLVED"
+    return settled, remaining, st, has_undated_limitation
 
 
 def classify_tx_spending(
