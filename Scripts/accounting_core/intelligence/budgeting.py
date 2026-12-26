@@ -65,6 +65,7 @@ from .dataset import (
     pct,
     personal_item_weights,
     q2,
+    resolve_savings_goal_as_of,
     safe_div,
 )
 from .fava_primitives import ONE_DAY, slice_entry_dates
@@ -295,55 +296,60 @@ def _resolve_category_inflation(
 
 
 def _evaluate_savings_goals_for_budget(
-    goals_cfg: Sequence[Any], inflation_report: Optional[Dict[str, Any]], ccy: str
+    goals_cfg: Sequence[Any],
+    inflation_report: Optional[Dict[str, Any]],
+    ccy: str,
+    *,
+    effective_as_of: Optional[date] = None,
+    snapshot_as_of: Optional[date] = None,
 ) -> Tuple[List[Dict[str, Any]], Decimal, Decimal]:
     """Return `(goal_plans, total_existing_allocations, total_requested_contributions)` for `ccy`."""
-    repricing_by_gid = {
-        str(gi["goal_id"]): gi
-        for gi in ((inflation_report or {}).get("goal_repricing_impacts") or ())
-        if str(gi.get("currency") or "").upper() == ccy
-    }
+    repricing_by_gid: Dict[str, Dict[str, Any]] = {}
+    for gi in ((inflation_report or {}).get("goal_repricing_impacts") or ()):
+        if isinstance(gi, dict) and gi.get("goal_id") and str(gi.get("currency") or "").strip().upper() == ccy:
+            repricing_by_gid.setdefault(str(gi["goal_id"]), gi)
     plans: List[Dict[str, Any]] = []
+    seen_gids: set[str] = set()
     tot_alloc = tot_req = D_ZERO
+    eff_d = effective_as_of or date.max
+    snap_d = snapshot_as_of or eff_d
 
     for idx, g in enumerate(goals_cfg):
-        if not isinstance(g, dict) or str(g.get("currency") or "").upper() != ccy:
+        if not isinstance(g, dict) or str(g.get("currency") or "").strip().upper() != ccy:
             continue
-        gid = str(g.get("goal_id") or normalize_key(g.get("name")) or f"goal_{idx + 1}").strip()
-        try:
-            target = q2(g["target_amount"])
-            alloc = q2(g.get("allocated_amount") or D_ZERO)
-        except Exception:
+        st, skip_reason, issue = resolve_savings_goal_as_of(g, idx=idx, eff_as_of=eff_d, snapshot_as_of=snap_d)
+        if skip_reason is not None or issue is not None or st is None:
             continue
-        if target <= D_ZERO:
+        if st.goal_id in seen_gids:
             continue
-        tot_alloc += max(D_ZERO, alloc)
-        remaining = max(D_ZERO, q2(target - alloc))
-        is_fully_funded = remaining == D_ZERO
+        seen_gids.add(st.goal_id)
+        if not st.earmark_active:
+            continue
 
-        raw_planned: Optional[Decimal] = None
-        if g.get("planned_cycle_contribution") not in (None, ""):
-            try:
-                raw_planned = max(D_ZERO, q2(g["planned_cycle_contribution"]))
-            except Exception:
-                raw_planned = None
+        gid, target, alloc, remaining = st.goal_id, st.target_amount, st.allocated_amount, st.remaining_amount
+        tot_alloc += max(D_ZERO, alloc)
+        is_fully_funded = remaining == D_ZERO
+        raw_planned = st.planned_cycle_contribution
 
         capped_reason: Optional[str] = None
-        if is_fully_funded and not bool(g.get("allow_overfunding", False)):
+        if st.lifecycle_status == "paused":
+            req_contrib = D_ZERO
+            if raw_planned is not None and raw_planned > D_ZERO:
+                capped_reason = "goal_paused_no_new_contribution"
+        elif is_fully_funded and not st.allow_overfunding:
             req_contrib = D_ZERO
             if raw_planned is not None and raw_planned > D_ZERO:
                 capped_reason = "fully_funded_no_additional_contribution_recommended"
         elif not raw_planned:
             req_contrib = D_ZERO
-        elif not bool(g.get("allow_exceed_remaining", False)) and raw_planned > remaining:
+        elif not st.allow_exceed_remaining and raw_planned > remaining:
             req_contrib = remaining
             capped_reason = f"capped_from_{money_str(raw_planned)}_to_remaining_target_{money_str(remaining)}"
         else:
             req_contrib = raw_planned
 
         tot_req += req_contrib
-        prio_raw = g.get("priority")
-        prio = int(prio_raw) if isinstance(prio_raw, int) and not isinstance(prio_raw, bool) and prio_raw >= 0 else 1
+        prio = st.priority
         ri = repricing_by_gid.get(gid)
         repr_adv = (
             {
@@ -362,7 +368,7 @@ def _evaluate_savings_goals_for_budget(
         )
         plans.append(
             {
-                "goal_id": gid, "name": str(g.get("name") or gid), "priority": prio,
+                "goal_id": gid, "name": st.name, "priority": prio,
                 "approved_target": money_str(target), "existing_allocation": money_str(alloc),
                 "remaining_target": money_str(remaining), "is_fully_funded": is_fully_funded,
                 "planned_cycle_contribution": money_str(raw_planned) if raw_planned is not None else None,
@@ -1004,7 +1010,13 @@ def _build_currency_budget(
     all_cats = set(state["all_cats_seen"]) | set(commit_info["ess_commit_by_cat"]) | set(commit_info["non_ess_commit_by_cat"]) | set(ccy_approved)
 
     # Funding & liquidity (never double-counts opening balance + cycle income; never fabricates unknown as 0.00)
-    goal_plans, existing_sav_alloc, req_sav_contrib = _evaluate_savings_goals_for_budget(cfg.get("savings_goals") or [], infl_rep_eff, ccy)
+    goal_plans, existing_sav_alloc, req_sav_contrib = _evaluate_savings_goals_for_budget(
+        cfg.get("savings_goals") or [],
+        infl_rep_eff,
+        ccy,
+        effective_as_of=effective_as_of,
+        snapshot_as_of=work_ds.canonical_snapshot_date or work_ds.as_of_date,
+    )
     cur_spendable = q2(state["cash_as_of"] - ob_info["held_funds_total"]) if state["cash_as_of"] is not None else None
     pre_spendable = q2(state["cash_before_cyc"] - ob_info["held_funds_before_cycle"]) if state["cash_before_cyc"] is not None else None
     unalloc_signed = q2(cur_spendable - existing_sav_alloc) if cur_spendable is not None else None
@@ -1494,6 +1506,11 @@ def recommend_budgets(
             "as_of_date": clamped_as_of.isoformat(), "requested_as_of_date": requested_as_of.isoformat(),
             "dataset_verified_cutoff": dataset.as_of_date.isoformat(),
             "as_of_date_exceeds_dataset_cutoff": exceeds_cutoff, "advisory_only": True,
+            "filters": {
+                "currency": (currency or "").strip().upper() or None,
+                "country": country.strip() if country else None,
+                "target_cycle": target_cycle.strip() if (target_cycle and target_cycle.strip()) else None,
+            },
             "warnings": warnings,
             "note": "Recommendations are advisory proposals only and never impose limits or modify accounting records.",
             "currencies": ccys, "charts": charts,
@@ -1685,7 +1702,6 @@ def recommend_budgets(
 
 _MAX_HORIZON_CYCLES = 120
 _MAX_FORECAST_DAYS = 3_660
-_CANCELLED_GOAL_STATUSES = frozenset({"cancelled", "canceled", "archived", "completed"})
 _DAILY_RATE_EVENT_SOURCES = ("feature2_daily_variable_rate", "confirmed_future_location", "explicit_scenario_country")
 _D_365 = Decimal("365")
 
@@ -2012,68 +2028,38 @@ def _evaluate_active_goals(
     ccy: str,
     effective_as_of: date,
     infl_valid: Optional[Dict[str, Any]],
+    snapshot_as_of: Optional[date] = None,
 ) -> Tuple[List[Dict[str, Any]], Decimal, Decimal]:
-    """Evaluate active non-cancelled savings goals strictly as of `effective_as_of` (+ Feature 4 repricing)."""
-    repricing_by_gid = {
-        str(gi["goal_id"]): gi
-        for gi in ((infl_valid or {}).get("goal_repricing_impacts") or ())
-        if str(gi.get("currency") or "").upper() == ccy
-    }
+    """Evaluate active/paused savings goals strictly as of `effective_as_of` (+ Feature 4 repricing)."""
+    repricing_by_gid: Dict[str, Dict[str, Any]] = {}
+    for gi in ((infl_valid or {}).get("goal_repricing_impacts") or ()):
+        if isinstance(gi, dict) and gi.get("goal_id") and str(gi.get("currency") or "").strip().upper() == ccy:
+            repricing_by_gid.setdefault(str(gi["goal_id"]), gi)
     active: List[Dict[str, Any]] = []
+    seen_gids: set[str] = set()
     tot_earm = tot_plan = D_ZERO
+    snap_d = snapshot_as_of or effective_as_of
     for idx_g, g in enumerate(goals_cfg):
         if not isinstance(g, dict) or _norm_ccy(g.get("currency")) != ccy:
             continue
-        done_d = _parse_iso_opt(g.get("cancelled_on") or g.get("canceled_on") or g.get("completed_on") or g.get("ended_on") or g.get("archived_on"))
-        if done_d is not None:
-            if done_d <= effective_as_of:
-                continue
-        elif str(g.get("status") or "active").strip().lower() in _CANCELLED_GOAL_STATUSES:
+        st, skip_reason, issue = resolve_savings_goal_as_of(g, idx=idx_g, eff_as_of=effective_as_of, snapshot_as_of=snap_d)
+        if skip_reason is not None or issue is not None or st is None:
             continue
-        created_d = _parse_iso_opt(g.get("confirmed_on") or g.get("created_on") or g.get("added_date"))
-        if created_d is not None and created_d > effective_as_of:
+        if st.goal_id in seen_gids:
             continue
-        hist = g.get("allocation_history")
-        if isinstance(hist, list):
-            alloc_g = D_ZERO
-            for item in hist:
-                if isinstance(item, dict) and item.get("amount") not in (None, ""):
-                    hd = _parse_iso_opt(item.get("date") or item.get("allocated_on"))
-                    if hd is not None and hd <= effective_as_of:
-                        try:
-                            alloc_g += q2(item["amount"])
-                        except Exception:
-                            pass
-            alloc_g = max(D_ZERO, q2(alloc_g))
-        else:
-            alloc_d = _parse_iso_opt(g.get("allocated_on"))
-            try:
-                alloc_g = D_ZERO if (alloc_d is not None and alloc_d > effective_as_of) else max(D_ZERO, q2(g.get("allocated_amount") or D_ZERO))
-            except Exception:
-                alloc_g = D_ZERO
-        try:
-            tgt_g = q2(g["target_amount"])
-        except Exception:
+        seen_gids.add(st.goal_id)
+        if not st.earmark_active:
             continue
-        if tgt_g <= D_ZERO:
-            continue
+
+        tgt_g, alloc_g, rem_g = st.target_amount, st.allocated_amount, st.remaining_amount
         tot_earm += alloc_g
-        rem_g = max(D_ZERO, q2(tgt_g - alloc_g))
-        raw_plan = g.get("planned_cycle_contribution")
-        plan_g = D_ZERO
-        if raw_plan not in (None, "") and not isinstance(raw_plan, bool):
-            try:
-                plan_g = max(D_ZERO, q2(raw_plan))
-            except Exception:
-                plan_g = D_ZERO
-        plan_g = D_ZERO if (rem_g == D_ZERO and not bool(g.get("allow_overfunding", False))) else (min(plan_g, rem_g) if not bool(g.get("allow_exceed_remaining", False)) else plan_g)
+        plan_g = D_ZERO if st.lifecycle_status == "paused" else (st.planned_cycle_contribution or D_ZERO)
+        plan_g = D_ZERO if (rem_g == D_ZERO and not st.allow_overfunding) else (min(plan_g, rem_g) if not st.allow_exceed_remaining else plan_g)
         tot_plan += plan_g
-        gid = str(g.get("goal_id") or normalize_key(g.get("name")) or f"goal_{idx_g + 1}").strip()
-        prio_raw = g.get("priority")
-        prio = int(prio_raw) if isinstance(prio_raw, int) and not isinstance(prio_raw, bool) and prio_raw >= 0 else 1
+        gid, prio = st.goal_id, st.priority
         ri = repricing_by_gid.get(gid)
         active.append({
-            "goal_id": gid, "name": str(g.get("name") or gid), "priority": prio,
+            "goal_id": gid, "name": st.name, "priority": prio,
             "approved_target": tgt_g, "existing_allocation": alloc_g, "remaining_target": rem_g,
             "planned_cycle_contribution": plan_g,
             "repricing_scenario": {
@@ -2779,14 +2765,14 @@ def _allocate_advisory_savings(
     proj_pre: CashFlowProjectionResult,
     cycle_windows: Sequence[Dict[str, Any]],
     active_goals: Sequence[Dict[str, Any]],
-) -> Tuple[List[CashFlowEvent], Dict[str, Decimal], Dict[str, Decimal], Dict[str, Decimal], Decimal]:
+) -> Tuple[List[CashFlowEvent], Dict[str, Decimal], Dict[str, Decimal], Dict[str, Decimal], Decimal, List[Dict[str, Any]]]:
     """O(D) priority-bounded advisory savings allocation that never causes a shortfall or double-counts capacity."""
     rem_map = {g["goal_id"]: g["remaining_target"] for g in active_goals}
     add_map = {g["goal_id"]: D_ZERO for g in active_goals}
     def_map = {g["goal_id"]: D_ZERO for g in active_goals}
     pts = proj_pre.data_points
     if not pts:
-        return [], rem_map, add_map, def_map, D_ZERO
+        return [], rem_map, add_map, def_map, D_ZERO, []
 
     n = len(pts)
     suf_min = [D_ZERO] * n
@@ -2800,6 +2786,7 @@ def _allocate_advisory_savings(
     idx_by_date = {pt.point_date: i for i, pt in enumerate(pts)}
 
     sav_events: List[CashFlowEvent] = []
+    opp_schedule: List[Dict[str, Any]] = []
     cum_sav = cum_cap_claimed = D_ZERO
     for w in cycle_windows:
         e_idx = idx_by_date.get(w["end_date"])
@@ -2809,19 +2796,33 @@ def _allocate_advisory_savings(
         inc_cap = max(D_ZERO, q2(safe_floor - cum_cap_claimed))
         cum_cap_claimed = q2(cum_cap_claimed + inc_cap)
         safe_cap = max(D_ZERO, q2(safe_floor - cum_sav))
+        win_alloc = D_ZERO
         reqs = [BudgetAllocationRequest(g["goal_id"], g["priority"], min(g["planned_cycle_contribution"], rem_map[g["goal_id"]])) for g in active_goals if rem_map[g["goal_id"]] > D_ZERO and g["planned_cycle_contribution"] > D_ZERO]
-        if not reqs:
-            continue
-        ares = compute_priority_budget_allocations(reqs, safe_cap)
-        for it in ares.items:
-            if it.total_allocated > D_ZERO:
-                rem_map[it.item_id] = max(D_ZERO, q2(rem_map[it.item_id] - it.total_allocated))
-                add_map[it.item_id] = q2(add_map[it.item_id] + it.total_allocated)
-                cum_sav = q2(cum_sav + it.total_allocated)
-                sav_events.append(CashFlowEvent(w["end_date"], -it.total_allocated, ccy, "savings_contribution", f"Advisory Savings Allocation ({it.item_id})", "advisory_priority_savings_allocation", is_confirmed=False, reference_id=it.item_id))
-            if it.unfunded_shortfall > D_ZERO:
-                def_map[it.item_id] = q2(def_map[it.item_id] + it.unfunded_shortfall)
-    return sav_events, rem_map, add_map, def_map, cum_cap_claimed
+        if reqs:
+            ares = compute_priority_budget_allocations(reqs, safe_cap)
+            for it in ares.items:
+                if it.total_allocated > D_ZERO:
+                    rem_map[it.item_id] = max(D_ZERO, q2(rem_map[it.item_id] - it.total_allocated))
+                    add_map[it.item_id] = q2(add_map[it.item_id] + it.total_allocated)
+                    cum_sav = q2(cum_sav + it.total_allocated)
+                    win_alloc = q2(win_alloc + it.total_allocated)
+                    sav_events.append(CashFlowEvent(w["end_date"], -it.total_allocated, ccy, "savings_contribution", f"Advisory Savings Allocation ({it.item_id})", "advisory_priority_savings_allocation", is_confirmed=False, reference_id=it.item_id))
+                if it.unfunded_shortfall > D_ZERO:
+                    def_map[it.item_id] = q2(def_map[it.item_id] + it.unfunded_shortfall)
+        opp_schedule.append(
+            {
+                "cycle_index": int(w["cycle_index"]),
+                "label": str(w["label"]),
+                "start_date": w["start_date"].isoformat(),
+                "contribution_date": w["end_date"].isoformat(),
+                "is_current_cycle_remainder": bool(w.get("is_current_cycle_remainder", False)),
+                "boundary_is_confirmed": bool(w.get("boundary_is_confirmed", False)),
+                "safe_capacity_floor": money_str(max(D_ZERO, q2(safe_floor))),
+                "incremental_safe_capacity": money_str(inc_cap),
+                "planned_allocated": money_str(win_alloc),
+            }
+        )
+    return sav_events, rem_map, add_map, def_map, cum_cap_claimed, opp_schedule
 
 
 def _simulate_cashflow_scenario(
@@ -2916,9 +2917,9 @@ def _simulate_cashflow_scenario(
         return rate, cls, src
 
     proj_pre = project_dated_cashflow(starting_balance=starting_unallocated, start_date=first_forecast_date, end_date=horizon_end_date, events=transformed, daily_variable_by_day=_daily_var, currency=ccy, record_variable_events=detailed)
-    sav_events, goal_rem, goal_add, goal_def, tot_sav_cap = (
+    sav_events, goal_rem, goal_add, goal_def, tot_sav_cap, opp_schedule = (
         _allocate_advisory_savings(ccy=ccy, proj_pre=proj_pre, cycle_windows=cycle_windows, active_goals=active_goals)
-        if allocate_savings else ([], {g["goal_id"]: g["remaining_target"] for g in active_goals}, {g["goal_id"]: D_ZERO for g in active_goals}, {g["goal_id"]: D_ZERO for g in active_goals}, D_ZERO)
+        if allocate_savings else ([], {g["goal_id"]: g["remaining_target"] for g in active_goals}, {g["goal_id"]: D_ZERO for g in active_goals}, {g["goal_id"]: D_ZERO for g in active_goals}, D_ZERO, [])
     )
     proj = project_dated_cashflow(starting_balance=starting_unallocated, start_date=first_forecast_date, end_date=horizon_end_date, events=[*transformed, *sav_events], daily_variable_by_day=_daily_var, currency=ccy, record_variable_events=detailed) if sav_events else proj_pre
 
@@ -2974,6 +2975,8 @@ def _simulate_cashflow_scenario(
             "runway_basis": runway_basis,
             "income_delayed_beyond_horizon": delayed_beyond,
             "uncertain_receipts_excluded_total": money_str(q2(dropped_unc)),
+            "projected_savings_contribution_capacity": money_str(q2(tot_sav_cap)),
+            "advisory_savings_opportunities": opp_schedule,
         }
 
     shortfall_contributors: List[Dict[str, Any]] = []
@@ -3089,6 +3092,7 @@ def _simulate_cashflow_scenario(
         ),
         "shortfall_contributors": shortfall_contributors, "projected_savings_contribution_capacity": money_str(q2(tot_sav_cap)),
         "total_advisory_savings_allocated": money_str(total_sav_added),
+        "advisory_savings_opportunities": opp_schedule,
         "savings_goal_projections": [
             {
                 "goal_id": g["goal_id"], "name": g["name"], "priority": g["priority"],
@@ -3399,7 +3403,13 @@ def forecast_financial_position(
         pay_overdue = q2(sum((o["remaining_amount"] for o in hist["overdue_payables"]), D_ZERO))
         pay_dated = q2(sum((o["remaining_amount"] for o in hist["dated_payables"]), D_ZERO))
         pay_undated = q2(sum((o["remaining_amount"] for o in hist["undated_payables"]), D_ZERO))
-        active_goals, tot_earmarked, tot_planned_sav = _evaluate_active_goals(goals_cfg, ccy=ccy, effective_as_of=effective_as_of, infl_valid=infl_valid)
+        active_goals, tot_earmarked, tot_planned_sav = _evaluate_active_goals(
+            goals_cfg,
+            ccy=ccy,
+            effective_as_of=effective_as_of,
+            infl_valid=infl_valid,
+            snapshot_as_of=dataset.canonical_snapshot_date or dataset.as_of_date,
+        )
 
         total_cash: Optional[Decimal] = bal_snap["total_verified_cash"]
         start_spendable = q2(total_cash - held_tot) if total_cash is not None else None
@@ -3506,6 +3516,29 @@ def forecast_financial_position(
                 "horizon_cycles": horizon_cycles, "horizon_days": horizon_days_span, "cycle_days": cycle_days,
                 "starting_position": starting_position, "expected_net_cashflow_over_horizon": money_str(net_ev_flow),
                 "assumptions": {"expected_income_per_cycle": money_str(allow_info["expected_per_cycle"]) if allow_info["expected_per_cycle"] is not None else None, "income_known": allow_info["income_known"], "income_confirmed": allow_info["income_confirmed"], "income_source": allow_info["income_source"], "spending_source": spend_source, "spending_history_status": spend_hist_status, "uncertainty_notes": uncertainty_notes},
+                "advisory_savings_schedule": {
+                    "horizon_start_date": first_fc.isoformat(),
+                    "horizon_end_date": horizon_end.isoformat(),
+                    "cycle_days": cycle_days,
+                    "uncertain_receipts_excluded_in_conservative": "0.00",
+                    "conservative_total_safe_capacity": None,
+                    "expected_total_safe_capacity": None,
+                    "conservative_opportunities": [
+                        {
+                            "cycle_index": int(w["cycle_index"]),
+                            "label": str(w["label"]),
+                            "start_date": w["start_date"].isoformat(),
+                            "contribution_date": w["end_date"].isoformat(),
+                            "is_current_cycle_remainder": bool(w.get("is_current_cycle_remainder", False)),
+                            "boundary_is_confirmed": bool(w.get("boundary_is_confirmed", False)),
+                            "safe_capacity_floor": None,
+                            "incremental_safe_capacity": None,
+                            "planned_allocated": "0.00",
+                        }
+                        for w in cycle_windows
+                    ],
+                    "expected_opportunities": [],
+                },
                 "upcoming_events": upcoming_ser, "upcoming_events_total_count": len(all_base_events), "scenarios": {}, "what_if_scenarios": {}, "stress_tests": {},
             }
             continue
@@ -3557,6 +3590,26 @@ def forecast_financial_position(
         wi_travel = sc_expected if (clean_base and not has_travel) else _sim("increased_travel_costs", base_dvar, _D_ONE, travel_scale=_D_ONE + val["travel_cost_increase_pct"] / D_HUNDRED, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
         wi_essential = _sim("increased_essential_expenditure", base_dvar, _D_ONE, essential_scale=_D_ONE + val["essential_cost_increase_pct"] / D_HUNDRED, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
         wi_failed_reimb = sc_expected if (clean_base and (base_drop_unc or not has_unc_rec)) else _sim("failed_reimbursement", base_dvar, _D_ONE, drop_uncertain_receipts=True, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, detailed=False)
+        sc_cons_sav = (
+            sc_expected
+            if (base_drop_unc or not has_unc_rec)
+            else (
+                wi_failed_reimb
+                if clean_base
+                else _sim(
+                    "expected_without_uncertain_receipts",
+                    base_dvar,
+                    _D_ONE,
+                    delay_allowance_days=delayed_income_days,
+                    shock_amount=shock_amt,
+                    shock_date=val["shock_date"],
+                    annual_inflation_rate=base_annual_infl,
+                    inflation_var_share=owner_infl_var_share,
+                    drop_uncertain_receipts=True,
+                    detailed=False,
+                )
+            )
+        )
         shock_infl_pct = val["inflation_shock_pct"] if val["inflation_shock_pct"] is not None else Decimal("10")
         eff_shock_infl_pct = max(owner_infl_pct, shock_infl_pct) if owner_infl_pct is not None else shock_infl_pct
         eff_shock_infl = eff_shock_infl_pct / D_HUNDRED
@@ -3654,6 +3707,17 @@ def forecast_financial_position(
                 "suppressed_duplicate_recurring": ev_bundle["suppressed_recurring"],
             },
             "upcoming_events": upcoming_ser, "upcoming_events_total_count": len(all_base_events), "upcoming_events_truncated": len(all_base_events) > len(upcoming_ser),
+            "advisory_savings_schedule": {
+                "horizon_start_date": first_fc.isoformat(),
+                "horizon_end_date": horizon_end.isoformat(),
+                "cycle_days": cycle_days,
+                "uncertain_receipts_excluded_in_conservative": sc_cons_sav["uncertain_receipts_excluded_total"],
+                "conservative_shortfall_date": sc_cons_sav["shortfall_date"],
+                "conservative_total_safe_capacity": sc_cons_sav["projected_savings_contribution_capacity"],
+                "expected_total_safe_capacity": sc_expected["projected_savings_contribution_capacity"],
+                "conservative_opportunities": sc_cons_sav["advisory_savings_opportunities"],
+                "expected_opportunities": sc_expected["advisory_savings_opportunities"],
+            },
             "scenarios": {"expected": sc_expected, "lower_spending": sc_lower, "higher_spending": sc_higher},
             "what_if_scenarios": {
                 "no_additional_income": _wi_summary(wi_no_inc, {"assumption": "zero_future_income_conservative"}, include_runway=True),
@@ -3705,6 +3769,12 @@ def forecast_financial_position(
         "feature": "financial_forecasting", "status": "ok",
         "as_of_date": effective_as_of.isoformat(), "requested_as_of_date": requested_as_of.isoformat(),
         "dataset_verified_cutoff": dataset.as_of_date.isoformat(), "as_of_date_exceeds_dataset_cutoff": exceeds_cutoff,
+        "filters": {
+            "currency": ccy_filter,
+            "country": country.strip() if country else None,
+            "horizon_cycles": horizon_cycles,
+            "horizon_days": horizon_days,
+        },
         "distinction": "Projects future spendable & unallocated cash balance, dated cash flows, and financial runway (distinct from expense-only spending forecasts).",
         "estimate_disclaimer": "All financial forecasts, runway durations, and scenario projections are deterministic estimates based on verified canonical history and stated assumptions, not guarantees.",
         "currency_isolation": "strict_per_currency_no_automatic_cross_currency_offset",

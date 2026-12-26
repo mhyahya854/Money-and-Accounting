@@ -155,9 +155,12 @@ def generate_full_intelligence_report(
     goals = analyze_savings_goals(
         dataset,
         inflation_report=inflation,
-        budget_report=budgets,
+        budget_report=None if income_cycle else budgets,
         financial_forecast_report=fin_forecast,
         currency=currency,
+        country=country,
+        horizon_cycles=horizon_cycles,
+        horizon_days=horizon_days,
     )
 
     return {
@@ -1160,17 +1163,7 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
     sections.append(_render_debt_html_section(feats["9_debt_intelligence"]))
 
     # 10. Savings Goals
-    sg = feats["10_savings_goals"]
-    sg_html = ["<h2>10. Savings Goals <span class='badge advisory'>OWNER TARGETS</span></h2>"]
-    for ccy, cdata in sorted((sg.get("currencies") or {}).items()):
-        if not cdata["goals"]:
-            continue
-        rows = [
-            (g["name"], g["allocated_amount"], g["target_amount"], g["progress_pct"] or "0", "#1D4ED8")
-            for g in cdata["goals"]
-        ]
-        sg_html.append(render_svg_progress_bars(f"Savings Goals Progress ({ccy})", rows, currency=ccy))
-    sections.append("\n".join(sg_html))
+    sections.append(_render_savings_goals_html_section(feats["10_savings_goals"]))
 
     doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1761,6 +1754,329 @@ def _render_debt_html_section(db: Dict[str, Any]) -> str:
                 )
 
     return "\n".join(parts)
+
+
+def _format_goal_completion_display(g: Dict[str, Any]) -> str:
+    if g.get("estimated_completion_date"):
+        if g.get("verified_completion_date"):
+            return f"{g['estimated_completion_date']} (verified)"
+        return str(g["estimated_completion_date"])
+    pstat = str(g.get("projection_status") or "")
+    if pstat == "fully_funded_completion_date_unverified":
+        return "Funded (date unknown)"
+    if pstat == "paused":
+        return "Paused"
+    if pstat == "unknown_starting_balance":
+        return "Unknown (balance unverified)"
+    if pstat == "no_feasible_contribution_in_horizon":
+        return "No Feasible Contrib."
+    if pstat == "beyond_forecast_horizon" or g.get("exceeds_forecast_horizon"):
+        return "Beyond Horizon"
+    return "Unknown"
+
+
+def _render_savings_goals_html_section(sg: Dict[str, Any]) -> str:
+    """Render Feature 10 (Savings Goals & Approved Allocations) HTML + SVG with full JSON/Excel parity."""
+    parts = [
+        "<h2>10. Savings Goals &amp; Approved Allocations <span class='badge advisory'>OWNER TARGETS</span></h2>",
+        "<p><em>Approved allocations and targets are never modified automatically; projected contributions are forecast-supported estimates bounded by verified spendable cash.</em></p>",
+    ]
+    if sg.get("warnings"):
+        parts.append("<ul>" + "".join(f"<li>{html.escape(str(w))}</li>" for w in sg["warnings"]) + "</ul>")
+    if sg.get("allocation_errors"):
+        parts.append(
+            "<p><strong>Allocation Integrity Review Required:</strong></p><ul>"
+            + "".join(f"<li>{html.escape(str(e))}</li>" for e in sg["allocation_errors"])
+            + "</ul>"
+        )
+
+    currencies = sg.get("currencies") or {}
+    if not currencies:
+        parts.append("<p>No savings goals or verified currency balances recorded as of report cutoff.</p>")
+        return "\n".join(parts)
+
+    for ccy, cdata in sorted(currencies.items()):
+        ai = cdata.get("allocation_integrity") or {}
+        cc = cdata.get("contribution_capacity") or {}
+        rec = cdata.get("reconciliation") or {}
+        tots = cdata.get("totals") or {}
+        glist = cdata.get("goals") or []
+        closed_list = cdata.get("closed_goals") or []
+
+        badge_cls = "actual" if ai.get("valid") else "advisory"
+        badge_txt = "RECONCILED" if ai.get("valid") else "REVIEW REQUIRED"
+        parts.append(
+            f"<h3>{html.escape(ccy)} — Spendable Cash: {html.escape(_fmt_unknown(ai.get('available_spendable_balance')))} | "
+            f"Earmarked: {html.escape(str(ai.get('total_allocated_to_goals', '0.00')))} | "
+            f"Underfunded Gap: {html.escape(str(ai.get('underfunded_gap', '0.00')))} "
+            f"<span class='badge {badge_cls}'>{badge_txt}</span></h3>"
+        )
+
+        unk_names = ", ".join(a["display_name"] for a in (ai.get("unknown_balance_accounts") or ())) or "None"
+        parts.append(
+            "<table><tr><th>Allocation &amp; Capacity Integrity</th><th>Amount / Status</th><th>Notes</th></tr>"
+            f"<tr><td>Verified Active Cash</td><td>{html.escape(_fmt_unknown(ai.get('active_cash_balance'), f' {ccy}'))}</td>"
+            f"<td>Unknown-balance accounts excluded: {html.escape(unk_names)}</td></tr>"
+            f"<tr><td>Held Funds Excluded (Others)</td><td>{html.escape(str(ai.get('held_funds_excluded', '0.00')))} {html.escape(ccy)}</td>"
+            "<td>Third-party advances &amp; repayable deposits</td></tr>"
+            f"<tr><td>Available Verified Spendable Cash</td><td>{html.escape(_fmt_unknown(ai.get('available_spendable_balance'), f' {ccy}'))}</td>"
+            f"<td>Uncertain receivables excluded: {html.escape(str(ai.get('uncertain_receivables_excluded', '0.00')))} {html.escape(ccy)}</td></tr>"
+            f"<tr><td>Total Earmarked to Active Goals</td><td>{html.escape(str(ai.get('total_allocated_to_goals', '0.00')))} {html.escape(ccy)}</td>"
+            f"<td>Active/Paused goals: {tots.get('goal_count', 0)} | Closed: {tots.get('closed_goal_count', 0)}</td></tr>"
+            f"<tr><td>Unallocated Spendable Cash</td><td>{html.escape(_fmt_unknown(ai.get('unallocated_spendable_balance'), f' {ccy}'))}</td>"
+            f"<td>Underfunded gap: {html.escape(str(ai.get('underfunded_gap', '0.00')))} {html.escape(ccy)}</td></tr>"
+            f"<tr><td>Confirmed Safe Horizon Capacity</td><td>{html.escape(_fmt_unknown(cc.get('safe_horizon_capacity_confirmed'), f' {ccy}'))}</td>"
+            f"<td>Horizon end: {html.escape(_fmt_unknown(cc.get('horizon_end_date')))} | Next opp: {html.escape(_fmt_unknown(cc.get('next_opportunity_date')))} | "
+            f"Uncertain reimb. excluded: {html.escape(str(cc.get('uncertain_reimbursements_excluded_from_capacity', '0.00')))}</td></tr>"
+            f"<tr><td>Planned vs Feasible (Next Opp / Horizon)</td>"
+            f"<td>Planned/cycle: {html.escape(str(cc.get('total_planned_per_cycle', '0.00')))} | "
+            f"Feasible Next: {html.escape(_fmt_unknown(cc.get('total_feasible_next_opportunity')))} | "
+            f"Feasible Horizon: {html.escape(_fmt_unknown(cc.get('total_feasible_in_horizon')))}</td>"
+            f"<td>Cent-exact reconciliation: {'PASS' if rec.get('all_invariants_reconciled') else 'CHECK'}</td></tr>"
+            "</table>"
+        )
+
+        if glist:
+            rows = [
+                (g["name"], g["allocated_amount"], g["target_amount"], g["progress_pct"] or "0", "#1D4ED8")
+                for g in glist
+            ]
+            parts.append(render_svg_progress_bars(f"Savings Goals Progress ({ccy})", rows, currency=ccy))
+
+            t_rows = []
+            for g in glist:
+                comp_disp = _format_goal_completion_display(g)
+                dl_disp = g.get("target_date") or "None"
+                req_disp = _fmt_unknown(g.get("required_contribution_per_cycle"))
+                plan_disp = _fmt_unknown(g.get("planned_cycle_contribution"))
+                feas_disp = f"{_fmt_unknown(g.get('feasible_next_contribution'))} / {_fmt_unknown(g.get('feasible_contribution_in_horizon'))}"
+                repr_disp = str(g["repriced_target_amount"])
+                if g.get("repricing_verified_date"):
+                    repr_disp += f" ({g['repricing_verified_date']})"
+                sf_disp = (
+                    f"{g['deadline_status']} (gap {g['deadline_shortfall']})"
+                    if g.get("deadline_shortfall") not in (None, "0.00")
+                    else str(g.get("deadline_status") or "no_deadline")
+                )
+                t_rows.append(
+                    f"<tr><td>{html.escape(str(g['name']))}</td>"
+                    f"<td>{html.escape(str(g.get('lifecycle_status', 'active')))} / {html.escape(str(g.get('funding_status', '')))}</td>"
+                    f"<td>{g.get('priority', 1)}</td>"
+                    f"<td>{html.escape(str(g['allocated_amount']))}</td>"
+                    f"<td>{html.escape(str(g['remaining_amount']))}</td>"
+                    f"<td>{html.escape(str(g['target_amount']))}</td>"
+                    f"<td>{html.escape(repr_disp)}</td>"
+                    f"<td>{html.escape(str(g.get('progress_pct') or '0.00'))}%</td>"
+                    f"<td>{html.escape(dl_disp)}</td>"
+                    f"<td>{html.escape(req_disp)}</td>"
+                    f"<td>{html.escape(plan_disp)}</td>"
+                    f"<td>{html.escape(feas_disp)}</td>"
+                    f"<td>{html.escape(comp_disp)}</td>"
+                    f"<td>{html.escape(sf_disp)}</td></tr>"
+                )
+            parts.append(
+                f"<h4>Savings Goals Detail ({html.escape(ccy)})</h4>"
+                "<table><tr><th>Goal</th><th>Status</th><th>Prio</th><th>Funded</th><th>Remaining</th>"
+                "<th>Approved Target</th><th>Repriced Estimate</th><th>Progress</th><th>Deadline</th>"
+                "<th>Req/Cycle</th><th>Planned/Cycle</th><th>Feasible Next / Horizon</th>"
+                "<th>Completion</th><th>Deadline Status</th></tr>"
+                + "".join(t_rows)
+                + "</table>"
+            )
+        else:
+            parts.append(f"<p><em>No active savings goals configured in {html.escape(ccy)}.</em></p>")
+
+        if closed_list:
+            c_rows = [
+                f"<tr><td>{html.escape(str(cg['name']))}</td><td>{html.escape(str(cg['lifecycle_status']))}</td>"
+                f"<td>{html.escape(str(cg['target_amount']))}</td><td>{html.escape(_fmt_unknown(cg.get('verified_completion_date')))}</td></tr>"
+                for cg in closed_list
+            ]
+            parts.append(
+                f"<h4>Closed Savings Goals ({html.escape(ccy)})</h4>"
+                "<table><tr><th>Goal</th><th>Status</th><th>Target</th><th>Verified Completion Date</th></tr>"
+                + "".join(c_rows)
+                + "</table>"
+            )
+
+        all_notes: List[str] = list(cdata.get("disclosures") or [])
+        for g in glist:
+            for d_msg in g.get("shortfall_disclosures") or ():
+                all_notes.append(f"{g['name']}: {d_msg}")
+            if g.get("horizon_limit_disclosure"):
+                all_notes.append(f"{g['name']}: {g['horizon_limit_disclosure']}")
+            for u_msg in g.get("uncertainty_notes") or ():
+                all_notes.append(f"{g['name']}: {u_msg}")
+        for qi in cdata.get("quote_validation_issues") or ():
+            all_notes.append(f"Quote excluded ({qi.get('goal_id', '?')}): {qi.get('reason', 'invalid')}")
+        if all_notes:
+            parts.append("<ul>" + "".join(f"<li>{html.escape(str(n))}</li>" for n in all_notes[:50]) + "</ul>")
+
+    return "\n".join(parts)
+
+
+def _write_savings_goals_excel_sheet(ws_sg, sg: Dict[str, Any]) -> None:
+    """Populate derived Excel sheet `10 Savings Goals` with full JSON/HTML parity & stacked BarChart."""
+    r = 1
+    set_text_cell(ws_sg, r, 1, f"Savings Goals & Approved Allocations (As of {sg.get('as_of_date', '')})").font = _TITLE_FONT
+    r += 1
+    set_text_cell(
+        ws_sg,
+        r,
+        1,
+        "Approved goal targets and allocations remain unchanged unless explicitly authorized by the owner.",
+    )
+    r += 1
+    for w in sg.get("warnings") or ():
+        set_text_cell(ws_sg, r, 1, _clip_excel_text(f"Warning: {w}"))
+        r += 1
+    for e in sg.get("allocation_errors") or ():
+        set_text_cell(ws_sg, r, 1, _clip_excel_text(f"Allocation Review: {e}"))
+        r += 1
+    r += 1
+
+    currencies = sg.get("currencies") or {}
+    if not currencies:
+        set_text_cell(ws_sg, r, 1, "No savings goals or verified currency balances recorded.")
+        return
+
+    for ccy, cdata in sorted(currencies.items()):
+        ai = cdata.get("allocation_integrity") or {}
+        cc = cdata.get("contribution_capacity") or {}
+        rec = cdata.get("reconciliation") or {}
+        glist = cdata.get("goals") or []
+        closed_list = cdata.get("closed_goals") or []
+
+        # 1. Allocation Integrity & Capacity Summary
+        set_text_cell(ws_sg, r, 1, f"Allocation & Capacity Summary ({ccy})").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_sg, r, ["Metric", "Amount", "Notes"])
+        r += 1
+        unk_txt = ", ".join(a["display_name"] for a in (ai.get("unknown_balance_accounts") or ())) or "None"
+        summary_rows = [
+            ("Verified Active Cash", ai.get("active_cash_balance"), f"Unknown accounts excluded: {unk_txt}"),
+            ("Held Funds Excluded", ai.get("held_funds_excluded"), "Third-party advances & repayable deposits"),
+            ("Available Spendable Cash", ai.get("available_spendable_balance"), f"Uncertain receivables excluded: {ai.get('uncertain_receivables_excluded', '0.00')}"),
+            ("Total Earmarked to Goals", ai.get("total_allocated_to_goals"), "Active & paused goals only"),
+            ("Unallocated Spendable Cash", ai.get("unallocated_spendable_balance"), f"Allocation valid: {'Yes' if ai.get('valid') else 'No'}"),
+            ("Underfunded Gap", ai.get("underfunded_gap"), "Owner review required if > 0; approved amounts kept"),
+            ("Confirmed Safe Horizon Capacity", cc.get("safe_horizon_capacity_confirmed"), f"Horizon end: {_fmt_unknown(cc.get('horizon_end_date'))}; uncertain reimb. excluded: {cc.get('uncertain_reimbursements_excluded_from_capacity', '0.00')}"),
+            ("Planned Contributions / Cycle", cc.get("total_planned_per_cycle"), f"Next opportunity: {_fmt_unknown(cc.get('next_opportunity_date'))}"),
+            ("Feasible Next Opportunity", cc.get("total_feasible_next_opportunity"), f"Cent-exact reconciled: {'Yes' if rec.get('all_invariants_reconciled') else 'No'}"),
+            ("Feasible Total In Horizon", cc.get("total_feasible_in_horizon"), f"Opportunities: {cc.get('opportunity_count', 0)}"),
+        ]
+        for lbl, val, note in summary_rows:
+            set_text_cell(ws_sg, r, 1, lbl)
+            ws_sg.cell(r, 2, _num_or_none(val))
+            set_text_cell(ws_sg, r, 3, _clip_excel_text(note))
+            r += 1
+        r += 1
+
+        # 2. Active/Paused Savings Goals Table + Stacked BarChart
+        if glist:
+            set_text_cell(ws_sg, r, 1, f"Savings Goals ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(
+                ws_sg,
+                r,
+                [
+                    "Goal",
+                    "Allocated",
+                    "Remaining",
+                    "Target",
+                    "Repriced Target",
+                    "Progress %",
+                    "Est. Completion",
+                    "Status",
+                    "Priority",
+                    "Original Target",
+                    "Target Date",
+                    "Req/Cycle",
+                    "Planned/Cycle",
+                    "Feasible Next",
+                    "Feasible Horizon",
+                    "Deadline Shortfall",
+                    "Deadline Status",
+                    "Repricing Date",
+                ],
+            )
+            hdr_r = r
+            r += 1
+            start_r = r
+            for g in glist:
+                set_text_cell(ws_sg, r, 1, str(g["name"]))
+                ws_sg.cell(r, 2, _num_or_none(g.get("allocated_amount")))
+                ws_sg.cell(r, 3, _num_or_none(g.get("remaining_amount")))
+                ws_sg.cell(r, 4, _num_or_none(g.get("target_amount")))
+                ws_sg.cell(r, 5, _num_or_none(g.get("repriced_target_amount")))
+                ws_sg.cell(r, 6, _num_or_none(g.get("progress_pct")))
+                set_text_cell(ws_sg, r, 7, _format_goal_completion_display(g))
+                set_text_cell(ws_sg, r, 8, f"{g.get('lifecycle_status', 'active')} / {g.get('funding_status', '')}")
+                ws_sg.cell(r, 9, int(g.get("priority", 1)))
+                ws_sg.cell(r, 10, _num_or_none(g.get("original_target_amount")))
+                if g.get("target_date"):
+                    set_text_cell(ws_sg, r, 11, str(g["target_date"]))
+                else:
+                    ws_sg.cell(r, 11, None)
+                ws_sg.cell(r, 12, _num_or_none(g.get("required_contribution_per_cycle")))
+                ws_sg.cell(r, 13, _num_or_none(g.get("planned_cycle_contribution")))
+                ws_sg.cell(r, 14, _num_or_none(g.get("feasible_next_contribution")))
+                ws_sg.cell(r, 15, _num_or_none(g.get("feasible_contribution_in_horizon")))
+                ws_sg.cell(r, 16, _num_or_none(g.get("deadline_shortfall")))
+                set_text_cell(ws_sg, r, 17, str(g.get("deadline_status") or "no_deadline"))
+                if g.get("repricing_verified_date"):
+                    set_text_cell(ws_sg, r, 18, str(g["repricing_verified_date"]))
+                else:
+                    ws_sg.cell(r, 18, None)
+                r += 1
+            end_r = r - 1
+            if end_r >= start_r:
+                bc = BarChart()
+                bc.type = "bar"
+                bc.grouping = "stacked"
+                bc.overlap = 100
+                bc.title = f"Savings Goal Progress ({ccy})"
+                bc.add_data(Reference(ws_sg, min_col=2, max_col=3, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+                bc.set_categories(Reference(ws_sg, min_col=1, min_row=start_r, max_row=end_r))
+                ws_sg.add_chart(bc, f"T{hdr_r}")
+            r += 1
+        else:
+            set_text_cell(ws_sg, r, 1, f"No active savings goals configured in {ccy}.")
+            r += 1
+
+        if closed_list:
+            set_text_cell(ws_sg, r, 1, f"Closed Savings Goals ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_sg, r, ["Goal", "Status", "Target", "Verified Completion Date"])
+            r += 1
+            for cg in closed_list:
+                set_text_cell(ws_sg, r, 1, str(cg["name"]))
+                set_text_cell(ws_sg, r, 2, str(cg["lifecycle_status"]))
+                ws_sg.cell(r, 3, _num_or_none(cg.get("target_amount")))
+                if cg.get("verified_completion_date"):
+                    set_text_cell(ws_sg, r, 4, str(cg["verified_completion_date"]))
+                else:
+                    ws_sg.cell(r, 4, None)
+                r += 1
+            r += 1
+
+        all_notes: List[str] = list(cdata.get("disclosures") or [])
+        for g in glist:
+            for d_msg in g.get("shortfall_disclosures") or ():
+                all_notes.append(f"{g['name']}: {d_msg}")
+            if g.get("horizon_limit_disclosure"):
+                all_notes.append(f"{g['name']}: {g['horizon_limit_disclosure']}")
+            for u_msg in g.get("uncertainty_notes") or ():
+                all_notes.append(f"{g['name']}: {u_msg}")
+        for qi in cdata.get("quote_validation_issues") or ():
+            all_notes.append(f"Quote excluded ({qi.get('goal_id', '?')}): {qi.get('reason', 'invalid')}")
+        if all_notes:
+            set_text_cell(ws_sg, r, 1, f"Disclosures & Limitations ({ccy})").font = _BOLD_FONT
+            r += 1
+            for note in all_notes[:50]:
+                set_text_cell(ws_sg, r, 1, _clip_excel_text(str(note)))
+                r += 1
+        r += 1
 
 
 def _write_debt_excel_sheet(ws_db, db: Dict[str, Any]) -> None:
@@ -2848,37 +3164,7 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
     _write_debt_excel_sheet(wb.create_sheet("9 Debt Intelligence"), feats["9_debt_intelligence"])
 
     # Sheet 11: Savings Goals + BarChart
-    ws_sg = wb.create_sheet("10 Savings Goals")
-    r = 1
-    for ccy, cdata in sorted((feats["10_savings_goals"].get("currencies") or {}).items()):
-        if not cdata["goals"]:
-            continue
-        set_text_cell(ws_sg, r, 1, f"Savings Goals ({ccy})").font = _BOLD_FONT
-        r += 1
-        _write_table_header(ws_sg, r, ["Goal", "Allocated", "Remaining", "Target", "Repriced Target", "Progress %", "Est. Completion"])
-        hdr_r = r
-        r += 1
-        start_r = r
-        for g in cdata["goals"]:
-            set_text_cell(ws_sg, r, 1, g["name"])
-            ws_sg.cell(r, 2, float(Decimal(g["allocated_amount"])))
-            ws_sg.cell(r, 3, float(Decimal(g["remaining_amount"])))
-            ws_sg.cell(r, 4, float(Decimal(g["target_amount"])))
-            ws_sg.cell(r, 5, float(Decimal(g["repriced_target_amount"])))
-            ws_sg.cell(r, 6, float(Decimal(g["progress_pct"] or "0")))
-            set_text_cell(ws_sg, r, 7, g["estimated_completion_date"] or "N/A")
-            r += 1
-        end_r = r - 1
-        if end_r >= start_r:
-            bc = BarChart()
-            bc.type = "bar"
-            bc.grouping = "stacked"
-            bc.overlap = 100
-            bc.title = f"Savings Goal Progress ({ccy})"
-            bc.add_data(Reference(ws_sg, min_col=2, max_col=3, min_row=hdr_r, max_row=end_r), titles_from_data=True)
-            bc.set_categories(Reference(ws_sg, min_col=1, min_row=start_r, max_row=end_r))
-            ws_sg.add_chart(bc, f"I{hdr_r}")
-        r += 2
+    _write_savings_goals_excel_sheet(wb.create_sheet("10 Savings Goals"), feats["10_savings_goals"])
 
     atomic_save_workbook(wb, output_path)
     wb.close()

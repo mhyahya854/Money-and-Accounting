@@ -3847,16 +3847,81 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 ),
             }
         if feat == "savings-goals":
-            inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency, as_of_date=as_of_d)
-            return {"ok": True, **analyze_savings_goals(ds, inflation_report=inf_r, currency=args.currency)}
+            subs_r = analyze_subscriptions(ds, currency=args.currency, as_of_date=as_of_d)
+            sf_r = (
+                forecast_spending(ds, subscription_report=subs_r, currency=args.currency)
+                if (as_of_d is None or as_of_d >= ds.as_of_date)
+                else None
+            )
+            inf_r = analyze_personal_inflation(
+                ds,
+                country=args.country,
+                currency=args.currency,
+                as_of_date=as_of_d,
+                subscription_report=subs_r,
+            )
+            bud_r = recommend_budgets(
+                ds,
+                subscription_report=subs_r,
+                inflation_report=inf_r,
+                currency=args.currency,
+                country=args.country,
+                as_of_date=as_of_d,
+            )
+            tr_r = (
+                analyze_travel_expenditure(ds, currency=args.currency, as_of_date=as_of_d, inflation_report=inf_r)
+                if (
+                    args.scenario_country
+                    or (ds.config.get("future_locations") if isinstance(ds.config, dict) else None)
+                    or (ds.config.get("travel_trips") if isinstance(ds.config, dict) else None)
+                )
+                else None
+            )
+            ff_r = forecast_financial_position(
+                ds,
+                spending_forecast_report=sf_r,
+                subscription_report=subs_r,
+                inflation_report=inf_r,
+                travel_report=tr_r,
+                currency=args.currency,
+                country=args.country,
+                as_of_date=as_of_d,
+                horizon_cycles=args.horizon_cycles,
+                horizon_days=args.horizon_days,
+                delayed_income_days=args.delayed_income_days,
+                unexpected_expenditure=shock_map,
+                unexpected_expenditure_date=args.unexpected_expenditure_date,
+                inflation_shock_pct=args.inflation_shock_pct,
+                scenario_country=args.scenario_country,
+                consolidation_currency=args.comparison_currency,
+            )
+            return {
+                "ok": True,
+                **analyze_savings_goals(
+                    ds,
+                    inflation_report=inf_r,
+                    budget_report=bud_r,
+                    financial_forecast_report=ff_r,
+                    currency=args.currency,
+                    country=args.country,
+                    as_of_date=as_of_d,
+                    horizon_cycles=args.horizon_cycles,
+                    horizon_days=args.horizon_days,
+                ),
+            }
         raise ValueError(f"Unsupported intelligence feature: {feat}")
 
     if cmd == "set-goal":
         if not args.payload:
             raise ValueError("Provide '--payload <goal.json>' for set-goal.")
         goal_data = json.loads(Path(args.payload).read_text(encoding="utf-8"))
-        ds = load_intelligence_dataset(paths, registry)
-        return upsert_savings_goal(paths, ds, goal_data, approved=bool(args.approve))
+        return upsert_savings_goal(
+            paths,
+            None,
+            goal_data,
+            approved=bool(args.approve),
+            effective_date=args.effective_date,
+        )
 
     if cmd == "set-obligation-due-date":
         if not args.tx_id or not args.obligation_id:

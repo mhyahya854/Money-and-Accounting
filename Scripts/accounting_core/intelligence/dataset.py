@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -38,7 +38,13 @@ from ..models import (
 )
 from ..money import ZERO, money_str, quantize_money
 from ..numbering import normalize_tx_id
-from ..paths import ProjectPaths, atomic_write_json, discover_account_workbooks, format_unreadable_wb_error
+from ..paths import (
+    ProjectPaths,
+    atomic_write_json,
+    discover_account_workbooks,
+    format_unreadable_wb_error,
+    is_symlink_or_junction,
+)
 from ..registry import AccountRegistry
 from .fava_primitives import ONE_DAY, slice_entry_dates
 
@@ -988,6 +994,8 @@ def default_intelligence_config() -> Dict[str, Any]:
 def load_intelligence_config(paths: ProjectPaths) -> Dict[str, Any]:
     cfg_path = intelligence_config_path(paths)
     base = default_intelligence_config()
+    if is_symlink_or_junction(cfg_path) or is_symlink_or_junction(cfg_path.parent):
+        raise ValueError(f"Refusing to read intelligence config symlink/junction at {cfg_path}.")
     if not cfg_path.exists():
         return base
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -999,6 +1007,8 @@ def load_intelligence_config(paths: ProjectPaths) -> Dict[str, Any]:
 
 def save_intelligence_config(paths: ProjectPaths, config: Dict[str, Any]) -> Path:
     cfg_path = intelligence_config_path(paths)
+    if is_symlink_or_junction(cfg_path) or is_symlink_or_junction(cfg_path.parent):
+        raise ValueError(f"Refusing to write intelligence config through symlink/junction at {cfg_path}.")
     merged = default_intelligence_config()
     merged.update(config)
     atomic_write_json(cfg_path, merged)
@@ -1016,13 +1026,439 @@ def _load_travel_timeline_readonly(paths: ProjectPaths) -> Dict[str, Any]:
         return {}
 
 
-def _parse_iso_date_opt(raw: Optional[str]) -> Optional[date]:
-    if not raw:
+def _parse_iso_date_opt(raw: Any) -> Optional[date]:
+    if raw is None or isinstance(raw, (bool, datetime)):
+        return None
+    if isinstance(raw, date):
+        return raw
+    text = str(raw).strip()
+    if not text:
         return None
     try:
-        return date.fromisoformat(str(raw).strip())
+        return date.fromisoformat(text)
     except ValueError:
         return None
+
+
+VALID_GOAL_STATUSES = frozenset({"active", "paused", "completed", "cancelled", "archived"})
+CLOSED_GOAL_STATUSES = frozenset({"completed", "cancelled", "archived"})
+
+
+def normalize_goal_status(raw: Any) -> str:
+    st = str(raw or "active").strip().lower()
+    return "cancelled" if st == "canceled" else st
+
+
+@dataclass(frozen=True, slots=True)
+class SavingsGoalPointInTimeState:
+    """Immutable read-only point-in-time evaluation of one prospective savings goal.
+
+    Shared across Features 4, 5, 8, and 10 so historical cutoffs, lifecycle transitions,
+    legacy uncertainty, and completion-date verification never diverge across features.
+    """
+
+    goal_id: str
+    name: str
+    currency: str
+    priority: int
+    lifecycle_status: str
+    earmark_active: bool
+    target_amount: Decimal
+    original_target_amount: Decimal
+    allocated_amount: Decimal
+    remaining_amount: Decimal
+    target_date: Optional[str]
+    planned_cycle_contribution: Optional[Decimal]
+    planned_contribution_issue: Optional[str]
+    allow_overfunding: bool
+    allow_exceed_remaining: bool
+    verified_completion_date: Optional[str]
+    completion_date_basis: str
+    historical_config_uncertain: bool
+    allocation_historically_verified: bool
+    uncertainty_notes: Tuple[str, ...]
+    notes: str
+    raw_goal: Dict[str, Any]
+
+
+def resolve_savings_goal_as_of(
+    g: Any,
+    *,
+    idx: int,
+    eff_as_of: date,
+    snapshot_as_of: date,
+) -> Tuple[Optional[SavingsGoalPointInTimeState], Optional[str], Optional[Dict[str, Any]]]:
+    """Resolve one savings goal strictly as of `eff_as_of` without mutating `g`.
+
+    Returns `(state_or_None, skip_reason, validation_issue)`.
+    Excludes future-created goals and later dated amendments/allocations cleanly, honors
+    `legacy_prior_state` on historical cutoffs, replays target and allocation history
+    chronologically for `verified_completion_date`, and discloses legacy uncertainty
+    without fabricating dates or historical allocations.
+    """
+    if not isinstance(g, dict):
+        return None, "malformed", {"index": idx, "reason": "malformed_goal_entry"}
+
+    raw_name = str(g.get("name") or g.get("goal_id") or "").strip()
+    gid = str(g.get("goal_id") or normalize_key(raw_name)).strip()
+    if not gid:
+        return None, "malformed", {"index": idx, "reason": "missing_goal_id_or_name"}
+    ccy = str(g.get("currency") or "").upper().strip()
+    if not ccy:
+        return None, "malformed", {"goal_id": gid, "reason": "missing_goal_currency"}
+
+    is_historical_view = eff_as_of < snapshot_as_of
+    notes_unc: List[str] = []
+    hist_unc = False
+
+    # 1. Existence check: exclude goals created/confirmed strictly after eff_as_of
+    created_d = _parse_iso_date_opt(g.get("confirmed_on") or g.get("created_on") or g.get("added_date"))
+    raw_gh = g.get("goal_history")
+    gh_list = [item for item in raw_gh if isinstance(item, dict)] if isinstance(raw_gh, list) else []
+    if created_d is None and gh_list:
+        created_ds = [
+            hd
+            for item in gh_list
+            if str(item.get("event") or "").strip().lower() == "created"
+            for hd in [_parse_iso_date_opt(item.get("effective_date") if "effective_date" in item else item.get("date"))]
+            if hd is not None
+        ]
+        if created_ds:
+            created_d = min(created_ds)
+    if created_d is not None and created_d > eff_as_of:
+        return None, "future_goal", None
+
+    # 2. Resolve goal terms & lifecycle status as of eff_as_of
+    eff_name = str(g.get("name") or gid).strip() or gid
+    eff_target_raw = g.get("target_amount")
+    eff_target_date_raw = g.get("target_date")
+    eff_planned_raw = g.get("planned_cycle_contribution")
+    eff_prio_raw = g.get("priority")
+    eff_status = normalize_goal_status(g.get("status"))
+    has_dated_gh_at_or_before = False
+    has_legacy_base_gh = False
+    dated_target_events: List[Tuple[date, int, Decimal]] = []
+    legacy_base_target: Optional[Decimal] = None
+    gh_completed_run_start_d: Optional[date] = None
+
+    if gh_list:
+        dated_before: List[Tuple[date, int, Dict[str, Any]]] = []
+        dated_future: List[Tuple[date, int, Dict[str, Any]]] = []
+        legacy_base: Optional[Dict[str, Any]] = None
+        for gh_i, item in enumerate(gh_list):
+            ed_raw = item.get("effective_date") if "effective_date" in item else item.get("date")
+            if ed_raw in (None, ""):
+                legacy_base = item
+                has_legacy_base_gh = True
+                if item.get("target_amount") not in (None, "") and not isinstance(item.get("target_amount"), bool):
+                    try:
+                        legacy_base_target = q2(item["target_amount"])
+                    except Exception:
+                        pass
+                continue
+            ed = _parse_iso_date_opt(ed_raw)
+            if ed is not None and ed <= eff_as_of:
+                dated_before.append((ed, gh_i, item))
+                if item.get("target_amount") not in (None, "") and not isinstance(item.get("target_amount"), bool):
+                    try:
+                        dated_target_events.append((ed, gh_i, q2(item["target_amount"])))
+                    except Exception:
+                        pass
+            elif ed is not None and ed > eff_as_of:
+                dated_future.append((ed, gh_i, item))
+        chosen_gh: Optional[Dict[str, Any]] = None
+        if dated_before:
+            dated_before.sort(key=lambda t: (t[0], t[1]))
+            chosen_gh = dated_before[-1][2]
+            has_dated_gh_at_or_before = True
+            if normalize_goal_status(chosen_gh.get("status")) == "completed":
+                gh_completed_run_start_d = dated_before[-1][0]
+                for run_d, _, run_item in reversed(dated_before[:-1]):
+                    if normalize_goal_status(run_item.get("status")) == "completed":
+                        gh_completed_run_start_d = run_d
+                    else:
+                        break
+        elif legacy_base is not None:
+            chosen_gh = legacy_base
+            if is_historical_view:
+                hist_unc = True
+                notes_unc.append(
+                    f"Legacy prior goal terms lack a verified approval date; what was approved on {eff_as_of.isoformat()} cannot be established with certainty."
+                )
+        elif dated_future:
+            if created_d is None:
+                return None, "future_goal", None
+            dated_future.sort(key=lambda t: (t[0], t[1]))
+            chosen_gh = dated_future[0][2]
+            hist_unc = True
+            notes_unc.append(
+                f"Goal history begins on {dated_future[0][0].isoformat()} after cutoff {eff_as_of.isoformat()}; "
+                f"exact terms approved on {eff_as_of.isoformat()} cannot be established with certainty."
+            )
+        if chosen_gh is not None:
+            if chosen_gh.get("name"):
+                eff_name = str(chosen_gh["name"]).strip() or eff_name
+            if chosen_gh.get("target_amount") not in (None, ""):
+                eff_target_raw = chosen_gh["target_amount"]
+            if "target_date" in chosen_gh:
+                eff_target_date_raw = chosen_gh["target_date"]
+            if "planned_cycle_contribution" in chosen_gh:
+                eff_planned_raw = chosen_gh["planned_cycle_contribution"]
+            if "priority" in chosen_gh and chosen_gh["priority"] is not None:
+                eff_prio_raw = chosen_gh["priority"]
+            if chosen_gh.get("status"):
+                eff_status = normalize_goal_status(chosen_gh["status"])
+
+    completed_d = _parse_iso_date_opt(g.get("completed_on"))
+    cancelled_d = _parse_iso_date_opt(g.get("cancelled_on") or g.get("canceled_on"))
+    archived_d = _parse_iso_date_opt(g.get("archived_on") or g.get("ended_on"))
+    paused_d = _parse_iso_date_opt(g.get("paused_on"))
+    if not has_dated_gh_at_or_before and not has_legacy_base_gh:
+        term_candidates = [
+            (d, st_lbl)
+            for d, st_lbl in ((cancelled_d, "cancelled"), (archived_d, "archived"), (completed_d, "completed"))
+            if d is not None
+        ]
+        if term_candidates:
+            active_terms = [(d, st_lbl) for d, st_lbl in term_candidates if d <= eff_as_of]
+            if active_terms:
+                active_terms.sort(key=lambda t: t[0])
+                eff_status = active_terms[-1][1]
+            elif eff_status in CLOSED_GOAL_STATUSES:
+                eff_status = "paused" if (paused_d is not None and paused_d <= eff_as_of) else "active"
+        elif eff_status == "paused" and paused_d is not None and paused_d > eff_as_of:
+            eff_status = "active"
+        elif eff_status in CLOSED_GOAL_STATUSES and is_historical_view:
+            hist_unc = True
+            notes_unc.append(
+                f"Goal status '{eff_status}' lacks a verified transition date; status as of {eff_as_of.isoformat()} cannot be independently verified."
+            )
+
+    if eff_status not in VALID_GOAL_STATUSES:
+        eff_status = "active"
+
+    if is_historical_view and created_d is None and not has_dated_gh_at_or_before and not has_legacy_base_gh:
+        hist_unc = True
+        notes_unc.append(
+            f"Legacy goal config lacks verified approval/change dates; approved terms on {eff_as_of.isoformat()} cannot be established from legacy config."
+        )
+
+    if isinstance(eff_target_raw, bool) or eff_target_raw in (None, ""):
+        return None, "malformed", {"goal_id": gid, "reason": "invalid_goal_monetary_fields"}
+    try:
+        target = q2(eff_target_raw)
+    except Exception:
+        return None, "malformed", {"goal_id": gid, "reason": "invalid_goal_monetary_fields"}
+    if target <= D_ZERO:
+        return None, "malformed", {"goal_id": gid, "reason": "non_positive_target_or_negative_allocated"}
+
+    orig_raw = g.get("original_target_amount")
+    if orig_raw not in (None, "") and not isinstance(orig_raw, bool):
+        try:
+            orig_target = q2(orig_raw)
+        except Exception:
+            return None, "malformed", {"goal_id": gid, "reason": "invalid_goal_monetary_fields"}
+        if orig_target <= D_ZERO:
+            return None, "malformed", {"goal_id": gid, "reason": "non_positive_target_or_negative_allocated"}
+    else:
+        orig_target = target
+
+    target_date_str: Optional[str] = None
+    if eff_target_date_raw not in (None, ""):
+        td_p = _parse_iso_date_opt(eff_target_date_raw)
+        if td_p is not None:
+            target_date_str = td_p.isoformat()
+        else:
+            notes_unc.append(f"Ignored invalid target_date {eff_target_date_raw!r}.")
+
+    planned_contrib: Optional[Decimal] = None
+    planned_issue: Optional[str] = None
+    if eff_planned_raw not in (None, ""):
+        if isinstance(eff_planned_raw, bool):
+            planned_issue = "invalid_planned_contribution"
+        else:
+            try:
+                pc_v = q2(eff_planned_raw)
+                if pc_v > D_ZERO:
+                    planned_contrib = pc_v
+                else:
+                    planned_issue = "non_positive_planned_contribution"
+            except Exception:
+                planned_issue = "invalid_planned_contribution"
+
+    prio = int(eff_prio_raw) if isinstance(eff_prio_raw, int) and not isinstance(eff_prio_raw, bool) and eff_prio_raw >= 0 else 1
+
+    # 3. Resolve funded/allocated amount as of eff_as_of + unified chronological target/allocation completion replay
+    def _replay_chronological_funding(
+        undated_base: Decimal,
+        dated_allocs: Sequence[Tuple[date, int, Decimal]],
+    ) -> Tuple[Decimal, Optional[date]]:
+        init_tgt = (
+            legacy_base_target
+            if legacy_base_target is not None
+            else (
+                sorted(dated_target_events, key=lambda t: (t[0], t[1]))[0][2]
+                if dated_target_events
+                else target
+            )
+        )
+        by_day: Dict[date, List[Tuple[int, int, str, Decimal]]] = {}
+        for td_ev, t_ord, t_val in dated_target_events:
+            by_day.setdefault(td_ev, []).append((0, t_ord, "target", t_val))
+        for ad_ev, a_ord, a_val in dated_allocs:
+            by_day.setdefault(ad_ev, []).append((1, a_ord, "alloc", a_val))
+
+        running_alloc = undated_base
+        running_tgt = init_tgt
+        was_funded = running_alloc >= running_tgt
+        reach_d: Optional[date] = None
+        for ev_d in sorted(by_day):
+            for _, _, kind, val in sorted(by_day[ev_d], key=lambda x: (x[0], x[1])):
+                if kind == "target":
+                    running_tgt = val
+                else:
+                    running_alloc = q2(running_alloc + val)
+            now_funded = running_alloc >= running_tgt
+            if (not was_funded) and now_funded:
+                reach_d = ev_d
+            elif not now_funded:
+                reach_d = None
+            was_funded = now_funded
+        return max(D_ZERO, q2(running_alloc)), reach_d
+
+    raw_ah = g.get("allocation_history")
+    raw_al_top = g.get("allocated_amount")
+    top_alloc_nonzero = False
+    if raw_al_top not in (None, "") and not isinstance(raw_al_top, bool):
+        try:
+            top_alloc_nonzero = q2(raw_al_top) != D_ZERO
+        except Exception:
+            top_alloc_nonzero = False
+
+    alloc_verified_hist = True
+    dated_reach_date: Optional[date] = None
+    used_alloc_history = isinstance(raw_ah, list) and (len(raw_ah) > 0 or not top_alloc_nonzero)
+
+    if used_alloc_history:
+        undated_base = D_ZERO
+        has_undated_legacy_alloc = False
+        dated_alloc_events: List[Tuple[date, int, Decimal]] = []
+        for a_i, item in enumerate(raw_ah):
+            if not isinstance(item, dict) or item.get("amount") in (None, "") or isinstance(item.get("amount"), bool):
+                continue
+            try:
+                amt_i = q2(item["amount"])
+            except Exception:
+                continue
+            ad_raw = item.get("date") if "date" in item else item.get("allocated_on")
+            if ad_raw in (None, ""):
+                undated_base = q2(undated_base + amt_i)
+                if amt_i != D_ZERO:
+                    has_undated_legacy_alloc = True
+            else:
+                ad = _parse_iso_date_opt(ad_raw)
+                if ad is not None and ad <= eff_as_of:
+                    dated_alloc_events.append((ad, a_i, amt_i))
+
+        allocated, dated_reach_date = _replay_chronological_funding(undated_base, dated_alloc_events)
+        if has_undated_legacy_alloc and is_historical_view:
+            alloc_verified_hist = False
+            hist_unc = True
+            notes_unc.append(
+                f"Legacy prior allocation ({money_str(undated_base)} {ccy}) lacks a verified date; historical allocation as of {eff_as_of.isoformat()} is uncertain."
+            )
+    else:
+        alloc_d = _parse_iso_date_opt(g.get("allocated_on"))
+        if raw_al_top not in (None, ""):
+            if isinstance(raw_al_top, bool):
+                return None, "malformed", {"goal_id": gid, "reason": "invalid_goal_monetary_fields"}
+            try:
+                raw_alloc_val = q2(raw_al_top)
+            except Exception:
+                return None, "malformed", {"goal_id": gid, "reason": "invalid_goal_monetary_fields"}
+            if raw_alloc_val < D_ZERO:
+                return None, "malformed", {"goal_id": gid, "reason": "non_positive_target_or_negative_allocated"}
+        else:
+            raw_alloc_val = D_ZERO
+
+        if alloc_d is not None:
+            single_events = [(alloc_d, 0, raw_alloc_val)] if alloc_d <= eff_as_of else []
+            allocated, dated_reach_date = _replay_chronological_funding(D_ZERO, single_events)
+        else:
+            allocated = raw_alloc_val
+            if allocated > D_ZERO and is_historical_view:
+                alloc_verified_hist = False
+                hist_unc = True
+                notes_unc.append(
+                    f"Legacy allocation ({money_str(allocated)} {ccy}) lacks a verified date; historical allocation as of {eff_as_of.isoformat()} cannot be established."
+                )
+
+    earmark_active = eff_status in ("active", "paused")
+    if not earmark_active and allocated > D_ZERO:
+        notes_unc.append(
+            f"Closed ({eff_status}) goal still carries legacy allocated_amount={money_str(allocated)} {ccy}; excluded from active earmarks."
+        )
+
+    remaining = max(D_ZERO, q2(target - allocated)) if earmark_active else D_ZERO
+
+    # 4. Distinguish current funding status from verified completion date (never fabricate!)
+    verified_comp_date: Optional[str] = None
+    comp_basis = "not_completed"
+    if eff_status == "completed":
+        if completed_d is not None and completed_d <= eff_as_of:
+            verified_comp_date = completed_d.isoformat()
+            comp_basis = "owner_recorded_completed_on"
+        elif gh_completed_run_start_d is not None:
+            verified_comp_date = gh_completed_run_start_d.isoformat()
+            comp_basis = "verified_goal_history"
+        elif dated_reach_date is not None:
+            verified_comp_date = dated_reach_date.isoformat()
+            comp_basis = "verified_allocation_history"
+        else:
+            comp_basis = "unverified_legacy_unknown"
+            notes_unc.append(
+                "Goal is marked completed, but records lack a verified completion date; completion date cannot be established."
+            )
+    elif eff_status in ("cancelled", "archived"):
+        comp_basis = f"goal_{eff_status}"
+    elif remaining == D_ZERO:
+        if dated_reach_date is not None:
+            verified_comp_date = dated_reach_date.isoformat()
+            comp_basis = "verified_allocation_history" if used_alloc_history else "verified_allocated_on"
+        else:
+            comp_basis = "unverified_legacy_unknown"
+            notes_unc.append(
+                "Goal is currently fully funded, but legacy records lack a verified funding/completion date; completion date cannot be established."
+            )
+
+    return (
+        SavingsGoalPointInTimeState(
+            goal_id=gid,
+            name=eff_name,
+            currency=ccy,
+            priority=prio,
+            lifecycle_status=eff_status,
+            earmark_active=earmark_active,
+            target_amount=target,
+            original_target_amount=orig_target,
+            allocated_amount=allocated,
+            remaining_amount=remaining,
+            target_date=target_date_str,
+            planned_cycle_contribution=planned_contrib,
+            planned_contribution_issue=planned_issue,
+            allow_overfunding=bool(g.get("allow_overfunding", False)),
+            allow_exceed_remaining=bool(g.get("allow_exceed_remaining", False)),
+            verified_completion_date=verified_comp_date,
+            completion_date_basis=comp_basis,
+            historical_config_uncertain=hist_unc,
+            allocation_historically_verified=alloc_verified_hist,
+            uncertainty_notes=tuple(notes_unc),
+            notes=str(g.get("notes") or ""),
+            raw_goal=g,
+        ),
+        None,
+        None,
+    )
 
 
 def build_dataset_from_records(

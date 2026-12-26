@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -33,6 +33,7 @@ from .dataset import (
     pct,
     q2,
     q4,
+    resolve_savings_goal_as_of,
     safe_div,
 )
 from .fava_primitives import ONE_DAY, slice_entry_dates
@@ -273,7 +274,7 @@ def _parse_num_token(tok: str) -> Optional[Decimal]:
 
 
 def _parse_iso_date_strict(raw: Any) -> Optional[date]:
-    if raw is None or isinstance(raw, bool):
+    if raw is None or isinstance(raw, (bool, datetime)):
         return None
     if isinstance(raw, date):
         return raw
@@ -284,6 +285,40 @@ def _parse_iso_date_strict(raw: Any) -> Optional[date]:
         return date.fromisoformat(text)
     except ValueError:
         return None
+
+
+def validate_goal_inline_quote(
+    amount_raw: Any,
+    date_raw: Any,
+    *,
+    effective_cutoff: date,
+    require_date: bool = True,
+) -> Tuple[Optional[Decimal], Optional[date], Optional[str]]:
+    """Validate an owner-supplied goal price quote strictly using Feature 4's date & Decimal rules.
+
+    Returns `(validated_amount, validated_date, error_reason)`.
+    Never fabricates a missing quote date and excludes quotes dated after `effective_cutoff`.
+    """
+    if isinstance(amount_raw, bool) or amount_raw in (None, ""):
+        return None, None, "non_positive_or_invalid_amount"
+    try:
+        cq_amt = q2(amount_raw)
+    except Exception:
+        return None, None, "non_positive_or_invalid_amount"
+    if cq_amt <= D_ZERO:
+        return None, None, "non_positive_or_invalid_amount"
+
+    if date_raw in (None, ""):
+        if require_date:
+            return None, None, "missing_quote_date"
+        return cq_amt, None, None
+
+    cq_date = _parse_iso_date_strict(date_raw)
+    if cq_date is None:
+        return None, None, "invalid_quote_date"
+    if cq_date > effective_cutoff:
+        return None, cq_date, "future_dated_quote_excluded"
+    return cq_amt, cq_date, None
 
 
 def _ceil_cycles(remaining: Decimal, per_cycle: Decimal) -> int:
@@ -2203,38 +2238,27 @@ def _evaluate_goal_repricing(
     """Evaluate savings-goal repricing impact using strict variant/quantity/size/market/currency/date matching."""
     goal_impacts: List[Dict[str, Any]] = []
     goal_issues: List[Dict[str, Any]] = []
+    seen_goal_ids: set[str] = set()
 
     for idx, g in enumerate(raw_goals):
-        if not isinstance(g, dict):
-            goal_issues.append({"index": idx, "reason": "malformed_goal_entry"})
+        st, skip_reason, issue = resolve_savings_goal_as_of(
+            g, idx=idx, eff_as_of=effective_cutoff, snapshot_as_of=dataset_as_of
+        )
+        if skip_reason == "future_goal":
             continue
-        g_name = str(g.get("name") or g.get("goal_id") or "Goal").strip()
-        g_id = str(g.get("goal_id") or _norm_key_fast(g_name)).strip()
-        g_ccy = str(g.get("currency") or "").upper().strip()
-        if not g_ccy:
-            goal_issues.append({"goal_id": g_id, "reason": "missing_goal_currency"})
+        if issue is not None:
+            goal_issues.append(issue)
             continue
-        try:
-            cur_target = q2(g["target_amount"])
-            orig_target = q2(g.get("original_target_amount") or cur_target)
-            allocated = q2(g.get("allocated_amount") or D_ZERO)
-        except Exception:
-            goal_issues.append({"goal_id": g_id, "reason": "invalid_goal_monetary_fields"})
+        assert st is not None
+        if st.goal_id in seen_goal_ids:
+            goal_issues.append({"goal_id": st.goal_id, "reason": "duplicate_goal_id"})
             continue
-        if cur_target <= D_ZERO or orig_target <= D_ZERO or allocated < D_ZERO:
-            goal_issues.append({"goal_id": g_id, "reason": "non_positive_target_or_negative_allocated"})
-            continue
-
-        planned_contrib: Optional[Decimal] = None
-        if g.get("planned_cycle_contribution") not in (None, ""):
-            try:
-                pc = q2(g["planned_cycle_contribution"])
-                if pc > D_ZERO:
-                    planned_contrib = pc
-                else:
-                    goal_issues.append({"goal_id": g_id, "reason": "non_positive_planned_contribution"})
-            except Exception:
-                goal_issues.append({"goal_id": g_id, "reason": "invalid_planned_contribution"})
+        seen_goal_ids.add(st.goal_id)
+        g_name, g_id, g_ccy = st.name, st.goal_id, st.currency
+        cur_target, orig_target, allocated = st.target_amount, st.original_target_amount, st.allocated_amount
+        planned_contrib = st.planned_cycle_contribution
+        if st.planned_contribution_issue is not None:
+            goal_issues.append({"goal_id": g_id, "reason": st.planned_contribution_issue})
 
         g_country = str(g.get("country") or "").strip() or None
         g_variant_raw = g.get("variant") or g.get("product_variant")
@@ -2262,34 +2286,79 @@ def _evaluate_goal_repricing(
         repricing_warnings: List[str] = []
         rejected_candidates: List[Dict[str, Any]] = []
 
+        inline_resolved = False
         if g.get("current_quote_amount") not in (None, ""):
-            try:
-                cq_amt = q2(g["current_quote_amount"])
-            except Exception:
-                cq_amt = D_ZERO
             raw_cq_date = g.get("current_quote_date")
-            cq_date: Optional[date] = None
-            cq_valid = cq_amt > D_ZERO
-            if not cq_valid:
-                rejected_candidates.append({"source": "inline_goal_quote", "reason": "non_positive_or_invalid_amount"})
-            if cq_valid and raw_cq_date not in (None, ""):
-                cq_date = _parse_iso_date_strict(raw_cq_date)
+            cq_amt, cq_date, cq_err = validate_goal_inline_quote(
+                g["current_quote_amount"],
+                raw_cq_date,
+                effective_cutoff=effective_cutoff,
+                require_date=(effective_cutoff < dataset_as_of),
+            )
+            if cq_err is not None:
+                rej: Dict[str, Any] = {"source": "inline_goal_quote"}
+                if cq_date is not None:
+                    rej["quote_date"] = cq_date.isoformat()
+                rej["reason"] = (
+                    "undated_inline_quote_excluded_for_historical_cutoff"
+                    if cq_err == "missing_quote_date"
+                    else cq_err
+                )
+                rejected_candidates.append(rej)
+            elif cq_amt is not None:
                 if cq_date is None:
-                    cq_valid = False
-                    rejected_candidates.append({"source": "inline_goal_quote", "reason": "invalid_quote_date"})
-                elif cq_date > effective_cutoff:
-                    cq_valid = False
-                    rejected_candidates.append({"source": "inline_goal_quote", "quote_date": cq_date.isoformat(), "reason": "future_dated_quote_excluded"})
-            elif cq_valid and effective_cutoff < dataset_as_of:
-                cq_valid = False
-                rejected_candidates.append({"source": "inline_goal_quote", "reason": "undated_inline_quote_excluded_for_historical_cutoff"})
-            elif cq_valid:
-                repricing_warnings.append("Inline goal quote has no current_quote_date; timing could not be independently verified.")
-            if cq_valid:
+                    repricing_warnings.append(
+                        "Inline goal quote has no current_quote_date; timing could not be independently verified."
+                    )
                 revised_target, repricing_source = cq_amt, "owner_supplied_quote"
                 selected_quote_date = cq_date.isoformat() if cq_date else None
+                inline_resolved = True
 
-        elif g.get("linked_product_key"):
+        # Fall back to dated inline quote_history strictly <= effective_cutoff (respecting quote_cleared tombstones!)
+        if not inline_resolved and isinstance(g.get("quote_history"), list):
+            hist_cands: List[Tuple[date, int, Optional[Decimal]]] = []
+            for qh_idx, qh in enumerate(g["quote_history"]):
+                if not isinstance(qh, dict):
+                    continue
+                if str(qh.get("event") or "").strip().lower() == "quote_cleared" or qh.get("amount") in (None, ""):
+                    clr_d = _parse_iso_date_strict(qh.get("quote_date") or qh.get("date"))
+                    if clr_d is not None and clr_d <= effective_cutoff:
+                        hist_cands.append((clr_d, qh_idx, None))
+                    continue
+                qa, qd, qerr = validate_goal_inline_quote(
+                    qh.get("amount"),
+                    qh.get("quote_date") or qh.get("date"),
+                    effective_cutoff=effective_cutoff,
+                    require_date=True,
+                )
+                if qerr is not None:
+                    if qerr == "future_dated_quote_excluded" and qd is not None:
+                        rejected_candidates.append({"source": "goal_quote_history", "quote_date": qd.isoformat(), "reason": qerr})
+                    continue
+                if qa is not None and qd is not None:
+                    hist_cands.append((qd, qh_idx, qa))
+            if hist_cands:
+                latest_qdate = max(d for d, _, _ in hist_cands)
+                same_day_ordered = sorted((idx_q, amt_q) for d, idx_q, amt_q in hist_cands if d == latest_qdate)
+                # If the latest event on latest_qdate cleared the quote, inline quote is cleared as of cutoff
+                if same_day_ordered[-1][1] is not None:
+                    last_clr_pos = max((p for p, (_, amt_q) in enumerate(same_day_ordered) if amt_q is None), default=-1)
+                    active_same_day = {amt_q for _, amt_q in same_day_ordered[last_clr_pos + 1 :] if amt_q is not None}
+                    if len(active_same_day) == 1:
+                        revised_target = next(iter(active_same_day))
+                        repricing_source = "owner_supplied_quote"
+                        selected_quote_date = latest_qdate.isoformat()
+                        inline_resolved = True
+                    elif len(active_same_day) > 1:
+                        quote_issues.append(
+                            {
+                                "context": f"goal:{g_id}:quote_history",
+                                "quote_date": latest_qdate.isoformat(),
+                                "reason": "conflicting_same_day_quotes",
+                            }
+                        )
+
+        if not inline_resolved and g.get("linked_product_key"):
             lpk = _norm_key_fast(g["linked_product_key"])
             eligible_quotes: List[_OwnerQuote] = []
             for q in valid_quotes:
@@ -2432,6 +2501,10 @@ def analyze_personal_inflation(
             "dataset_verified_cutoff": dataset.as_of_date.isoformat(),
             "as_of_date_exceeds_dataset_cutoff": exceeds_cutoff,
             "effective_comparison_cutoff": analysis_upper.isoformat(),
+            "filters": {
+                "currency": (currency or "").strip().upper() or None,
+                "country": country.strip() if country else None,
+            },
             "methodology": "personal_fixed_basket_laspeyres_verified_unit_prices",
             "warnings": warnings,
             "markets": {},
@@ -2602,7 +2675,7 @@ def analyze_personal_inflation(
         latest_receipts_by_ccy_pk[(o.currency, o.product_key)].append(o)
     goal_impacts, goal_issues = _evaluate_goal_repricing(
         dataset.config.get("savings_goals") or (), valid_quotes, latest_receipts_by_ccy_pk,
-        effective_cutoff=analysis_upper, dataset_as_of=dataset.as_of_date, quote_issues=quote_issues,
+        effective_cutoff=analysis_upper, dataset_as_of=dataset.canonical_snapshot_date or dataset.as_of_date, quote_issues=quote_issues,
     )
 
     return _envelope(
