@@ -29,8 +29,15 @@ from ..constants import (
     TRANSFER_TRANSACTION_TYPES,
 )
 from ..excel_engine import parse_canonical_workbook
-from ..models import AccountRecord, ObligationRecord, TransactionRecord
-from ..money import ZERO, quantize_money
+from ..models import (
+    AccountRecord,
+    DueDateAmendmentRecord,
+    ObligationRecord,
+    SettlementPaymentRecord,
+    TransactionRecord,
+)
+from ..money import ZERO, money_str, quantize_money
+from ..numbering import normalize_tx_id
 from ..paths import ProjectPaths, atomic_write_json, discover_account_workbooks, format_unreadable_wb_error
 from ..registry import AccountRegistry
 from .fava_primitives import ONE_DAY, slice_entry_dates
@@ -258,6 +265,7 @@ class IntelligenceDataset:
     travel_timeline: Dict[str, Any]
     scan_errors: List[str] = field(default_factory=list)
     future_excluded_count: int = 0
+    canonical_snapshot_date: Optional[date] = None
     _effect_cache: Dict[int, TxSpendingEffect] = field(default_factory=dict, repr=False, compare=False)
     _effect_cache_as_of: Optional[date] = field(default=None, repr=False, compare=False)
 
@@ -469,7 +477,9 @@ class IntelligenceDataset:
             for ob in e.tx.obligations:
                 if ob.obligation_type not in HELD_FUNDS_OBLIGATION_TYPES:
                     continue
-                _, rem, st, _ = evaluate_obligation_as_of(ob, eff_as_of, self.as_of_date)
+                _, rem, st, _ = evaluate_obligation_as_of(
+                    ob, eff_as_of, self.as_of_date, snapshot_as_of=self.canonical_snapshot_date
+                )
                 if st not in CLOSED_OBLIGATION_STATUSES and rem > D_ZERO:
                     ccy = ob.currency.upper()
                     held[ccy] = q2(held.get(ccy, D_ZERO) + rem)
@@ -484,36 +494,248 @@ class IntelligenceDataset:
         return out
 
 
-def evaluate_obligation_as_of(
+@dataclass(frozen=True, slots=True)
+class ObligationPointInTimeState:
+    """Immutable read-only point-in-time evaluation of a canonical `ObligationRecord`."""
+
+    effective_as_of: date
+    requested_as_of: date
+    was_clamped: bool
+    original_amount: Decimal
+    settled_amount: Decimal
+    forfeited_amount: Decimal
+    written_off_amount: Decimal
+    dated_forfeited_amount: Decimal
+    dated_written_off_amount: Decimal
+    legacy_undated_forfeited_amount: Decimal
+    legacy_undated_written_off_amount: Decimal
+    remaining_amount: Decimal
+    status: str
+    effective_due_date: Optional[str]
+    recorded_due_date: Optional[str]
+    due_status: str
+    days_overdue: Optional[int]
+    days_until_due: Optional[int]
+    settlements: Tuple[SettlementPaymentRecord, ...]
+    adjustments: Tuple[SettlementPaymentRecord, ...]
+    due_date_history: Tuple[DueDateAmendmentRecord, ...]
+    replayed_events: Tuple[Dict[str, Any], ...]
+    has_legacy_undated_adjustments: bool
+    has_historical_adjustment_uncertainty: bool
+    has_historical_due_date_uncertainty: bool
+    uncertainty_notes: Tuple[str, ...]
+
+
+def evaluate_obligation_state_as_of(
     ob: ObligationRecord,
     as_of: date,
     dataset_as_of: date,
-) -> Tuple[Decimal, Decimal, str, bool]:
-    """Read-only point-in-time obligation state as of `as_of` WITHOUT mutating `ob`.
+    *,
+    approaching_days: int = 7,
+    snapshot_as_of: Optional[date] = None,
+) -> ObligationPointInTimeState:
+    """Single shared read-only point-in-time obligation evaluator (zero mutation of `ob`).
 
-    Returns `(settled_amount, remaining_amount, status, has_undated_writeoff_or_forfeiture_limitation)`.
-    Preserves the deferred Feature 9 investigation for undated write-offs/forfeitures.
+    Clamps `as_of` to `dataset_as_of`, deduplicates replayed settlement/adjustment events,
+    evaluates dated repayments, dated forfeitures/write-offs, and dated due-date amendments
+    strictly `<= effective_as_of`, preserves legacy undated totals at the current snapshot
+    without double-counting, and discloses historical uncertainty rather than fabricating
+    dates or asserting unsupported historical overdue status.
     """
-    if ob.obligation_type == "treat" or ob.status in ("TREAT", "NO REPAYMENT REQUIRED"):
-        return D_ZERO, D_ZERO, "TREAT", False
-
+    eff_as_of = min(as_of, dataset_as_of)
+    was_clamped = as_of > dataset_as_of
+    snap_date = max(dataset_as_of, snapshot_as_of) if snapshot_as_of is not None else dataset_as_of
     orig = q2(ob.original_amount)
-    settled = D_ZERO
-    for s in ob.settlements:
-        s_date = _parse_iso_date_opt(s.local_date)
-        if s_date is not None and s_date <= as_of:
-            settled += q2(s.amount)
-    settled = q2(settled)
 
-    forf = q2(ob.forfeited_amount)
-    woff = q2(ob.written_off_amount)
-    has_undated_limitation = False
-    if as_of < dataset_as_of and (forf > D_ZERO or woff > D_ZERO):
-        # Do NOT fabricate historical write-off/forfeiture timing; flag explicitly
-        has_undated_limitation = True
-        eff_forf = eff_woff = D_ZERO
+    if ob.obligation_type == "treat" or ob.status in ("TREAT", "NO REPAYMENT REQUIRED"):
+        return ObligationPointInTimeState(
+            effective_as_of=eff_as_of,
+            requested_as_of=as_of,
+            was_clamped=was_clamped,
+            original_amount=orig,
+            settled_amount=D_ZERO,
+            forfeited_amount=D_ZERO,
+            written_off_amount=D_ZERO,
+            dated_forfeited_amount=D_ZERO,
+            dated_written_off_amount=D_ZERO,
+            legacy_undated_forfeited_amount=D_ZERO,
+            legacy_undated_written_off_amount=D_ZERO,
+            remaining_amount=D_ZERO,
+            status="TREAT",
+            effective_due_date=None,
+            recorded_due_date=None,
+            due_status="closed",
+            days_overdue=None,
+            days_until_due=None,
+            settlements=(),
+            adjustments=(),
+            due_date_history=(),
+            replayed_events=(),
+            has_legacy_undated_adjustments=False,
+            has_historical_adjustment_uncertainty=False,
+            has_historical_due_date_uncertainty=False,
+            uncertainty_notes=(),
+        )
+
+    is_historical_view = eff_as_of < snap_date
+    if not is_historical_view:
+        if ob.settlements:
+            for s in ob.settlements:
+                sd = _parse_iso_date_opt(s.local_date)
+                if sd is not None and sd > eff_as_of:
+                    is_historical_view = True
+                    break
+        if not is_historical_view and ob.adjustments:
+            for a in ob.adjustments:
+                ad = _parse_iso_date_opt(a.local_date)
+                if ad is not None and ad > eff_as_of:
+                    is_historical_view = True
+                    break
+        if not is_historical_view and ob.due_date_history:
+            for dh in ob.due_date_history:
+                if dh.effective_date is not None:
+                    ed = _parse_iso_date_opt(dh.effective_date)
+                    if ed is not None and ed > eff_as_of:
+                        is_historical_view = True
+                        break
+
+    replayed: Optional[List[Dict[str, Any]]] = None
+    notes: Optional[List[str]] = None
+    has_undated_event = False
+
+    # 1. Deduplicated settlements strictly <= eff_as_of (single path for dated and undated rows)
+    settled_sum = D_ZERO
+    active_settlements: Optional[List[SettlementPaymentRecord]] = None
+    if ob.settlements:
+        seen_settle: Dict[str, Decimal] = {}
+        for s in ob.settlements:
+            s_date = _parse_iso_date_opt(s.local_date)
+            s_amt = q2(s.amount)
+            if s_date is None:
+                has_undated_event = True
+                if notes is None:
+                    notes = []
+                notes.append(
+                    f"Settlement event (Tx {s.settlement_tx_id or '?'}, {money_str(s_amt)} {ob.currency}) lacks a valid local_date."
+                )
+                if is_historical_view:
+                    continue
+            elif s_date > eff_as_of:
+                continue
+            tid = str(s.settlement_tx_id or "").strip()
+            if tid:
+                k = normalize_tx_id(tid)
+                if k in seen_settle:
+                    if replayed is None:
+                        replayed = []
+                    replayed.append(
+                        {
+                            "event_type": "settlement",
+                            "settlement_tx_id": s.settlement_tx_id,
+                            "local_date": s.local_date,
+                            "amount": money_str(s_amt),
+                            "conflicting_amount": s_amt != seen_settle[k],
+                            "reason": f"Replayed settlement event for Tx {s.settlement_tx_id} ignored to prevent double-counting.",
+                        }
+                    )
+                    continue
+                seen_settle[k] = s_amt
+            settled_sum += s_amt
+            if active_settlements is None:
+                active_settlements = []
+            active_settlements.append(s)
+    settled = q2(settled_sum)
+
+    # 2. Deduplicated dated forfeiture/write-off adjustments vs legacy undated totals
+    raw_all_dated_forf = D_ZERO
+    raw_all_dated_woff = D_ZERO
+    dated_forf_as_of = D_ZERO
+    dated_woff_as_of = D_ZERO
+    active_adjustments: Optional[List[SettlementPaymentRecord]] = None
+    if ob.adjustments:
+        seen_adj_as_of: Dict[Tuple[str, str], Decimal] = {}
+        for a in ob.adjustments:
+            ev_type = a.event_type
+            a_amt = q2(a.amount)
+            a_date = _parse_iso_date_opt(a.local_date)
+            if a_date is None:
+                has_undated_event = True
+                if notes is None:
+                    notes = []
+                notes.append(
+                    f"Adjustment event ({ev_type}, Tx {a.settlement_tx_id or '?'}, {money_str(a_amt)} {ob.currency}) lacks a valid local_date."
+                )
+                continue
+            if ev_type == "forfeiture":
+                raw_all_dated_forf += a_amt
+            elif ev_type == "write_off":
+                raw_all_dated_woff += a_amt
+
+            if a_date > eff_as_of:
+                continue
+            tid = str(a.settlement_tx_id or "").strip()
+            a_key = (normalize_tx_id(tid), ev_type) if tid else None
+            if a_key is not None:
+                if a_key in seen_adj_as_of:
+                    if replayed is None:
+                        replayed = []
+                    replayed.append(
+                        {
+                            "event_type": ev_type,
+                            "settlement_tx_id": a.settlement_tx_id,
+                            "local_date": a.local_date,
+                            "amount": money_str(a_amt),
+                            "conflicting_amount": a_amt != seen_adj_as_of[a_key],
+                            "reason": f"Replayed {ev_type} event for Tx {a.settlement_tx_id} ignored to prevent double-counting.",
+                        }
+                    )
+                    continue
+                seen_adj_as_of[a_key] = a_amt
+            if ev_type == "forfeiture":
+                dated_forf_as_of += a_amt
+            elif ev_type == "write_off":
+                dated_woff_as_of += a_amt
+            if active_adjustments is None:
+                active_adjustments = []
+            active_adjustments.append(a)
+
+    raw_all_dated_forf = q2(raw_all_dated_forf)
+    raw_all_dated_woff = q2(raw_all_dated_woff)
+    dated_forf_as_of = q2(dated_forf_as_of)
+    dated_woff_as_of = q2(dated_woff_as_of)
+
+    raw_forf = q2(ob.forfeited_amount)
+    raw_woff = q2(ob.written_off_amount)
+    # Subtract raw (un-deduplicated) valid dated adjustment totals so replayed duplicate
+    # sub-rows are never misclassified as legacy undated adjustments.
+    legacy_forf = max(D_ZERO, q2(raw_forf - raw_all_dated_forf))
+    legacy_woff = max(D_ZERO, q2(raw_woff - raw_all_dated_woff))
+    has_legacy_undated = legacy_forf > D_ZERO or legacy_woff > D_ZERO
+
+    if not is_historical_view:
+        eff_forf = q2(dated_forf_as_of + legacy_forf)
+        eff_woff = q2(dated_woff_as_of + legacy_woff)
+        has_hist_adj_unc = has_undated_event
+        if has_legacy_undated:
+            if notes is None:
+                notes = []
+            notes.append(
+                f"Legacy undated adjustment total preserved at current snapshot "
+                f"(forfeited={money_str(legacy_forf)}, written_off={money_str(legacy_woff)} {ob.currency}); "
+                "historical effective date cannot be verified."
+            )
     else:
-        eff_forf, eff_woff = forf, woff
+        eff_forf = dated_forf_as_of
+        eff_woff = dated_woff_as_of
+        has_hist_adj_unc = has_legacy_undated or has_undated_event
+        if has_legacy_undated:
+            if notes is None:
+                notes = []
+            notes.append(
+                f"Legacy undated adjustment total (forfeited={money_str(legacy_forf)}, "
+                f"written_off={money_str(legacy_woff)} {ob.currency}) lacks a verified effective date "
+                f"and is excluded from historical balance as of {eff_as_of.isoformat()}."
+            )
 
     remaining = max(D_ZERO, q2(orig - settled - eff_forf - eff_woff))
     if eff_forf > D_ZERO and eff_woff > D_ZERO and remaining == D_ZERO:
@@ -528,7 +750,129 @@ def evaluate_obligation_as_of(
         st = "PARTIALLY RESOLVED"
     else:
         st = "UNRESOLVED"
-    return settled, remaining, st, has_undated_limitation
+
+    # 3. Point-in-time due date & due-date amendment resolution (never assert unsupported historical overdue!)
+    is_closed = st in CLOSED_OBLIGATION_STATUSES
+    history_as_of: Optional[List[DueDateAmendmentRecord]] = None
+    eff_due: Optional[str] = None
+    has_hist_due_unc = False
+
+    if ob.due_date_history:
+        legacy_base: Optional[DueDateAmendmentRecord] = None
+        has_dated_due = False
+        latest_ed: Optional[date] = None
+        latest_dated_due: Optional[str] = None
+        for dh in ob.due_date_history:
+            if dh.effective_date is None:
+                legacy_base = dh
+                if history_as_of is None:
+                    history_as_of = []
+                history_as_of.append(dh)
+                continue
+            ed = _parse_iso_date_opt(dh.effective_date)
+            if ed is not None and ed <= eff_as_of:
+                if history_as_of is None:
+                    history_as_of = []
+                history_as_of.append(dh)
+                if latest_ed is None or ed >= latest_ed:
+                    latest_ed = ed
+                    has_dated_due = True
+                    latest_dated_due = dh.due_date
+        if history_as_of and len(history_as_of) > 1:
+            history_as_of.sort(key=lambda d: (d.effective_date is not None, d.effective_date or ""))
+        if has_dated_due:
+            eff_due = latest_dated_due
+        elif legacy_base is not None and legacy_base.due_date is not None:
+            if not is_historical_view:
+                eff_due = legacy_base.due_date
+            elif not is_closed:
+                has_hist_due_unc = True
+                if notes is None:
+                    notes = []
+                notes.append(
+                    f"Prior due date {legacy_base.due_date} lacks a verified agreement date; "
+                    f"historical overdue status as of {eff_as_of.isoformat()} is not asserted without support."
+                )
+    elif ob.due_date:
+        if not is_historical_view:
+            eff_due = ob.due_date
+        elif not is_closed:
+            has_hist_due_unc = True
+            if notes is None:
+                notes = []
+            notes.append(
+                f"Recorded due date {ob.due_date} lacks an agreement/amendment date; "
+                f"historical overdue status as of {eff_as_of.isoformat()} is not asserted without support."
+            )
+
+    days_overdue: Optional[int] = None
+    days_until_due: Optional[int] = None
+    if is_closed:
+        due_status = "closed"
+    elif has_hist_due_unc:
+        due_status = "due_date_unverified_historically"
+    elif not eff_due:
+        due_status = "due_date_unknown"
+    else:
+        due_d = date.fromisoformat(eff_due)
+        delta = (due_d - eff_as_of).days
+        if delta < 0:
+            due_status = "overdue"
+            days_overdue = abs(delta)
+        elif delta == 0:
+            due_status = "due_today"
+            days_until_due = 0
+        elif delta <= approaching_days:
+            due_status = "approaching_due"
+            days_until_due = delta
+        else:
+            due_status = "scheduled"
+            days_until_due = delta
+
+    return ObligationPointInTimeState(
+        effective_as_of=eff_as_of,
+        requested_as_of=as_of,
+        was_clamped=was_clamped,
+        original_amount=orig,
+        settled_amount=settled,
+        forfeited_amount=eff_forf,
+        written_off_amount=eff_woff,
+        dated_forfeited_amount=dated_forf_as_of,
+        dated_written_off_amount=dated_woff_as_of,
+        legacy_undated_forfeited_amount=legacy_forf,
+        legacy_undated_written_off_amount=legacy_woff,
+        remaining_amount=remaining,
+        status=st,
+        effective_due_date=eff_due,
+        recorded_due_date=ob.due_date,
+        due_status=due_status,
+        days_overdue=days_overdue,
+        days_until_due=days_until_due,
+        settlements=tuple(active_settlements) if active_settlements else (),
+        adjustments=tuple(active_adjustments) if active_adjustments else (),
+        due_date_history=tuple(history_as_of) if history_as_of else (),
+        replayed_events=tuple(replayed) if replayed else (),
+        has_legacy_undated_adjustments=has_legacy_undated,
+        has_historical_adjustment_uncertainty=has_hist_adj_unc,
+        has_historical_due_date_uncertainty=has_hist_due_unc,
+        uncertainty_notes=tuple(notes) if notes else (),
+    )
+
+
+def evaluate_obligation_as_of(
+    ob: ObligationRecord,
+    as_of: date,
+    dataset_as_of: date,
+    *,
+    snapshot_as_of: Optional[date] = None,
+) -> Tuple[Decimal, Decimal, str, bool]:
+    """Read-only point-in-time obligation state as of `as_of` WITHOUT mutating `ob`.
+
+    Returns `(settled_amount, remaining_amount, status, has_undated_writeoff_or_forfeiture_limitation)`.
+    Delegates to `evaluate_obligation_state_as_of()` as the single source of truth.
+    """
+    st = evaluate_obligation_state_as_of(ob, as_of, dataset_as_of, snapshot_as_of=snapshot_as_of)
+    return st.settled_amount, st.remaining_amount, st.status, st.has_historical_adjustment_uncertainty
 
 
 def classify_tx_spending(
@@ -570,9 +914,10 @@ def classify_tx_spending(
     # Friend's share fronted by owner (receivable_shared / subscription_shared) is NOT personal consumption.
     # Also capture explicit "Shared Payments" item rows (handles advance-funded shared subscriptions where
     # participant shares settle a prior advance_held obligation rather than creating a new receivable).
+    tx_ccy = tx.currency.upper()
     friend_share = D_ZERO
     for ob in tx.obligations:
-        if ob.obligation_type in ("receivable_shared", "subscription_shared"):
+        if ob.obligation_type in ("receivable_shared", "subscription_shared") and ob.currency.upper() == tx_ccy:
             friend_share = q2(friend_share + q2(ob.original_amount))
     if tt in ("shared_payment_i_paid", "subscription_shared") and tx.items:
         shared_item_share = q2(
@@ -589,7 +934,11 @@ def classify_tx_spending(
         # Non-monetary on purchase date: owner did not spend cash yet, but incurred personal share
         payable_share = q2(
             sum(
-                (q2(ob.original_amount) for ob in tx.obligations if ob.obligation_type == "payable_shared"),
+                (
+                    q2(ob.original_amount)
+                    for ob in tx.obligations
+                    if ob.obligation_type == "payable_shared" and ob.currency.upper() == tx_ccy
+                ),
                 D_ZERO,
             )
         )
@@ -707,9 +1056,13 @@ def build_dataset_from_records(
     accounts_with_future_entries: set[str] = set()
     first_future_canonical_tx: Dict[str, TxEntry] = {}
     last_future_canonical_bal: Dict[str, Decimal] = {}
+    max_unfiltered_canon_date: Optional[date] = None
 
     for e in sorted_entries:
         is_can = e.tx.local_date >= CANONICAL_START_DATE if e.tx.is_canonical is None else bool(e.tx.is_canonical)
+        if is_can and e.tx.local_date >= CANONICAL_START_DATE:
+            if max_unfiltered_canon_date is None or e.tx.local_date > max_unfiltered_canon_date:
+                max_unfiltered_canon_date = e.tx.local_date
         if as_of_date is not None and e.tx.local_date > as_of_date:
             future_excluded_count += 1
             accounts_with_future_entries.add(e.account.account_id)
@@ -727,6 +1080,11 @@ def build_dataset_from_records(
         as_of_date
         if as_of_date is not None
         else max((e.tx.local_date for e in canonical), default=date.today())
+    )
+    canonical_snapshot_date = (
+        max(effective_as_of, max_unfiltered_canon_date)
+        if max_unfiltered_canon_date is not None
+        else effective_as_of
     )
 
     if account_balances is None:
@@ -789,6 +1147,7 @@ def build_dataset_from_records(
         travel_timeline=dict(travel_timeline or {}),
         scan_errors=list(scan_errors or []),
         future_excluded_count=future_excluded_count,
+        canonical_snapshot_date=canonical_snapshot_date,
     )
 
 

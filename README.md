@@ -232,10 +232,12 @@ python Scripts\Transaction.py --command intelligence --intel-feature travel --as
 python Scripts\Transaction.py --command intelligence --intel-feature travel --trip-id "P-KSA-1" --comparison-currency MYR
 python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-cycles 6 --delayed-income-days 14
 python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-days 90 --unexpected-expenditure "MYR:250.00" --unexpected-expenditure-date 2027-02-15 --inflation-shock-pct 10 --scenario-country "Malaysia"
+python Scripts\Transaction.py --command intelligence --intel-feature debts --as-of-date 2027-02-15 --max-obligations 200
+python Scripts\Transaction.py --command intelligence --intel-feature debts --currency MYR --counterparty "Ali"
 
 # Prospective Savings Goal configuration & optional explicit Obligation Due Dates (owner-approved)
 python Scripts\Transaction.py --command set-goal --payload goal.json --approve
-python Scripts\Transaction.py --command set-obligation-due-date --tx-id 05 --obligation-id OB-05-01 --due-date 2027-02-15 --approve
+python Scripts\Transaction.py --command set-obligation-due-date --tx-id 05 --obligation-id OB-05-01 --due-date 2027-02-15 --effective-date 2027-01-20 --approve
 ```
 
 > **Local Approval Boundary (Transparent Limitation):** Persisted approval records (`Scripts/Z-Temporary/approval_*.json`) cryptographically bind each owner approval to the exact `payload_sha256`, every source evidence SHA-256, and (for deletion) the finalized HTML proof SHA-256 so any post-approval tampering invalidates the approval and routine AI CLI execution stops cleanly at an interactive human gate. Because the system runs locally without OS-level multi-user privilege separation or external hardware signing keys, a local process running under the owner's own OS account with arbitrary filesystem write access could theoretically craft local files directly — this guard enforces workflow separation and tamper detection, not OS-level adversarial sandboxing.
@@ -322,4 +324,5 @@ git config core.hooksPath .githooks
 - **PaddlePaddle** (`3.4.0` CPU) & **PaddleX** (`3.8.0`): Apache-2.0.
 - **Actual Budget** (`v26.4.0-1266-g9f48aa39b`, commit `9f48aa39b69ba1c28b1b2124dfa689f04613e4df`): `https://github.com/actualbudget/actual` — MIT (`Copyright James Long`; bounded schedule recurrence, pattern discovery, observation-window trimming, settled-occurrence accounting, priority/remainder budgeting, and dated cash-flow projection/lowest-balance/tracking-budget forecasting primitives adapted in `Scripts/accounting_core/intelligence/actual_forecast_primitives.py`).
 - **Fava** (commit `80e87ed`): `https://github.com/beancount/fava` — MIT (currency-separated inventory, hierarchical category tree, calendar interval, binary-search date-slicing, and cumulative line-chart primitives adapted in `Scripts/accounting_core/intelligence/fava_primitives.py` and reused across Feature 1 Spending Analysis and Feature 7 Travel Expenditure Analysis).
+- **I Hate Money** (commit `ebe09497bc4c202ffcfae93b51263a8e70f1c77c`): `https://github.com/spiral-project/ihatemoney` — BSD-3-Clause with optional beerware encouragement clause (`Copyright (c) 2011 by Alexis Métaireau and contributors`; `full_balance()` and reimbursement tests reviewed purely as a conceptual reference for Feature 9 Debt Intelligence payer/debtor/repayment separation — zero upstream code copied, zero new runtime dependencies).
 - **OpenPyXL**: MIT. **Pillow**: MIT-CMU. **PyMuPDF**: AGPL-3.0. **PyYAML**: MIT. **pytest**: MIT.

@@ -41,6 +41,7 @@ from .fast_xlsx import accelerate_workbook_styles, load_fast_canonical_workbook
 from .formula_eval import TOKEN_RE, FormulaValidationResult, WorkbookFormulaEvaluator
 from .models import (
     AccountRecord,
+    DueDateAmendmentRecord,
     EvidenceItem,
     ObligationRecord,
     SettlementPaymentRecord,
@@ -88,7 +89,10 @@ SVC_NOTE_RE = re.compile(r"Service:\s*\+?([0-9,]+\.\d{2})")
 TAX_RATE_NOTE_RE = re.compile(r"Tax\s+([0-9.]+)%(?:\s*(incl\.))?")
 REP_TX_RE = re.compile(r"Tx\s+([A-Za-z0-9\-]+)")
 _ITEM_QTY_NOTE_RE = re.compile(r"^qty=([0-9]+(?:\.[0-9]+)?)\s+([A-Za-z0-9_/% .-]+)$")
-_OB_DUE_DATE_RE = re.compile(r"\[Due:\s*(\d{4}-\d{2}-\d{2})\]")
+_OB_DUE_DATE_RE = re.compile(r"\s*\[Due:\s*(\d{4}-\d{2}-\d{2})\]\s*$")
+_OB_DUE_LOG_RE = re.compile(r"\s*\[DueLog:\s*([^\]]+)\]\s*$")
+_OB_ADJ_FORF_TAG = "[FORFEITED]"
+_OB_ADJ_WOFF_TAG = "[WRITTEN OFF]"
 
 
 _DETERMINISTIC_XLSX_DT = datetime(2026, 12, 21, 0, 0, 0)
@@ -1322,7 +1326,13 @@ def append_transaction_to_sheet(
             start_row = 7
             prev_bal_ref = "=H4"
 
-    estimated_end_row = start_row + 8 + len(tx.items) * 3 + sum(1 + len(ob.settlements) for ob in tx.obligations) + 2
+    estimated_end_row = (
+        start_row
+        + 8
+        + len(tx.items) * 3
+        + sum(1 + len(ob.settlements) + len(ob.adjustments) for ob in tx.obligations)
+        + 2
+    )
     if estimated_end_row > _EXCEL_MAX_SHEET_ROWS:
         raise OverflowError(
             f"Worksheet '{ws.title}' would reach row {estimated_end_row}, exceeding Excel's "
@@ -1375,6 +1385,31 @@ def append_transaction_to_sheet(
     }
 
 
+def _format_due_log_tag(history: List[DueDateAmendmentRecord]) -> str:
+    if not history:
+        return ""
+    tokens = [f"{entry.effective_date or '?'}={entry.due_date or 'none'}" for entry in history]
+    return f" [DueLog: {'; '.join(tokens)}]"
+
+
+def _parse_due_log_tag(raw_body: str) -> List[DueDateAmendmentRecord]:
+    out: List[DueDateAmendmentRecord] = []
+    for part in raw_body.split(";"):
+        tok = part.strip()
+        if not tok or "=" not in tok:
+            continue
+        eff_raw, due_raw = tok.split("=", 1)
+        eff_s = eff_raw.strip()
+        due_s = due_raw.strip()
+        try:
+            eff_val = None if eff_s in ("?", "", "none", "None") else date.fromisoformat(eff_s).isoformat()
+            due_val = None if due_s.lower() in ("none", "", "?") else date.fromisoformat(due_s).isoformat()
+        except ValueError:
+            continue
+        out.append(DueDateAmendmentRecord(effective_date=eff_val, due_date=due_val))
+    return out
+
+
 def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     ob.refresh_status()
     ob_st = _get_obligation_styles(ob.status)
@@ -1402,24 +1437,32 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     c_st.font, c_st.alignment = ob_bold, _AL_CENTER
 
     ws.merge_cells(start_row=r, start_column=5, end_row=r, end_column=6)
-    c_sum = set_text_cell(ws, r, 5, ob.render_status_text())
+    summary_cell_txt = f"{ob.render_status_text()}{_format_due_log_tag(ob.due_date_history)}"
+    c_sum = set_text_cell(ws, r, 5, summary_cell_txt)
     c_sum.font, c_sum.alignment = ob_bold, _AL_LEFT_WRAP
 
     g_c = ws.cell(r, 7, decimal_to_excel_number(ob.original_amount))
     g_c.number_format, g_c.font, g_c.alignment = curr_fmt, ob_bold, _AL_RIGHT
 
     settled_c = ws.cell(r, 9)
-    n_rep = len(ob.settlements)
-    adj_loss = quantize_money(ob.forfeited_amount + ob.written_off_amount)
-    if n_rep > 0:
-        first_rep = r + 1
-        last_rep = r + n_rep
-        if adj_loss > ZERO:
-            settled_c.value = f"=SUM(I{first_rep}:I{last_rep})+{adj_loss:.2f}"
+    all_events: List[SettlementPaymentRecord] = [*ob.settlements, *ob.adjustments]
+    n_sub = len(all_events)
+    # Subtract ALL adjustment sub-rows being written (regardless of date validity) so an undated
+    # adjustment sub-row is never double-counted in both =SUM(...) and the legacy addend.
+    sub_adj_total = quantize_money(sum((quantize_money(a.amount) for a in ob.adjustments), ZERO))
+    extra_non_sub_loss = max(
+        ZERO,
+        quantize_money(quantize_money(ob.forfeited_amount) + quantize_money(ob.written_off_amount) - sub_adj_total),
+    )
+    if n_sub > 0:
+        first_sub = r + 1
+        last_sub = r + n_sub
+        if extra_non_sub_loss > ZERO:
+            settled_c.value = f"=SUM(I{first_sub}:I{last_sub})+{extra_non_sub_loss:.2f}"
         else:
-            settled_c.value = f"=SUM(I{first_rep}:I{last_rep})"
+            settled_c.value = f"=SUM(I{first_sub}:I{last_sub})"
     else:
-        settled_c.value = decimal_to_excel_number(adj_loss)
+        settled_c.value = decimal_to_excel_number(extra_non_sub_loss)
     settled_c.number_format, settled_c.font, settled_c.alignment = curr_fmt, ob_bold, _AL_RIGHT
 
     rem_c = ws.cell(r, 8)
@@ -1427,15 +1470,16 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     rem_c.number_format, rem_c.font, rem_c.alignment = curr_fmt, ob_bold, _AL_RIGHT
 
     ref_cell = ws.cell(r, 10)
-    if ob.settlements:
-        tx_refs = ", ".join(f"Tx {s.settlement_tx_id}" for s in ob.settlements)
-        ref_cell.value = f"Settled via {tx_refs}"
-        last_s = ob.settlements[-1]
-        if last_s.target_workbook_rel and last_s.target_sheet:
-            ref_cell.hyperlink = f"{last_s.target_workbook_rel}#{quote_sheet_name(last_s.target_sheet)}!B1"
+    if all_events:
+        tx_refs = ", ".join(f"Tx {ev.settlement_tx_id}" for ev in all_events)
+        ref_prefix = "Settled via" if ob.settlements else "Adjusted via"
+        ref_cell.value = f"{ref_prefix} {tx_refs}"
+        last_ev = all_events[-1]
+        if last_ev.target_workbook_rel and last_ev.target_sheet:
+            ref_cell.hyperlink = f"{last_ev.target_workbook_rel}#{quote_sheet_name(last_ev.target_sheet)}!B1"
             ref_cell.font = _F_9_LINK
-        elif last_s.target_sheet:
-            ref_cell.hyperlink = f"#{quote_sheet_name(last_s.target_sheet)}!B1"
+        elif last_ev.target_sheet:
+            ref_cell.hyperlink = f"#{quote_sheet_name(last_ev.target_sheet)}!B1"
             ref_cell.font = _F_9_LINK
         else:
             ref_cell.font = ob_plain
@@ -1450,27 +1494,37 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     ws.row_dimensions[r].height = 24
 
     next_r = r + 1
-    for s in ob.settlements:
-        c_b = set_text_cell(ws, next_r, 2, f"↳ Tx {s.settlement_tx_id}")
+    for ev in all_events:
+        if ev.event_type == "forfeiture":
+            b_label = f"↳ {_OB_ADJ_FORF_TAG} Tx {ev.settlement_tx_id}"
+            default_desc = f"Forfeited via Transaction {ev.settlement_tx_id}"
+        elif ev.event_type == "write_off":
+            b_label = f"↳ {_OB_ADJ_WOFF_TAG} Tx {ev.settlement_tx_id}"
+            default_desc = f"Written off via Transaction {ev.settlement_tx_id}"
+        else:
+            b_label = f"↳ Tx {ev.settlement_tx_id}"
+            default_desc = f"Settlement payment via Transaction {ev.settlement_tx_id}"
+
+        c_b = set_text_cell(ws, next_r, 2, b_label)
         c_b.font, c_b.alignment = _F_9_SLATE, _AL_CENTER
-        c_dt = set_text_cell(ws, next_r, 3, f"{s.local_date} {s.local_time}".strip())
+        c_dt = set_text_cell(ws, next_r, 3, f"{ev.local_date} {ev.local_time}".strip())
         c_dt.font, c_dt.alignment = sub_date_font, _AL_CENTER
-        c_ct = set_text_cell(ws, next_r, 4, s.country)
+        c_ct = set_text_cell(ws, next_r, 4, ev.country)
         c_ct.font, c_ct.alignment = sub_ctry_font, _AL_CENTER
         ws.merge_cells(start_row=next_r, start_column=5, end_row=next_r, end_column=8)
-        desc = s.note or f"Settlement payment via Transaction {s.settlement_tx_id}"
+        desc = ev.note or default_desc
         c_ds = set_text_cell(ws, next_r, 5, desc)
         c_ds.font, c_ds.alignment = sub_desc_font, _AL_LEFT
 
-        amt_c = ws.cell(next_r, 9, decimal_to_excel_number(s.amount))
+        amt_c = ws.cell(next_r, 9, decimal_to_excel_number(ev.amount))
         amt_c.number_format, amt_c.font, amt_c.alignment = curr_fmt, sub_amt_font, _AL_RIGHT
 
-        lnk_c = ws.cell(next_r, 10, f"Tx {s.settlement_tx_id}")
-        if s.target_workbook_rel and s.target_sheet:
-            lnk_c.hyperlink = f"{s.target_workbook_rel}#{quote_sheet_name(s.target_sheet)}!B1"
+        lnk_c = ws.cell(next_r, 10, f"Tx {ev.settlement_tx_id}")
+        if ev.target_workbook_rel and ev.target_sheet:
+            lnk_c.hyperlink = f"{ev.target_workbook_rel}#{quote_sheet_name(ev.target_sheet)}!B1"
             lnk_c.font = sub_link_font
-        elif s.target_sheet:
-            lnk_c.hyperlink = f"#{quote_sheet_name(s.target_sheet)}!B1"
+        elif ev.target_sheet:
+            lnk_c.hyperlink = f"#{quote_sheet_name(ev.target_sheet)}!B1"
             lnk_c.font = sub_link_font
         else:
             lnk_c.font = sub_date_font
@@ -1596,6 +1650,8 @@ def rebuild_sheet_with_transactions(
         for ob in tx.obligations:
             for s in ob.settlements:
                 linked.add(s.settlement_tx_id)
+            for a in ob.adjustments:
+                linked.add(a.settlement_tx_id)
         if linked:
             rel_groups.append([tx.transaction_id, *sorted(linked)])
 
@@ -1985,6 +2041,7 @@ def _parse_block_obligations(
             ob_type = m_type.group(2).strip()
         status = str(ws.cell(ob_r, 4).value or "").strip()
         summary_txt = str(ws.cell(ob_r, 5).value or "").strip()
+        ob_currency = _extract_currency_from_num_format(ws.cell(ob_r, 7).number_format)
         orig_amt_v = evaluator.get_cell_value(sheet_name, f"G{ob_r}")
         rem_amt_v = evaluator.get_cell_value(sheet_name, f"H{ob_r}")
         settled_v = evaluator.get_cell_value(sheet_name, f"I{ob_r}")
@@ -1992,11 +2049,18 @@ def _parse_block_obligations(
         rem_amt_d = quantize_money(rem_amt_v if rem_amt_v is not None else ZERO)
 
         settlements_list: List[SettlementPaymentRecord] = []
+        adjustments_list: List[SettlementPaymentRecord] = []
         sr = ob_r + 1
         while sr <= end_r:
             sb = str(ws.cell(sr, 2).value or "").strip()
             if not sb.startswith("↳"):
                 break
+            if _OB_ADJ_FORF_TAG in sb:
+                ev_type = "forfeiture"
+            elif _OB_ADJ_WOFF_TAG in sb:
+                ev_type = "write_off"
+            else:
+                ev_type = "settlement"
             m_stx = REP_TX_RE.search(sb)
             s_tx_id = m_stx.group(1) if m_stx else sb.lstrip("↳").strip()
             dt_tm = str(ws.cell(sr, 3).value or "").strip().split()
@@ -2006,64 +2070,102 @@ def _parse_block_obligations(
             s_note = str(ws.cell(sr, 5).value or "").strip()
             s_amt_v = evaluator.get_cell_value(sheet_name, f"I{sr}")
             s_amt_d = quantize_money(s_amt_v if s_amt_v is not None else ZERO)
-            s_link = ws.cell(sr, 10).hyperlink.target if ws.cell(sr, 10).hyperlink else None
+            hl_obj = ws.cell(sr, 10).hyperlink
+            s_link: Optional[str] = None
+            if hl_obj is not None:
+                hl_tgt = getattr(hl_obj, "target", None)
+                hl_loc = getattr(hl_obj, "location", None)
+                if hl_tgt and hl_loc and "#" not in str(hl_tgt):
+                    s_link = f"{hl_tgt}#{hl_loc}"
+                elif hl_tgt:
+                    s_link = str(hl_tgt)
+                elif hl_loc:
+                    s_link = f"#{hl_loc}"
             t_wb = None
             t_sh = None
             if s_link and "#" in s_link:
                 left_l, right_l = s_link.split("#", 1)
                 t_wb = left_l or None
-                t_sh = right_l.split("!", 1)[0].strip("'")
-            settlements_list.append(
-                SettlementPaymentRecord(
-                    settlement_tx_id=s_tx_id,
-                    amount=s_amt_d,
-                    local_date=s_date,
-                    local_time=s_time,
-                    country=s_country,
-                    target_sheet=t_sh,
-                    target_workbook_rel=t_wb,
-                    note=s_note,
-                )
+                raw_sh = right_l.split("!", 1)[0]
+                if raw_sh.startswith("'") and raw_sh.endswith("'") and len(raw_sh) >= 2:
+                    raw_sh = raw_sh[1:-1].replace("''", "'")
+                t_sh = raw_sh or None
+            ev_rec = SettlementPaymentRecord(
+                settlement_tx_id=s_tx_id,
+                amount=s_amt_d,
+                local_date=s_date,
+                local_time=s_time,
+                country=s_country,
+                target_sheet=t_sh,
+                target_workbook_rel=t_wb,
+                note=s_note,
+                event_type=ev_type,
             )
+            if ev_type == "settlement":
+                settlements_list.append(ev_rec)
+            else:
+                adjustments_list.append(ev_rec)
             sr += 1
 
         sum_rep = quantize_money(sum((s.amount for s in settlements_list), ZERO))
-        settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_rep)
-        extra_loss = max(ZERO, quantize_money(settled_tot_d - sum_rep))
+        dated_forf = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "forfeiture"), ZERO))
+        dated_wo = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "write_off"), ZERO))
+        sum_all_sub = quantize_money(sum_rep + dated_forf + dated_wo)
+        settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_all_sub)
+        extra_loss = max(ZERO, quantize_money(settled_tot_d - sum_all_sub))
         m_forf = _OB_FORFEITED_RE.search(summary_txt)
         m_wo = _OB_WRITTEN_OFF_RE.search(summary_txt)
-        if extra_loss > ZERO and (m_forf or m_wo):
-            forf_parsed = quantize_money(m_forf.group(1)) if m_forf else None
-            wo_parsed = quantize_money(m_wo.group(1)) if m_wo else None
-            if forf_parsed is not None and wo_parsed is not None and quantize_money(forf_parsed + wo_parsed) == extra_loss:
-                forf_amt, wo_amt = forf_parsed, wo_parsed
-            elif forf_parsed is not None and forf_parsed <= extra_loss:
-                forf_amt, wo_amt = forf_parsed, quantize_money(extra_loss - forf_parsed)
-            elif wo_parsed is not None and wo_parsed <= extra_loss:
-                wo_amt, forf_amt = wo_parsed, quantize_money(extra_loss - wo_parsed)
+        if extra_loss > ZERO:
+            if m_forf and m_wo:
+                forf_p = quantize_money(m_forf.group(1))
+                wo_p = quantize_money(m_wo.group(1))
+                forf_rem = max(ZERO, quantize_money(forf_p - dated_forf)) if forf_p >= dated_forf else None
+                wo_rem = max(ZERO, quantize_money(wo_p - dated_wo)) if wo_p >= dated_wo else None
+                if forf_rem is not None and wo_rem is not None and quantize_money(forf_rem + wo_rem) == extra_loss:
+                    legacy_forf, legacy_wo = forf_rem, wo_rem
+                elif forf_rem is not None and forf_rem <= extra_loss:
+                    legacy_forf, legacy_wo = forf_rem, quantize_money(extra_loss - forf_rem)
+                elif wo_rem is not None and wo_rem <= extra_loss:
+                    legacy_wo, legacy_forf = wo_rem, quantize_money(extra_loss - wo_rem)
+                elif status == "WRITTEN OFF":
+                    legacy_forf, legacy_wo = ZERO, extra_loss
+                elif status == "FORFEITED" or ob_type.startswith("deposit_"):
+                    legacy_forf, legacy_wo = extra_loss, ZERO
+                else:
+                    legacy_forf, legacy_wo = ZERO, extra_loss
+            elif m_forf:
+                legacy_forf, legacy_wo = extra_loss, ZERO
+            elif m_wo:
+                legacy_forf, legacy_wo = ZERO, extra_loss
+            elif status == "FORFEITED":
+                legacy_forf, legacy_wo = extra_loss, ZERO
+            elif status == "WRITTEN OFF":
+                legacy_forf, legacy_wo = ZERO, extra_loss
+            elif "forfeit" in summary_txt.lower() or ob_type.startswith("deposit_"):
+                legacy_forf, legacy_wo = extra_loss, ZERO
             else:
-                forf_amt, wo_amt = extra_loss, ZERO
-        elif status == "FORFEITED":
-            forf_amt, wo_amt = extra_loss, ZERO
-        elif status == "WRITTEN OFF":
-            forf_amt, wo_amt = ZERO, extra_loss
-        elif extra_loss > ZERO:
-            if "forfeit" in summary_txt.lower() or ob_type.startswith("deposit_"):
-                forf_amt, wo_amt = extra_loss, ZERO
-            else:
-                forf_amt, wo_amt = ZERO, extra_loss
+                legacy_forf, legacy_wo = ZERO, extra_loss
         else:
-            forf_amt, wo_amt = ZERO, ZERO
+            legacy_forf, legacy_wo = ZERO, ZERO
 
-        m_due = _OB_DUE_DATE_RE.search(summary_txt)
-        parsed_due_date: Optional[str] = None
+        forf_amt = quantize_money(dated_forf + legacy_forf)
+        wo_amt = quantize_money(dated_wo + legacy_wo)
+
         clean_summary_txt = summary_txt
+        parsed_due_history: List[DueDateAmendmentRecord] = []
+        m_due_log = _OB_DUE_LOG_RE.search(clean_summary_txt)
+        if m_due_log:
+            parsed_due_history = _parse_due_log_tag(m_due_log.group(1))
+            clean_summary_txt = _OB_DUE_LOG_RE.sub("", clean_summary_txt).strip()
+
+        m_due = _OB_DUE_DATE_RE.search(clean_summary_txt)
+        parsed_due_date: Optional[str] = None
         if m_due:
             cand = m_due.group(1)
             try:
                 date.fromisoformat(cand)
                 parsed_due_date = cand
-                clean_summary_txt = _OB_DUE_DATE_RE.sub("", summary_txt).strip()
+                clean_summary_txt = _OB_DUE_DATE_RE.sub("", clean_summary_txt).strip()
             except ValueError:
                 parsed_due_date = None
 
@@ -2072,6 +2174,7 @@ def _parse_block_obligations(
                 "obligation_id": ob_id,
                 "obligation_type": ob_type,
                 "counterparty": counterparty,
+                "currency": ob_currency,
                 "status": status,
                 "summary_text": clean_summary_txt,
                 "original_amount": orig_amt_d,
@@ -2082,6 +2185,8 @@ def _parse_block_obligations(
                 "written_off_amount": wo_amt,
                 "due_date": parsed_due_date,
                 "settlements": settlements_list,
+                "adjustments": adjustments_list,
+                "due_date_history": parsed_due_history,
             }
         )
     return parsed
@@ -2312,7 +2417,7 @@ def parse_canonical_workbook(
                         obligation_id=ob_d["obligation_id"],
                         obligation_type=ob_d["obligation_type"],
                         counterparty=ob_d["counterparty"],
-                        currency=account.currency,
+                        currency=ob_d["currency"] or account.currency,
                         original_amount=ob_d["original_amount"],
                         status=ob_d["status"] or "UNRESOLVED",
                         summary_text=ob_d["summary_text"],
@@ -2320,6 +2425,8 @@ def parse_canonical_workbook(
                         forfeited_amount=ob_d["forfeited_amount"],
                         written_off_amount=ob_d["written_off_amount"],
                         due_date=ob_d["due_date"],
+                        adjustments=ob_d["adjustments"],
+                        due_date_history=ob_d["due_date_history"],
                     )
                     ob_rec.refresh_status()
                     obligations.append(ob_rec)
@@ -2613,7 +2720,9 @@ def parse_master_workbook(
                         "obligation_id": ob_d["obligation_id"],
                         "obligation_type": ob_d["obligation_type"],
                         "counterparty": ob_d["counterparty"],
+                        "currency": ob_d["currency"] or currency,
                         "status": ob_d["status"],
+                        "due_date": ob_d["due_date"],
                         "original_amount": str(ob_d["original_amount"]),
                         "settled_amount": str(ob_d["sum_repayments"]),
                         "forfeited_amount": str(ob_d["forfeited_amount"]),
@@ -2621,9 +2730,23 @@ def parse_master_workbook(
                         "total_resolved_amount": str(ob_d["settled_total"]),
                         "remaining_amount": str(ob_d["remaining_amount"]),
                         "settlements": [
-                            {"settlement_tx_id": s.settlement_tx_id, "amount": str(s.amount)}
+                            {
+                                "settlement_tx_id": s.settlement_tx_id,
+                                "local_date": s.local_date,
+                                "amount": str(s.amount),
+                            }
                             for s in ob_d["settlements"]
                         ],
+                        "adjustments": [
+                            {
+                                "settlement_tx_id": a.settlement_tx_id,
+                                "event_type": a.event_type,
+                                "local_date": a.local_date,
+                                "amount": str(a.amount),
+                            }
+                            for a in ob_d["adjustments"]
+                        ],
+                        "due_date_history": [d.to_dict() for d in ob_d["due_date_history"]],
                     }
                     for ob_d in _parse_block_obligations(ws, evaluator, sheet_name, blk)
                 ]
@@ -2868,6 +2991,40 @@ def verify_workbook_block_formula_semantics(
                     rem_v = quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}") or ZERO)
                     set_v = quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}") or ZERO)
                     status = str(ws.cell(ob_r, 4).value or "").strip().upper()
+                    seen_sub_events: set[Tuple[str, str]] = set()
+                    sr_chk = ob_r + 1
+                    while sr_chk <= end_r:
+                        sb_chk = str(ws.cell(sr_chk, 2).value or "").strip()
+                        if not sb_chk.startswith("↳"):
+                            break
+                        ev_k = (
+                            "forfeiture"
+                            if _OB_ADJ_FORF_TAG in sb_chk
+                            else ("write_off" if _OB_ADJ_WOFF_TAG in sb_chk else "settlement")
+                        )
+                        m_stx_chk = REP_TX_RE.search(sb_chk)
+                        stx_chk = m_stx_chk.group(1) if m_stx_chk else sb_chk.lstrip("↳").strip()
+                        if stx_chk:
+                            ev_sig = (ev_k, normalize_tx_id(stx_chk))
+                            if ev_sig in seen_sub_events:
+                                _add_tx_err(
+                                    tid,
+                                    f"Tx {tid} obligation {ob_id}: Duplicate/replayed {ev_k} sub-row for Tx {stx_chk}.",
+                                )
+                            else:
+                                seen_sub_events.add(ev_sig)
+                        raw_c3 = ws.cell(sr_chk, 3).value
+                        s_dt_chk = _coerce_excel_date(raw_c3)
+                        if s_dt_chk is None and isinstance(raw_c3, str):
+                            c3_toks = raw_c3.strip().split()
+                            if c3_toks:
+                                s_dt_chk = _coerce_excel_date(c3_toks[0])
+                        if s_dt_chk is None:
+                            _add_tx_err(
+                                tid,
+                                f"Tx {tid} obligation {ob_id}: {ev_k} sub-row '{sb_chk}' is missing a valid local date.",
+                            )
+                        sr_chk += 1
                     if status in ("TREAT", "NO REPAYMENT REQUIRED"):
                         if rem_v != ZERO:
                             _add_tx_err(

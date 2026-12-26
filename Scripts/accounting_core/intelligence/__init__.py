@@ -59,10 +59,12 @@ from .anomalies import detect_anomalies
 from .budgeting import forecast_financial_position, recommend_budgets
 from .dataset import (
     IntelligenceDataset,
+    ObligationPointInTimeState,
     TxEntry,
     build_dataset_from_records,
     default_intelligence_config,
     evaluate_obligation_as_of,
+    evaluate_obligation_state_as_of,
     infer_income_cycles,
     intelligence_config_path,
     load_intelligence_config,
@@ -136,6 +138,7 @@ __all__ = [
     "MAX_SCHEDULE_OCCURRENCES",
     "MatchedOccurrence",
     "Month",
+    "ObligationPointInTimeState",
     "PostedScheduleTransaction",
     "PriorityAllocationSummary",
     "Quarter",
@@ -176,6 +179,7 @@ __all__ = [
     "discover_best_schedule_pattern",
     "evaluate_cycle_schedule_outflow",
     "evaluate_obligation_as_of",
+    "evaluate_obligation_state_as_of",
     "export_full_report_bundle",
     "export_intelligence_excel_report",
     "export_intelligence_html_report",

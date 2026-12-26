@@ -358,6 +358,8 @@ def load_fast_canonical_workbook(
                     # OpenPyXL exposes external target or `#location` via `.hyperlink.target`
                     if tgt_url is None and loc:
                         tgt_url = f"#{loc}"
+                    elif tgt_url and loc and "#" not in tgt_url:
+                        tgt_url = f"{tgt_url}#{loc}"
                     hyperlinks[ref] = FastHyperlink(target=tgt_url, location=loc)
 
             cells: Dict[Tuple[int, int], FastCell] = {}

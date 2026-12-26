@@ -53,7 +53,7 @@ from .json_records import (
     read_transaction_json,
 )
 from .locking import ConcurrencyLockError, ExecutionLock
-from .models import AccountRecord, TransactionRecord
+from .models import AccountRecord, ObligationRecord, TransactionRecord, strip_inflight_obligation_events
 from .money import quantize_money
 from .numbering import (
     is_retired_reservation_status,
@@ -868,8 +868,50 @@ def _find_all_committed_transactions(
     return found
 
 
+def _diff_single_obligation_vs_master(eo: ObligationRecord, mo: Dict[str, Any]) -> List[str]:
+    ob_checks: List[Tuple[str, Any, Any]] = [
+        ("obligation_id", eo.obligation_id, mo["obligation_id"]),
+        ("original_amount", f"{quantize_money(eo.original_amount):.2f}", mo["original_amount"]),
+        ("status", eo.status, mo["status"]),
+        ("settled_amount", f"{quantize_money(eo.settled_amount):.2f}", mo["settled_amount"]),
+        ("forfeited_amount", f"{quantize_money(eo.forfeited_amount):.2f}", mo.get("forfeited_amount", "0.00")),
+        ("written_off_amount", f"{quantize_money(eo.written_off_amount):.2f}", mo.get("written_off_amount", "0.00")),
+        ("remaining_amount", f"{quantize_money(eo.remaining_amount):.2f}", mo["remaining_amount"]),
+    ]
+    if "currency" in mo and mo["currency"]:
+        ob_checks.append(("currency", eo.currency.upper(), str(mo["currency"]).upper()))
+    if "due_date" in mo:
+        ob_checks.append(("due_date", eo.due_date or None, mo.get("due_date") or None))
+    if "due_date_history" in mo:
+        exp_dh = [(d.effective_date, d.due_date) for d in eo.due_date_history]
+        got_dh = [(d.get("effective_date"), d.get("due_date")) for d in (mo.get("due_date_history") or [])]
+        ob_checks.append(("due_date_history", exp_dh, got_dh))
+    if "settlements" in mo:
+        m_setts = mo.get("settlements") or []
+        if any("local_date" in s for s in m_setts):
+            exp_s = [(s.settlement_tx_id, s.local_date, f"{quantize_money(s.amount):.2f}") for s in eo.settlements]
+            got_s = [(s.get("settlement_tx_id"), s.get("local_date"), s.get("amount")) for s in m_setts]
+        else:
+            exp_s = [(s.settlement_tx_id, f"{quantize_money(s.amount):.2f}") for s in eo.settlements]
+            got_s = [(s.get("settlement_tx_id"), s.get("amount")) for s in m_setts]
+        ob_checks.append(("settlements", exp_s, got_s))
+    if "adjustments" in mo:
+        exp_adj = [(a.settlement_tx_id, a.event_type, a.local_date, f"{quantize_money(a.amount):.2f}") for a in eo.adjustments]
+        got_adj = [(a.get("settlement_tx_id"), a.get("event_type"), a.get("local_date"), a.get("amount")) for a in (mo.get("adjustments") or [])]
+        ob_checks.append(("adjustments", exp_adj, got_adj))
+    return [
+        f"Master obligation {eo.obligation_id} {label} mismatch: expected {exp_v!r}, found {got_v!r}."
+        for label, exp_v, got_v in ob_checks
+        if exp_v != got_v
+    ]
+
+
 def _compare_expected_vs_master_record(
-    expected: TransactionRecord, master_rec: Dict[str, Any]
+    expected: TransactionRecord,
+    master_rec: Dict[str, Any],
+    *,
+    exempt_obligation_ids: Optional[set[str]] = None,
+    inflight_tx_id: Optional[str] = None,
 ) -> List[str]:
     """Compare expected canonical consolidation against actual Master workbook block record."""
     diffs: List[str] = []
@@ -928,18 +970,12 @@ def _compare_expected_vs_master_record(
     else:
         for eo, mo in zip(expected.obligations, m_obs):
             eo.refresh_status()
-            ob_checks = [
-                ("obligation_id", eo.obligation_id, mo["obligation_id"]),
-                ("status", eo.status, mo["status"]),
-                ("original_amount", f"{quantize_money(eo.original_amount):.2f}", mo["original_amount"]),
-                ("settled_amount", f"{quantize_money(eo.settled_amount):.2f}", mo["settled_amount"]),
-                ("forfeited_amount", f"{quantize_money(eo.forfeited_amount):.2f}", mo.get("forfeited_amount", "0.00")),
-                ("written_off_amount", f"{quantize_money(eo.written_off_amount):.2f}", mo.get("written_off_amount", "0.00")),
-                ("remaining_amount", f"{quantize_money(eo.remaining_amount):.2f}", mo["remaining_amount"]),
-            ]
-            for label, exp_v, got_v in ob_checks:
-                if exp_v != got_v:
-                    diffs.append(f"Master obligation {eo.obligation_id} {label} mismatch: expected {exp_v!r}, found {got_v!r}.")
+            ob_diffs = _diff_single_obligation_vs_master(eo, mo)
+            if ob_diffs and inflight_tx_id and exempt_obligation_ids and eo.obligation_id in exempt_obligation_ids:
+                stripped_eo = strip_inflight_obligation_events(eo, inflight_tx_id)
+                if not _diff_single_obligation_vs_master(stripped_eo, mo):
+                    ob_diffs = []
+            diffs.extend(ob_diffs)
 
     return diffs
 
@@ -1064,6 +1100,8 @@ def verify_transaction_integrity(
     _skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
     _unchanged_scan: Optional[Dict[str, Any]] = None,
     _ignore_missing_year_dirs: Optional[set[Path]] = None,
+    _inflight_settlement_ob_ids: Optional[set[str]] = None,
+    _inflight_settlement_tx_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Complete read-only record-level verification anchored to canonical Excel (Audit Round 2 Section 7)."""
     errors: List[str] = []
@@ -1194,7 +1232,13 @@ def verify_transaction_integrity(
         if jp is not None and jp.exists():
             try:
                 json_tx = read_transaction_json(jp)
-                for d in compare_excel_vs_json(tx, json_tx, full=True):
+                for d in compare_excel_vs_json(
+                    tx,
+                    json_tx,
+                    full=True,
+                    exempt_obligation_ids=_inflight_settlement_ob_ids,
+                    inflight_tx_id=_inflight_settlement_tx_id,
+                ):
                     errors.append(f"Tx {norm_id} ({acc.display_name}) Excel vs JSON mismatch — {d}")
             except Exception as exc:
                 errors.append(f"Tx {norm_id} ({acc.display_name}) corrupted JSON sidecar '{jp.name}': {exc}")
@@ -1326,7 +1370,12 @@ def verify_transaction_integrity(
                 )
             else:
                 m_rec = matching_master[0]
-                for md in _compare_expected_vs_master_record(expected_master_tx, m_rec):
+                for md in _compare_expected_vs_master_record(
+                    expected_master_tx,
+                    m_rec,
+                    exempt_obligation_ids=_inflight_settlement_ob_ids,
+                    inflight_tx_id=_inflight_settlement_tx_id,
+                ):
                     errors.append(f"Tx {norm_id} Master {year} verification failed — {md}")
 
                 if expected_master_tx.html_proof_relative_path:
@@ -1891,15 +1940,36 @@ def _recover_transaction_checkpoint(
     verified_anchor: Optional[str] = None
     halted = False
 
+    in_flight_ob_ids_by_tx: Dict[str, set[str]] = {}
+    if stage in (
+        "PRIMARY_COMMITTED",
+        "COUNTERPARTY_COMMITTED",
+        "CYCLE_PROVISIONED",
+        "SETTLEMENTS_UPDATED",
+        "JSON_WRITTEN",
+    ) and cp.get("snapshots"):
+        raw_st_obs = (cp.get("meta") or {}).get("settlement_target_obligations") or []
+        for item in raw_st_obs:
+            if isinstance(item, dict) and item.get("tx_id") and item.get("obligation_id"):
+                in_flight_ob_ids_by_tx.setdefault(normalize_tx_id(str(item["tx_id"])), set()).add(
+                    str(item["obligation_id"])
+                )
+
     if interrupted_num is not None:
         earlier = [tid for num, tid in committed_nums if num is not None and num < interrupted_num]
         for prev_tid in reversed(earlier):
+            # Always keep check_master=True so Master existence, formulas, balances, totals, items,
+            # and untargeted obligations stay strictly verified; only exempt targeted obligation
+            # settlement-state diffs updated in Stage 5 before Stage 7 Master sync ran.
+            exempt_obs = in_flight_ob_ids_by_tx.get(normalize_tx_id(prev_tid))
             res = verify_transaction_integrity(
                 paths,
                 registry,
                 prev_tid,
                 check_master=True,
                 _ignore_missing_year_dirs=ignore_missing_year_dirs,
+                _inflight_settlement_ob_ids=exempt_obs,
+                _inflight_settlement_tx_id=tx_id if exempt_obs else None,
             )
             prior_checks.append(res)
             if res["ok"]:
@@ -2204,7 +2274,7 @@ def inspect_and_recover_interruption(
                         "checkpoint_file_rel": cp["_checkpoint_file_rel"],
                         "recommended_action": (
                             f"Interrupted obligation due-date update on Tx '{tx_id}' at stage '{stage}'. "
-                            "Safe to roll back affected account workbook and JSON sidecar atomically."
+                            "Safe to roll back affected account workbook, JSON sidecar, Account Registry, and Master workbook atomically."
                         ),
                         "action_result": act_res,
                     }

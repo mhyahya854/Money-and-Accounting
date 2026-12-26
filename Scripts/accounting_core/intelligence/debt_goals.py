@@ -1,10 +1,21 @@
-"""Feature 9 (Debt Intelligence) and Feature 10 (Savings Goals).
+"""Feature 9 (Debt Intelligence & Settlement History) and Feature 10 (Savings Goals).
 
-Debt Intelligence extends canonical `ObligationRecord` tracking across:
-- Money owed to owner vs owed by owner
-- Loans, advances held, reimbursements, shared subscriptions, refundable deposits
-- Partial repayments, written-off, forfeited, and treats
-- Explicit optional due dates: NEVER marks an obligation overdue when due_date is unknown!
+Debt Intelligence evaluates canonical `ObligationRecord` tracking strictly read-only via
+the shared point-in-time evaluator (`evaluate_obligation_state_as_of`) across:
+- Money owed to owner vs owed by owner vs funds held for others (strictly separated by currency)
+- Loans, shared purchases, shared subscriptions, advances, refundable deposits, and treats
+- Partial repayments, dated forfeitures/write-offs, legacy undated adjustments, and replayed event detection
+- Explicit optional due dates and dated due-date amendments: NEVER marks an obligation overdue
+  when the due date is unknown or historically unverified!
+
+Reference concept provenance (no code copied; zero new runtime dependencies):
+- I Hate Money (`https://github.com/spiral-project/ihatemoney`, commit
+  `ebe09497bc4c202ffcfae93b51263a8e70f1c77c`, BSD-3-Clause with optional beerware clause,
+  Copyright (c) 2011 Alexis Métaireau and contributors): `ihatemoney/models.py::full_balance()`
+  and `ihatemoney/tests/budget_test.py::test_reimbursement_bill()` referenced for separating
+  who paid, who owes, who transferred repayment, and who received repayment without treating
+  reimbursements as income or expenditure. Implemented natively with exact `Decimal` arithmetic,
+  canonical obligation identities, strict currency isolation, and preserved gross balances.
 
 Savings Goals manages owner-defined targets in prospective config (`intelligence_config.json`),
 enforces strict non-double-allocation against spendable cash (excluding funds held for others),
@@ -13,27 +24,33 @@ and links goal repricing and budget/forecast feasibility cleanly.
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..constants import CLOSED_OBLIGATION_STATUSES
+from ..models import ObligationRecord, format_obligation_status_text
 from ..money import money_str
 from ..paths import ProjectPaths
 from .dataset import (
     D_ZERO,
     HELD_FUNDS_OBLIGATION_TYPES,
     IntelligenceDataset,
+    ObligationPointInTimeState,
     PAYABLE_OBLIGATION_TYPES,
     RECEIVABLE_OBLIGATION_TYPES,
+    TxEntry,
+    evaluate_obligation_state_as_of,
     load_intelligence_config,
     normalize_key,
     pct,
     q2,
     save_intelligence_config,
 )
+from .fava_primitives import ONE_DAY, slice_entry_dates
 
 _OBLIGATION_CATEGORY_LABEL = {
     "receivable_shared": "reimbursement_receivable",
@@ -47,24 +64,104 @@ _OBLIGATION_CATEGORY_LABEL = {
     "treat": "treat_no_repayment",
 }
 
+_DUE_STATUS_RANK = {
+    "overdue": 0,
+    "due_today": 1,
+    "approaching_due": 2,
+    "scheduled": 3,
+    "due_date_unverified_historically": 4,
+    "due_date_unknown": 5,
+    "closed": 6,
+}
 
-def _evaluate_due_status(
-    status: str, due_date_str: Optional[str], as_of: date, approaching_days: int
-) -> Tuple[str, Optional[int]]:
-    """Return `(due_status, days_delta)` where overdue is ONLY set when a verified due_date exists."""
-    if status in CLOSED_OBLIGATION_STATUSES:
-        return "closed", None
-    if not due_date_str:
-        return "due_date_unknown", None
-    due_d = date.fromisoformat(due_date_str)
-    delta = (due_d - as_of).days
-    if delta < 0:
-        return "overdue", abs(delta)
-    if delta == 0:
-        return "due_today", 0
-    if delta <= approaching_days:
-        return "approaching_due", delta
-    return "scheduled", delta
+_MAX_DISCLOSURE_ITEMS = 200
+
+
+def _coerce_as_of_date(as_of_date: Optional[date | datetime | str], default_as_of: date) -> date:
+    if as_of_date is None:
+        return default_as_of
+    if isinstance(as_of_date, datetime):
+        return as_of_date.date()
+    if isinstance(as_of_date, date):
+        return as_of_date
+    if isinstance(as_of_date, str):
+        return date.fromisoformat(as_of_date.strip())
+    raise TypeError(f"Unsupported as_of_date type: {type(as_of_date).__name__}")
+
+
+class _MaxHeapEntry:
+    """Bounded max-heap wrapper retaining only the smallest `max_obligations` sort keys."""
+
+    __slots__ = ("sort_key", "payload")
+
+    def __init__(self, sort_key: Tuple[Any, ...], payload: Tuple[Any, ...]) -> None:
+        self.sort_key = sort_key
+        self.payload = payload
+
+    def __lt__(self, other: "_MaxHeapEntry") -> bool:
+        return self.sort_key > other.sort_key
+
+
+def _serialize_obligation_item(
+    entry: TxEntry,
+    ob: ObligationRecord,
+    st: ObligationPointInTimeState,
+    ccy: str,
+    cat_label: str,
+    direction: str,
+) -> Dict[str, Any]:
+    parent_ccy = entry.tx.currency.upper()
+    has_unc = (
+        st.has_historical_adjustment_uncertainty
+        or st.has_historical_due_date_uncertainty
+        or st.has_legacy_undated_adjustments
+    )
+    return {
+        "obligation_id": ob.obligation_id,
+        "obligation_type": ob.obligation_type,
+        "debt_category": cat_label,
+        "direction": direction,
+        "counterparty": ob.counterparty.strip() or "Unknown",
+        "currency": ccy,
+        "parent_transaction_currency": parent_ccy,
+        "is_cross_currency": ccy != parent_ccy,
+        "original_amount": money_str(st.original_amount),
+        "settled_amount": money_str(st.settled_amount),
+        "forfeited_amount": money_str(st.forfeited_amount),
+        "written_off_amount": money_str(st.written_off_amount),
+        "dated_forfeited_amount": money_str(st.dated_forfeited_amount),
+        "dated_written_off_amount": money_str(st.dated_written_off_amount),
+        "legacy_undated_forfeited_amount": money_str(st.legacy_undated_forfeited_amount),
+        "legacy_undated_written_off_amount": money_str(st.legacy_undated_written_off_amount),
+        "remaining_amount": money_str(st.remaining_amount),
+        "status": st.status,
+        "due_date": st.effective_due_date,
+        "recorded_due_date": st.recorded_due_date,
+        "due_status": st.due_status,
+        "days_overdue": st.days_overdue,
+        "days_until_due": st.days_until_due,
+        "original_transaction": entry.source_ref(),
+        "repayment_history": [s.to_dict() for s in st.settlements],
+        "adjustment_history": [a.to_dict() for a in st.adjustments],
+        "due_date_history": [d.to_dict() for d in st.due_date_history],
+        "replayed_events": list(st.replayed_events),
+        "has_historical_uncertainty": has_unc,
+        "uncertainty_notes": list(st.uncertainty_notes),
+        "summary_text": format_obligation_status_text(
+            obligation_type=ob.obligation_type,
+            counterparty=ob.counterparty.strip() or "Unknown",
+            currency=ccy,
+            original_amount=st.original_amount,
+            settled_amount=st.settled_amount,
+            forfeited_amount=st.forfeited_amount,
+            written_off_amount=st.written_off_amount,
+            remaining_amount=st.remaining_amount,
+            status=st.status,
+            due_date=st.effective_due_date,
+            settlements=st.settlements,
+            summary_text="",
+        ),
+    }
 
 
 def analyze_debts(
@@ -75,26 +172,79 @@ def analyze_debts(
     as_of_date: Optional[date] = None,
     approaching_days: int = 7,
     include_closed: bool = True,
+    max_obligations: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Feature 9 — Comprehensive Debt & Obligation Intelligence strictly separated by currency."""
-    as_of = as_of_date or dataset.as_of_date
-    entries = dataset.filter_entries(currency=currency, include_historical=False)
-    cp_filter = counterparty.strip().lower() if counterparty else None
+    """Feature 9 — Read-only point-in-time Debt Intelligence & Settlement History separated by currency."""
+    if approaching_days < 0:
+        raise ValueError(f"approaching_days must be non-negative, got {approaching_days}.")
+    if max_obligations is not None and max_obligations < 0:
+        raise ValueError(f"max_obligations must be non-negative or None, got {max_obligations}.")
+
+    req_as_of = _coerce_as_of_date(as_of_date, dataset.as_of_date)
+    eff_as_of = min(req_as_of, dataset.as_of_date)
+    as_of_clamped = req_as_of > dataset.as_of_date
+
+    ccy_filter = (currency or "").strip().upper() or None
+    cp_display_filter = (counterparty or "").strip() or None
+    cp_filter = cp_display_filter.casefold() if cp_display_filter else None
+
+    # Slice canonical entries strictly <= eff_as_of WITHOUT parent-tx currency filter
+    # so cross-currency obligations are evaluated in their own currency identically to unfiltered runs.
+    if eff_as_of >= dataset.as_of_date:
+        entries = dataset.canonical_entries
+    else:
+        end_excl = eff_as_of + ONE_DAY if eff_as_of < date.max else None
+        entries = slice_entry_dates(dataset.canonical_entries, None, end_excl)
+
+    top_warnings: List[str] = []
+    if as_of_clamped:
+        top_warnings.append(
+            f"Requested as_of_date ({req_as_of.isoformat()}) exceeds dataset snapshot "
+            f"({dataset.as_of_date.isoformat()}); clamped to {eff_as_of.isoformat()}."
+        )
 
     by_ccy: Dict[str, Dict[str, Any]] = {}
 
     def _ensure_ccy(ccy: str) -> Dict[str, Any]:
-        if ccy not in by_ccy:
-            by_ccy[ccy] = {
+        slot = by_ccy.get(ccy)
+        if slot is None:
+            slot = {
                 "currency": ccy,
                 "owed_to_owner_open": D_ZERO,
                 "owner_owes_open": D_ZERO,
                 "held_funds_for_others_open": D_ZERO,
                 "overdue_receivables": D_ZERO,
                 "overdue_payables": D_ZERO,
+                "overdue_payables_direct": D_ZERO,
+                "overdue_held_funds": D_ZERO,
+                "undated_open_receivables": D_ZERO,
+                "undated_open_payables": D_ZERO,
+                "undated_open_held_funds": D_ZERO,
+                "original_owed_to_owner_total": D_ZERO,
+                "original_owner_owes_total": D_ZERO,
+                "original_held_funds_total": D_ZERO,
+                "repayments_received_total": D_ZERO,
+                "repayments_paid_total": D_ZERO,
+                "held_funds_settled_total": D_ZERO,
                 "settled_total": D_ZERO,
                 "forfeited_total": D_ZERO,
                 "written_off_total": D_ZERO,
+                "legacy_undated_forfeited_total": D_ZERO,
+                "legacy_undated_written_off_total": D_ZERO,
+                "treat_total": D_ZERO,
+                "treat_count": 0,
+                "open_count": 0,
+                "closed_count": 0,
+                "total_count": 0,
+                "overdue_count": 0,
+                "due_today_count": 0,
+                "approaching_due_count": 0,
+                "due_date_unknown_open_count": 0,
+                "due_date_unverified_historically_count": 0,
+                "historical_uncertainty_count": 0,
+                "replayed_events_count": 0,
+                "uncertainty_disclosures": [],
+                "replayed_events_detected": [],
                 "by_category": defaultdict(
                     lambda: {
                         "original_total": D_ZERO,
@@ -109,37 +259,62 @@ def analyze_debts(
                 ),
                 "by_counterparty": defaultdict(
                     lambda: {
+                        "display_name": "",
                         "owed_to_owner": D_ZERO,
                         "owner_owes": D_ZERO,
                         "held_for_counterparty": D_ZERO,
+                        "original_owed_to_owner": D_ZERO,
+                        "repayments_received": D_ZERO,
+                        "original_owner_owes": D_ZERO,
+                        "repayments_paid": D_ZERO,
+                        "original_held_for_counterparty": D_ZERO,
+                        "held_funds_settled": D_ZERO,
+                        "forfeited_total": D_ZERO,
+                        "written_off_total": D_ZERO,
                         "overdue_to_owner": D_ZERO,
                         "overdue_by_owner": D_ZERO,
+                        "overdue_held_for_counterparty": D_ZERO,
+                        "treats_count": 0,
+                        "treats_total": D_ZERO,
                         "obligation_ids": [],
                     }
                 ),
-                "obligations": [],
+                "ob_candidates": [],
+                "ob_heap": [],
             }
-        return by_ccy[ccy]
+            by_ccy[ccy] = slot
+        return slot
 
+    seq_counter = 0
     for e in entries:
-        tx = e.tx
-        for ob in tx.obligations:
-            ob.refresh_status()
-            if cp_filter and ob.counterparty.strip().lower() != cp_filter:
-                continue
+        obs = e.tx.obligations
+        if not obs:
+            continue
+        for ob in obs:
             ccy = ob.currency.upper()
-            if currency and ccy != currency.upper():
+            if ccy_filter and ccy != ccy_filter:
+                continue
+            cp_clean = ob.counterparty.strip() or "Unknown"
+            cp_key = cp_clean.casefold()
+            if cp_filter and cp_key != cp_filter:
                 continue
 
-            is_closed = ob.status in CLOSED_OBLIGATION_STATUSES
+            st = evaluate_obligation_state_as_of(
+                ob,
+                eff_as_of,
+                dataset.as_of_date,
+                approaching_days=approaching_days,
+                snapshot_as_of=dataset.canonical_snapshot_date,
+            )
+            is_closed = st.status in CLOSED_OBLIGATION_STATUSES
             if not include_closed and is_closed:
                 continue
 
             slot = _ensure_ccy(ccy)
-            due_status, days_delta = _evaluate_due_status(ob.status, ob.due_date, as_of, approaching_days)
             cat_label = _OBLIGATION_CATEGORY_LABEL.get(ob.obligation_type, ob.obligation_type)
-
-            if ob.obligation_type in RECEIVABLE_OBLIGATION_TYPES:
+            if ob.obligation_type == "treat" or st.status == "TREAT":
+                direction = "no_repayment"
+            elif ob.obligation_type in RECEIVABLE_OBLIGATION_TYPES:
                 direction = "owed_to_owner"
             elif ob.obligation_type in HELD_FUNDS_OBLIGATION_TYPES:
                 direction = "held_for_others"
@@ -148,17 +323,37 @@ def analyze_debts(
             else:
                 direction = "no_repayment"
 
-            rem = ob.remaining_amount
-            slot["settled_total"] = q2(slot["settled_total"] + ob.settled_amount)
-            slot["forfeited_total"] = q2(slot["forfeited_total"] + ob.forfeited_amount)
-            slot["written_off_total"] = q2(slot["written_off_total"] + ob.written_off_amount)
+            rem = st.remaining_amount
+            due_status = st.due_status
+
+            slot["total_count"] += 1
+            if is_closed:
+                slot["closed_count"] += 1
+            else:
+                slot["open_count"] += 1
+            if due_status == "overdue":
+                slot["overdue_count"] += 1
+            elif due_status == "due_today":
+                slot["due_today_count"] += 1
+            elif due_status == "approaching_due":
+                slot["approaching_due_count"] += 1
+            elif due_status == "due_date_unknown":
+                slot["due_date_unknown_open_count"] += 1
+            elif due_status == "due_date_unverified_historically":
+                slot["due_date_unverified_historically_count"] += 1
+
+            slot["settled_total"] += st.settled_amount
+            slot["forfeited_total"] += st.forfeited_amount
+            slot["written_off_total"] += st.written_off_amount
+            slot["legacy_undated_forfeited_total"] += st.legacy_undated_forfeited_amount
+            slot["legacy_undated_written_off_total"] += st.legacy_undated_written_off_amount
 
             cat_slot = slot["by_category"][cat_label]
-            cat_slot["original_total"] = q2(cat_slot["original_total"] + ob.original_amount)
-            cat_slot["settled_total"] = q2(cat_slot["settled_total"] + ob.settled_amount)
-            cat_slot["remaining_total"] = q2(cat_slot["remaining_total"] + rem)
-            cat_slot["forfeited_total"] = q2(cat_slot["forfeited_total"] + ob.forfeited_amount)
-            cat_slot["written_off_total"] = q2(cat_slot["written_off_total"] + ob.written_off_amount)
+            cat_slot["original_total"] += st.original_amount
+            cat_slot["settled_total"] += st.settled_amount
+            cat_slot["remaining_total"] += rem
+            cat_slot["forfeited_total"] += st.forfeited_amount
+            cat_slot["written_off_total"] += st.written_off_amount
             if is_closed:
                 cat_slot["closed_count"] += 1
             else:
@@ -166,66 +361,125 @@ def analyze_debts(
             if due_status == "overdue":
                 cat_slot["overdue_count"] += 1
 
-            cp_slot = slot["by_counterparty"][ob.counterparty]
+            cp_slot = slot["by_counterparty"][cp_key]
+            if not cp_slot["display_name"]:
+                cp_slot["display_name"] = cp_clean
             cp_slot["obligation_ids"].append(ob.obligation_id)
+            cp_slot["forfeited_total"] += st.forfeited_amount
+            cp_slot["written_off_total"] += st.written_off_amount
+
+            if direction == "owed_to_owner":
+                slot["original_owed_to_owner_total"] += st.original_amount
+                slot["repayments_received_total"] += st.settled_amount
+                cp_slot["original_owed_to_owner"] += st.original_amount
+                cp_slot["repayments_received"] += st.settled_amount
+            elif direction == "owner_owes":
+                slot["original_owner_owes_total"] += st.original_amount
+                slot["repayments_paid_total"] += st.settled_amount
+                cp_slot["original_owner_owes"] += st.original_amount
+                cp_slot["repayments_paid"] += st.settled_amount
+            elif direction == "held_for_others":
+                slot["original_held_funds_total"] += st.original_amount
+                slot["held_funds_settled_total"] += st.settled_amount
+                cp_slot["original_held_for_counterparty"] += st.original_amount
+                cp_slot["held_funds_settled"] += st.settled_amount
+            elif ob.obligation_type == "treat" or st.status == "TREAT":
+                slot["treat_count"] += 1
+                slot["treat_total"] += st.original_amount
+                cp_slot["treats_count"] += 1
+                cp_slot["treats_total"] += st.original_amount
 
             if not is_closed and rem > D_ZERO:
+                is_undated_open = due_status in ("due_date_unknown", "due_date_unverified_historically")
                 if direction == "owed_to_owner":
-                    slot["owed_to_owner_open"] = q2(slot["owed_to_owner_open"] + rem)
-                    cp_slot["owed_to_owner"] = q2(cp_slot["owed_to_owner"] + rem)
+                    slot["owed_to_owner_open"] += rem
+                    cp_slot["owed_to_owner"] += rem
                     if due_status == "overdue":
-                        slot["overdue_receivables"] = q2(slot["overdue_receivables"] + rem)
-                        cp_slot["overdue_to_owner"] = q2(cp_slot["overdue_to_owner"] + rem)
+                        slot["overdue_receivables"] += rem
+                        cp_slot["overdue_to_owner"] += rem
+                    elif is_undated_open:
+                        slot["undated_open_receivables"] += rem
                 elif direction == "owner_owes":
-                    slot["owner_owes_open"] = q2(slot["owner_owes_open"] + rem)
-                    cp_slot["owner_owes"] = q2(cp_slot["owner_owes"] + rem)
+                    slot["owner_owes_open"] += rem
+                    cp_slot["owner_owes"] += rem
                     if due_status == "overdue":
-                        slot["overdue_payables"] = q2(slot["overdue_payables"] + rem)
-                        cp_slot["overdue_by_owner"] = q2(cp_slot["overdue_by_owner"] + rem)
+                        slot["overdue_payables"] += rem
+                        slot["overdue_payables_direct"] += rem
+                        cp_slot["overdue_by_owner"] += rem
+                    elif is_undated_open:
+                        slot["undated_open_payables"] += rem
                 elif direction == "held_for_others":
-                    slot["held_funds_for_others_open"] = q2(slot["held_funds_for_others_open"] + rem)
-                    cp_slot["held_for_counterparty"] = q2(cp_slot["held_for_counterparty"] + rem)
+                    slot["held_funds_for_others_open"] += rem
+                    cp_slot["held_for_counterparty"] += rem
                     if due_status == "overdue":
-                        slot["overdue_payables"] = q2(slot["overdue_payables"] + rem)
-                        cp_slot["overdue_by_owner"] = q2(cp_slot["overdue_by_owner"] + rem)
+                        slot["overdue_payables"] += rem
+                        slot["overdue_held_funds"] += rem
+                        cp_slot["overdue_by_owner"] += rem
+                        cp_slot["overdue_held_for_counterparty"] += rem
+                    elif is_undated_open:
+                        slot["undated_open_held_funds"] += rem
 
-            slot["obligations"].append(
-                {
-                    "obligation_id": ob.obligation_id,
-                    "obligation_type": ob.obligation_type,
-                    "debt_category": cat_label,
-                    "direction": direction,
-                    "counterparty": ob.counterparty,
-                    "currency": ccy,
-                    "original_amount": money_str(ob.original_amount),
-                    "settled_amount": money_str(ob.settled_amount),
-                    "forfeited_amount": money_str(ob.forfeited_amount),
-                    "written_off_amount": money_str(ob.written_off_amount),
-                    "remaining_amount": money_str(rem),
-                    "status": ob.status,
-                    "due_date": ob.due_date,
-                    "due_status": due_status,
-                    "days_overdue": days_delta if due_status == "overdue" else None,
-                    "days_until_due": days_delta if due_status in ("due_today", "approaching_due", "scheduled") else None,
-                    "original_transaction": e.source_ref(),
-                    "repayment_history": [s.to_dict() for s in ob.settlements],
-                    "summary_text": ob.render_status_text(),
-                }
-            )
+            if (
+                st.has_historical_adjustment_uncertainty
+                or st.has_historical_due_date_uncertainty
+                or st.has_legacy_undated_adjustments
+            ):
+                slot["historical_uncertainty_count"] += 1
+                if len(slot["uncertainty_disclosures"]) < _MAX_DISCLOSURE_ITEMS:
+                    slot["uncertainty_disclosures"].append(
+                        {
+                            "obligation_id": ob.obligation_id,
+                            "counterparty": cp_clean,
+                            "currency": ccy,
+                            "notes": list(st.uncertainty_notes),
+                        }
+                    )
+
+            if st.replayed_events:
+                slot["replayed_events_count"] += len(st.replayed_events)
+                for r_ev in st.replayed_events:
+                    if len(slot["replayed_events_detected"]) < _MAX_DISCLOSURE_ITEMS:
+                        slot["replayed_events_detected"].append(
+                            {
+                                "obligation_id": ob.obligation_id,
+                                "counterparty": cp_clean,
+                                "currency": ccy,
+                                **r_ev,
+                            }
+                        )
+
+            if max_obligations is None:
+                sort_key = (_DUE_STATUS_RANK.get(due_status, 9), st.effective_due_date or "9999-12-31", ob.obligation_id, seq_counter)
+                seq_counter += 1
+                slot["ob_candidates"].append((sort_key, e, ob, st, cat_label, direction))
+            elif max_obligations > 0:
+                sort_key = (_DUE_STATUS_RANK.get(due_status, 9), st.effective_due_date or "9999-12-31", ob.obligation_id, seq_counter)
+                seq_counter += 1
+                ob_heap = slot["ob_heap"]
+                if len(ob_heap) < max_obligations:
+                    heapq.heappush(ob_heap, _MaxHeapEntry(sort_key, (e, ob, st, cat_label, direction)))
+                elif sort_key < ob_heap[0].sort_key:
+                    heapq.heapreplace(ob_heap, _MaxHeapEntry(sort_key, (e, ob, st, cat_label, direction)))
 
     currencies_out: Dict[str, Any] = {}
     charts_out: Dict[str, Any] = {}
+    all_uncertainty_disclosures: List[Dict[str, Any]] = []
+    all_replayed_events: List[Dict[str, Any]] = []
 
     for ccy in sorted(by_ccy):
         slot = by_ccy[ccy]
-        net_debt_pos = q2(slot["owed_to_owner_open"] - slot["owner_owes_open"] - slot["held_funds_for_others_open"])
+        owed_open = q2(slot["owed_to_owner_open"])
+        owes_open = q2(slot["owner_owes_open"])
+        held_open = q2(slot["held_funds_for_others_open"])
+        net_debt_pos = q2(owed_open - owes_open - held_open)
+
         cat_ser = {
             k: {
-                "original_total": money_str(v["original_total"]),
-                "settled_total": money_str(v["settled_total"]),
-                "remaining_total": money_str(v["remaining_total"]),
-                "forfeited_total": money_str(v["forfeited_total"]),
-                "written_off_total": money_str(v["written_off_total"]),
+                "original_total": money_str(q2(v["original_total"])),
+                "settled_total": money_str(q2(v["settled_total"])),
+                "remaining_total": money_str(q2(v["remaining_total"])),
+                "forfeited_total": money_str(q2(v["forfeited_total"])),
+                "written_off_total": money_str(q2(v["written_off_total"])),
                 "open_count": v["open_count"],
                 "closed_count": v["closed_count"],
                 "overdue_count": v["overdue_count"],
@@ -234,45 +488,121 @@ def analyze_debts(
         }
         cp_ser = [
             {
-                "counterparty": cp_name,
-                "owed_to_owner": money_str(v["owed_to_owner"]),
-                "owner_owes": money_str(v["owner_owes"]),
-                "held_for_counterparty": money_str(v["held_for_counterparty"]),
+                "counterparty": v["display_name"],
+                "owed_to_owner": money_str(q2(v["owed_to_owner"])),
+                "owner_owes": money_str(q2(v["owner_owes"])),
+                "held_for_counterparty": money_str(q2(v["held_for_counterparty"])),
+                "original_owed_to_owner": money_str(q2(v["original_owed_to_owner"])),
+                "repayments_received": money_str(q2(v["repayments_received"])),
+                "original_owner_owes": money_str(q2(v["original_owner_owes"])),
+                "repayments_paid": money_str(q2(v["repayments_paid"])),
+                "original_held_for_counterparty": money_str(q2(v["original_held_for_counterparty"])),
+                "held_funds_settled": money_str(q2(v["held_funds_settled"])),
+                "forfeited_total": money_str(q2(v["forfeited_total"])),
+                "written_off_total": money_str(q2(v["written_off_total"])),
                 "net_for_owner": money_str(q2(v["owed_to_owner"] - v["owner_owes"] - v["held_for_counterparty"])),
-                "overdue_to_owner": money_str(v["overdue_to_owner"]),
-                "overdue_by_owner": money_str(v["overdue_by_owner"]),
+                "net_is_informational": True,
+                "overdue_to_owner": money_str(q2(v["overdue_to_owner"])),
+                "overdue_by_owner": money_str(q2(v["overdue_by_owner"])),
+                "overdue_held_for_counterparty": money_str(q2(v["overdue_held_for_counterparty"])),
+                "treats_count": v["treats_count"],
+                "treats_total": money_str(q2(v["treats_total"])),
+                "obligation_count": len(v["obligation_ids"]),
                 "obligation_ids": v["obligation_ids"],
             }
-            for cp_name, v in sorted(slot["by_counterparty"].items())
+            for _cp_k, v in sorted(slot["by_counterparty"].items(), key=lambda kv: (kv[0], kv[1]["display_name"]))
         ]
-        due_rank = {"overdue": 0, "due_today": 1, "approaching_due": 2, "scheduled": 3, "due_date_unknown": 4, "closed": 5}
-        obs_sorted = sorted(
-            slot["obligations"],
-            key=lambda o: (due_rank.get(o["due_status"], 9), o["due_date"] or "9999-12-31", o["obligation_id"]),
-        )
+
+        total_matching = slot["total_count"]
+        obs_sorted: List[Dict[str, Any]] = []
+        if max_obligations is None:
+            candidates = slot["ob_candidates"]
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            while candidates:
+                _, e_item, ob_item, st_item, cat_l, dir_l = candidates.pop()
+                obs_sorted.append(_serialize_obligation_item(e_item, ob_item, st_item, ccy, cat_l, dir_l))
+            truncated = False
+        elif max_obligations == 0:
+            truncated = total_matching > 0
+        else:
+            ob_heap = slot["ob_heap"]
+            ob_heap.sort(key=lambda h: h.sort_key, reverse=True)
+            while ob_heap:
+                e_item, ob_item, st_item, cat_l, dir_l = ob_heap.pop().payload
+                obs_sorted.append(_serialize_obligation_item(e_item, ob_item, st_item, ccy, cat_l, dir_l))
+            truncated = total_matching > max_obligations
         overdue_list = [o for o in obs_sorted if o["due_status"] == "overdue"]
         approaching_list = [o for o in obs_sorted if o["due_status"] in ("due_today", "approaching_due")]
+
+        all_uncertainty_disclosures.extend(slot["uncertainty_disclosures"])
+        all_replayed_events.extend(slot["replayed_events_detected"])
 
         currencies_out[ccy] = {
             "currency": ccy,
             "summary": {
-                "owed_to_owner_open": money_str(slot["owed_to_owner_open"]),
-                "owner_owes_open": money_str(slot["owner_owes_open"]),
-                "held_funds_for_others_open": money_str(slot["held_funds_for_others_open"]),
+                "owed_to_owner_open": money_str(owed_open),
+                "owner_owes_open": money_str(owes_open),
+                "held_funds_for_others_open": money_str(held_open),
                 "net_position_for_owner": money_str(net_debt_pos),
-                "overdue_receivables": money_str(slot["overdue_receivables"]),
-                "overdue_payables": money_str(slot["overdue_payables"]),
-                "settled_total": money_str(slot["settled_total"]),
-                "forfeited_total": money_str(slot["forfeited_total"]),
-                "written_off_total": money_str(slot["written_off_total"]),
-                "overdue_count": len(overdue_list),
-                "approaching_or_due_today_count": len(approaching_list),
+                "net_position_is_informational": True,
+                "overdue_receivables": money_str(q2(slot["overdue_receivables"])),
+                "overdue_payables": money_str(q2(slot["overdue_payables"])),
+                "overdue_payables_direct": money_str(q2(slot["overdue_payables_direct"])),
+                "overdue_held_funds": money_str(q2(slot["overdue_held_funds"])),
+                "undated_open_receivables": money_str(q2(slot["undated_open_receivables"])),
+                "undated_open_payables": money_str(q2(slot["undated_open_payables"])),
+                "undated_open_held_funds": money_str(q2(slot["undated_open_held_funds"])),
+                "original_owed_to_owner_total": money_str(q2(slot["original_owed_to_owner_total"])),
+                "original_owner_owes_total": money_str(q2(slot["original_owner_owes_total"])),
+                "original_held_funds_total": money_str(q2(slot["original_held_funds_total"])),
+                "repayments_received_total": money_str(q2(slot["repayments_received_total"])),
+                "repayments_paid_total": money_str(q2(slot["repayments_paid_total"])),
+                "held_funds_settled_total": money_str(q2(slot["held_funds_settled_total"])),
+                "settled_total": money_str(q2(slot["settled_total"])),
+                "forfeited_total": money_str(q2(slot["forfeited_total"])),
+                "written_off_total": money_str(q2(slot["written_off_total"])),
+                "legacy_undated_forfeited_total": money_str(q2(slot["legacy_undated_forfeited_total"])),
+                "legacy_undated_written_off_total": money_str(q2(slot["legacy_undated_written_off_total"])),
+                "treat_total": money_str(q2(slot["treat_total"])),
+                "treat_count": slot["treat_count"],
+                "open_obligation_count": slot["open_count"],
+                "closed_obligation_count": slot["closed_count"],
+                "total_obligation_count": slot["total_count"],
+                "overdue_count": slot["overdue_count"],
+                "due_today_count": slot["due_today_count"],
+                "approaching_due_count": slot["approaching_due_count"],
+                "approaching_or_due_today_count": slot["due_today_count"] + slot["approaching_due_count"],
+                "due_date_unknown_open_count": slot["due_date_unknown_open_count"],
+                "due_date_unverified_historically_count": slot["due_date_unverified_historically_count"],
+                "historical_uncertainty_count": slot["historical_uncertainty_count"],
+                "replayed_events_count": slot["replayed_events_count"],
+            },
+            "drilldown_truncation": {
+                "truncated": truncated,
+                "max_obligations": max_obligations,
+                "displayed_count": len(obs_sorted),
+                "total_matching_count": total_matching,
+                "omitted_count": total_matching - len(obs_sorted),
+                "overdue_displayed_count": len(overdue_list),
+                "overdue_total_count": slot["overdue_count"],
+                "approaching_displayed_count": len(approaching_list),
+                "approaching_total_count": slot["due_today_count"] + slot["approaching_due_count"],
+                "note": (
+                    "Summary, category, and counterparty totals include ALL matching obligations; "
+                    f"displayed obligation drilldowns capped at {max_obligations}."
+                    if truncated
+                    else "All matching obligations included."
+                ),
             },
             "by_category": cat_ser,
             "by_counterparty": cp_ser,
             "overdue_obligations": overdue_list,
             "approaching_obligations": approaching_list,
             "obligations": obs_sorted,
+            "uncertainty_disclosures": slot["uncertainty_disclosures"],
+            "uncertainty_disclosures_truncated": slot["historical_uncertainty_count"] > len(slot["uncertainty_disclosures"]),
+            "replayed_events_detected": slot["replayed_events_detected"],
+            "replayed_events_truncated": slot["replayed_events_count"] > len(slot["replayed_events_detected"]),
         }
 
         charts_out[ccy] = {
@@ -282,20 +612,53 @@ def analyze_debts(
                 "currency": ccy,
                 "labels": ["Owed to Owner", "Owner Owes", "Held Funds (Others)", "Overdue Receivables", "Overdue Payables"],
                 "values": [
-                    money_str(slot["owed_to_owner_open"]),
-                    money_str(slot["owner_owes_open"]),
-                    money_str(slot["held_funds_for_others_open"]),
-                    money_str(slot["overdue_receivables"]),
-                    money_str(slot["overdue_payables"]),
+                    money_str(owed_open),
+                    money_str(owes_open),
+                    money_str(held_open),
+                    money_str(q2(slot["overdue_receivables"])),
+                    money_str(q2(slot["overdue_payables"])),
                 ],
             }
         }
 
+    total_unc_count = sum(c["summary"]["historical_uncertainty_count"] for c in currencies_out.values())
+    total_rep_count = sum(c["summary"]["replayed_events_count"] for c in currencies_out.values())
+    top_unc = all_uncertainty_disclosures[:_MAX_DISCLOSURE_ITEMS]
+    top_rep = all_replayed_events[:_MAX_DISCLOSURE_ITEMS]
+    if total_unc_count > len(top_unc):
+        top_warnings.append(
+            f"Uncertainty disclosures list capped at {len(top_unc)} of {total_unc_count} affected obligations."
+        )
+    if total_rep_count > len(top_rep):
+        top_warnings.append(
+            f"Replayed-event disclosures list capped at {len(top_rep)} of {total_rep_count} detected events."
+        )
+
     return {
         "feature": "debt_intelligence",
-        "as_of_date": as_of.isoformat(),
+        "as_of_date": eff_as_of.isoformat(),
+        "requested_as_of_date": req_as_of.isoformat(),
+        "as_of_date_clamped": as_of_clamped,
         "approaching_window_days": approaching_days,
-        "overdue_rule": "Only obligations with an explicit verified due_date < as_of_date are marked overdue; unknown due dates are never overdue.",
+        "filters": {
+            "currency": ccy_filter,
+            "counterparty": cp_display_filter,
+            "include_closed": include_closed,
+            "max_obligations": max_obligations,
+        },
+        "overdue_rule": (
+            "Only obligations with an explicit verified due_date < as_of_date are marked overdue; "
+            "unknown or historically unverified due dates are never marked overdue."
+        ),
+        "net_position_disclaimer": (
+            "Net position is informational only; gross balances, directions, held third-party funds, "
+            "and individual obligations remain intact."
+        ),
+        "warnings": top_warnings,
+        "uncertainty_disclosures": top_unc,
+        "uncertainty_disclosures_total": total_unc_count,
+        "replayed_events_detected": top_rep,
+        "replayed_events_total": total_rep_count,
         "currencies": currencies_out,
         "charts": charts_out,
     }

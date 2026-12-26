@@ -58,6 +58,7 @@ from .dataset import (
     TxEntry,
     classify_tx_spending,
     evaluate_obligation_as_of,
+    evaluate_obligation_state_as_of,
     infer_income_cycles,
     median_decimal,
     normalize_key,
@@ -699,6 +700,7 @@ def _scan_currency_state(
     effective_as_of: date,
     recurring_tx_ids: set[str],
     entry_effect_fn,
+    cross_ccy_obs: Sequence[Tuple[date, Any]] = (),
 ) -> Dict[str, Any]:
     """Single O(N) pass collecting income, spending, outlier counters, balances, and read-only obligations."""
     from .spending import _allocate_item_amounts
@@ -736,6 +738,62 @@ def _scan_currency_state(
     undated_items: List[Dict[str, Any]] = []
     ob_limitations: List[str] = []
 
+    def _accumulate_ob(dt: date, ob: Any) -> None:
+        nonlocal ob_due_unpaid, ob_paid_cyc, ob_future, ob_undated
+        nonlocal ob_owed_shared, ob_owed_loans, ob_owed_dep
+        nonlocal ob_held_adv, ob_held_dep, ob_held_pre
+        ob_state = evaluate_obligation_state_as_of(
+            ob, effective_as_of, dataset.as_of_date, snapshot_as_of=dataset.canonical_snapshot_date
+        )
+        rem, st, has_lim = ob_state.remaining_amount, ob_state.status, ob_state.has_historical_adjustment_uncertainty
+        if has_lim:
+            ob_limitations.append(
+                f"Obligation {ob.obligation_id} ({ob.counterparty}, {ccy}) has legacy undated write-off/forfeiture "
+                f"amounts; point-in-time state as of {effective_as_of.isoformat()} reflects dated events only."
+            )
+        otype = ob.obligation_type
+        if otype in HELD_FUNDS_OBLIGATION_TYPES and dt < cycle_start:
+            _, pre_rem, pre_st, _ = evaluate_obligation_as_of(
+                ob, pre_cycle_cutoff, dataset.as_of_date, snapshot_as_of=dataset.canonical_snapshot_date
+            )
+            if pre_st not in CLOSED_OBLIGATION_STATUSES and pre_rem > D_ZERO:
+                ob_held_pre += pre_rem
+        if otype in PAYABLE_OBLIGATION_TYPES and otype not in HELD_FUNDS_OBLIGATION_TYPES and ob_state.settlements:
+            for sp in ob_state.settlements:
+                sd = _parse_iso_opt(sp.local_date)
+                if sd is not None and cycle_start <= sd <= effective_as_of:
+                    ob_paid_cyc += sp.amount
+        if st in CLOSED_OBLIGATION_STATUSES or rem <= D_ZERO:
+            return
+        if otype in HELD_FUNDS_OBLIGATION_TYPES:
+            if otype == "advance_held":
+                ob_held_adv += rem
+            else:
+                ob_held_dep += rem
+        elif otype in PAYABLE_OBLIGATION_TYPES:
+            # Preserve legacy due_date fallback when due_date_history is absent for Feature 5 compatibility;
+            # Feature 9 strictly requires verified agreement dates before asserting historical overdue status.
+            due_d = _parse_iso_opt(ob_state.effective_due_date if ob.due_date_history else ob.due_date)
+            if due_d is None:
+                ob_undated += rem
+                undated_items.append({"obligation_id": ob.obligation_id, "obligation_type": otype, "counterparty": ob.counterparty, "remaining_amount": money_str(rem), "due_date": None, "due_status": "due_date_unknown"})
+            elif due_d <= cycle_end:
+                ob_due_unpaid += rem
+                due_items.append({"obligation_id": ob.obligation_id, "obligation_type": otype, "counterparty": ob.counterparty, "remaining_amount": money_str(rem), "due_date": due_d.isoformat(), "due_status": "overdue" if due_d < effective_as_of else ("due_today" if due_d == effective_as_of else "due_in_cycle")})
+            else:
+                ob_future += rem
+        elif otype in RECEIVABLE_OBLIGATION_TYPES:
+            if otype == "deposit_recoverable":
+                ob_owed_dep += rem
+            elif otype == "loan_receivable":
+                ob_owed_loans += rem
+            else:
+                ob_owed_shared += rem
+
+    for ob_dt, ob in cross_ccy_obs:
+        if ob_dt <= effective_as_of:
+            _accumulate_ob(ob_dt, ob)
+
     for e in ccy_entries_as_of:
         tx = e.tx
         dt = tx.local_date
@@ -751,47 +809,7 @@ def _scan_currency_state(
             for ob in tx.obligations:
                 if ob.currency.upper() != ccy:
                     continue
-                _, rem, st, has_lim = evaluate_obligation_as_of(ob, effective_as_of, dataset.as_of_date)
-                if has_lim:
-                    ob_limitations.append(
-                        f"Obligation {ob.obligation_id} ({ob.counterparty}, {ccy}) has undated write-off/forfeiture "
-                        f"amounts; point-in-time state as of {effective_as_of.isoformat()} reflects dated settlements "
-                        "only (dated write-off tracking belongs to Feature 9)."
-                    )
-                otype = ob.obligation_type
-                if otype in HELD_FUNDS_OBLIGATION_TYPES and dt < cycle_start:
-                    _, pre_rem, pre_st, _ = evaluate_obligation_as_of(ob, pre_cycle_cutoff, dataset.as_of_date)
-                    if pre_st not in CLOSED_OBLIGATION_STATUSES and pre_rem > D_ZERO:
-                        ob_held_pre += pre_rem
-                if otype in PAYABLE_OBLIGATION_TYPES and otype not in HELD_FUNDS_OBLIGATION_TYPES and ob.settlements:
-                    for sp in ob.settlements:
-                        sd = _parse_iso_opt(sp.local_date)
-                        if sd is not None and cycle_start <= sd <= effective_as_of:
-                            ob_paid_cyc += sp.amount
-                if st in CLOSED_OBLIGATION_STATUSES or rem <= D_ZERO:
-                    continue
-                if otype in HELD_FUNDS_OBLIGATION_TYPES:
-                    if otype == "advance_held":
-                        ob_held_adv += rem
-                    else:
-                        ob_held_dep += rem
-                elif otype in PAYABLE_OBLIGATION_TYPES:
-                    due_d = _parse_iso_opt(ob.due_date)
-                    if due_d is None:
-                        ob_undated += rem
-                        undated_items.append({"obligation_id": ob.obligation_id, "obligation_type": otype, "counterparty": ob.counterparty, "remaining_amount": money_str(rem), "due_date": None, "due_status": "due_date_unknown"})
-                    elif due_d <= cycle_end:
-                        ob_due_unpaid += rem
-                        due_items.append({"obligation_id": ob.obligation_id, "obligation_type": otype, "counterparty": ob.counterparty, "remaining_amount": money_str(rem), "due_date": due_d.isoformat(), "due_status": "overdue" if due_d < effective_as_of else ("due_today" if due_d == effective_as_of else "due_in_cycle")})
-                    else:
-                        ob_future += rem
-                elif otype in RECEIVABLE_OBLIGATION_TYPES:
-                    if otype == "deposit_recoverable":
-                        ob_owed_dep += rem
-                    elif otype == "loan_receivable":
-                        ob_owed_loans += rem
-                    else:
-                        ob_owed_shared += rem
+                _accumulate_ob(dt, ob)
 
         cyc = tx.income_cycle.strip()
         tt = tx.transaction_type
@@ -1583,6 +1601,17 @@ def recommend_budgets(
     for e in entries:
         by_ccy[e.tx.currency.upper()].append(e)
 
+    # Collect cross-currency obligations denominated in a currency different from their parent tx
+    cross_ccy_obs_by_ccy: Dict[str, List[Tuple[date, Any]]] = defaultdict(list)
+    for e in work_ds.canonical_entries:
+        if not e.tx.obligations:
+            continue
+        p_ccy = e.tx.currency.upper()
+        for ob in e.tx.obligations:
+            o_ccy = ob.currency.upper()
+            if o_ccy != p_ccy:
+                cross_ccy_obs_by_ccy[o_ccy].append((e.tx.local_date, ob))
+
     currencies_out: Dict[str, Any] = {}
     charts_out: Dict[str, Any] = {}
     matched_any = False
@@ -1627,6 +1656,7 @@ def recommend_budgets(
             active_name=cyc_ctx["active_name"], prior_full_set={c["income_cycle"] for c in cyc_ctx["prior_full"]},
             cycle_start=date_ctx.cycle_start_date, cycle_end=date_ctx.forecast_end_date,
             effective_as_of=eff_as_of, recurring_tx_ids=commit_info["recurring_tx_ids"], entry_effect_fn=_eff_fn,
+            cross_ccy_obs=cross_ccy_obs_by_ccy.get(ccy, ()),
         )
         active_country = (
             country.strip() if country
@@ -1876,18 +1906,22 @@ def _scan_forecast_history(
                     by_ccy[ob_ccy] = oslot
                 if ob.obligation_type in HELD_FUNDS_OBLIGATION_TYPES:
                     oslot["held_obs"].append((tx.local_date, ob))
-                _, rem, st, has_lim = evaluate_obligation_as_of(ob, effective_as_of, dataset_as_of)
+                ob_state = evaluate_obligation_state_as_of(
+                    ob, effective_as_of, dataset_as_of, snapshot_as_of=work_ds.canonical_snapshot_date
+                )
+                rem, st, has_lim = ob_state.remaining_amount, ob_state.status, ob_state.has_historical_adjustment_uncertainty
                 if has_lim:
                     oslot["ob_limitations"].append(
-                        f"Obligation {ob.obligation_id} ({ob.counterparty}, {ob_ccy}) has undated write-off/forfeiture "
-                        f"amounts; point-in-time state as of {effective_as_of.isoformat()} reflects dated settlements only "
-                        "(dated write-off tracking remains deferred to Feature 9)."
+                        f"Obligation {ob.obligation_id} ({ob.counterparty}, {ob_ccy}) has legacy undated write-off/forfeiture "
+                        f"amounts; point-in-time state as of {effective_as_of.isoformat()} reflects dated events only."
                     )
                 if st in CLOSED_OBLIGATION_STATUSES or rem <= D_ZERO:
                     oslot["closed_ob_ids"].add(ob.obligation_id)
                     continue
                 oslot["open_ob_ids"].add(ob.obligation_id)
-                due_d = _parse_iso_opt(ob.due_date)
+                # Preserve legacy due_date fallback when due_date_history is absent for Feature 8 compatibility;
+                # Feature 9 strictly requires verified agreement dates before asserting historical overdue status.
+                due_d = _parse_iso_opt(ob_state.effective_due_date if ob.due_date_history else ob.due_date)
                 ob_rec = {"obligation_id": ob.obligation_id, "obligation_type": ob.obligation_type, "counterparty": ob.counterparty, "remaining_amount": rem, "due_date": due_d, "status": st}
                 if ob.obligation_type in HELD_FUNDS_OBLIGATION_TYPES:
                     oslot["held_advances" if ob.obligation_type == "advance_held" else "received_deposits"] += rem
@@ -3120,7 +3154,7 @@ def _run_financial_position_backtest(
                 raw_b = work_ds.account_balances.get(aid)
                 if raw_b is not None and (open_d is None or open_d <= c_end):
                     cash_sum += raw_b
-        h_sum = sum((rem for ob in active_held for _, rem, st, _ in [evaluate_obligation_as_of(ob, c_end, dataset_as_of)] if st not in CLOSED_OBLIGATION_STATUSES and rem > D_ZERO), D_ZERO)
+        h_sum = sum((rem for ob in active_held for _, rem, st, _ in [evaluate_obligation_as_of(ob, c_end, dataset_as_of, snapshot_as_of=work_ds.canonical_snapshot_date)] if st not in CLOSED_OBLIGATION_STATUSES and rem > D_ZERO), D_ZERO)
         cyc_end_sp[cname] = q2(cash_sum - h_sum)
 
     comparisons, abs_errs = [], []

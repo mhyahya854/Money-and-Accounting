@@ -104,6 +104,7 @@ from accounting_core.json_records import serialize_transaction  # noqa: E402
 from accounting_core.locking import ExecutionLock  # noqa: E402
 from accounting_core.models import (  # noqa: E402
     AccountRecord,
+    DueDateAmendmentRecord,
     EvidenceItem,
     ObligationRecord,
     TransactionItem,
@@ -798,15 +799,51 @@ def build_transaction_from_payload(
     obligations: List[ObligationRecord] = []
     for idx, ob_raw in enumerate(payload.get("obligations") or [], start=1):
         ob_id = str(ob_raw.get("obligation_id") or f"OB-{tx_id}-{idx:02d}")
+        ob_type = str(ob_raw["obligation_type"])
+        ob_due = str(ob_raw.get("due_date") or "").strip() or None
+        raw_dh = ob_raw.get("due_date_history")
+        if ob_type == "treat":
+            if ob_due is not None or raw_dh:
+                raise ValueError(
+                    f"Treat obligation {ob_id} cannot specify a due_date or due_date_history; "
+                    "treats create no repayable balance."
+                )
+            ob_dh = []
+        elif raw_dh:
+            ob_dh = [DueDateAmendmentRecord.from_dict(d) for d in raw_dh]
+            prev_eff: Optional[str] = None
+            for dh_rec in ob_dh:
+                if dh_rec.effective_date is not None:
+                    if dh_rec.effective_date < local_dt.isoformat():
+                        raise ValueError(
+                            f"Obligation {ob_id} due_date_history effective_date ({dh_rec.effective_date}) "
+                            f"cannot precede transaction date ({local_dt.isoformat()})."
+                        )
+                    if prev_eff is not None and dh_rec.effective_date < prev_eff:
+                        raise ValueError(
+                            f"Obligation {ob_id} due_date_history effective_date ({dh_rec.effective_date}) "
+                            f"must be non-decreasing (precedes {prev_eff})."
+                        )
+                    prev_eff = dh_rec.effective_date
+            if ob_dh[-1].due_date != ob_due:
+                raise ValueError(
+                    f"Obligation {ob_id} due_date ({ob_due!r}) conflicts with latest "
+                    f"due_date_history entry ({ob_dh[-1].due_date!r})."
+                )
+        elif ob_due:
+            ob_dh = [DueDateAmendmentRecord(effective_date=local_dt.isoformat(), due_date=ob_due)]
+        else:
+            ob_dh = []
         ob = ObligationRecord(
             obligation_id=ob_id,
-            obligation_type=str(ob_raw["obligation_type"]),
+            obligation_type=ob_type,
             counterparty=str(ob_raw["counterparty"]),
             currency=str(ob_raw.get("currency") or currency).upper(),
             original_amount=quantize_money(ob_raw["original_amount"]),
             status=str(ob_raw.get("status") or "UNRESOLVED"),
             summary_text=str(ob_raw.get("summary_text") or ""),
-            due_date=ob_raw.get("due_date") or None,
+            due_date=ob_due,
+            due_date_history=ob_dh,
         )
         ob.refresh_status()
         obligations.append(ob)
@@ -3797,7 +3834,18 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 ),
             }
         if feat == "debts":
-            return {"ok": True, **analyze_debts(ds, currency=args.currency, as_of_date=as_of_d)}
+            return {
+                "ok": True,
+                **analyze_debts(
+                    ds,
+                    currency=args.currency,
+                    counterparty=args.counterparty,
+                    as_of_date=as_of_d,
+                    approaching_days=args.approaching_days,
+                    include_closed=not bool(args.open_only),
+                    max_obligations=args.max_obligations,
+                ),
+            }
         if feat == "savings-goals":
             inf_r = analyze_personal_inflation(ds, country=args.country, currency=args.currency, as_of_date=as_of_d)
             return {"ok": True, **analyze_savings_goals(ds, inflation_report=inf_r, currency=args.currency)}
@@ -3820,6 +3868,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             obligation_id=args.obligation_id,
             due_date=args.due_date,
             approved=bool(args.approve),
+            effective_date=args.effective_date,
         )
         return {"ok": True, **res}
 
@@ -3938,6 +3987,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--export-dir", default=None, help="Optional project-relative directory to export JSON/HTML/XLSX intelligence reports.")
     p.add_argument("--obligation-id", default=None, help="Obligation ID (e.g., OB-05-01) for due-date updates.")
     p.add_argument("--due-date", default=None, help="Explicitly agreed ISO YYYY-MM-DD due date (omit to clear).")
+    p.add_argument("--effective-date", default=None, help="Optional ISO YYYY-MM-DD effective date of a due-date amendment.")
+    p.add_argument("--counterparty", default=None, help="Optional counterparty filter for Debt Intelligence.")
+    p.add_argument("--approaching-days", type=int, default=7, help="Approaching due-date window in days for Debt Intelligence (default: 7).")
+    p.add_argument("--open-only", action="store_true", help="Exclude closed obligations in Debt Intelligence.")
+    p.add_argument("--max-obligations", type=int, default=None, help="Optional cap on displayed obligation drilldowns in Debt Intelligence (full summaries preserved).")
     p.add_argument(
         "--external-backup-root",
         default=None,

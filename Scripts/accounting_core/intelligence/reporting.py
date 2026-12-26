@@ -102,7 +102,7 @@ def generate_full_intelligence_report(
         subscription_report=subs_for_currency_models,
         max_detail_items=max_drilldown_refs,
     )
-    debts = analyze_debts(dataset, currency=currency)
+    debts = analyze_debts(dataset, currency=currency, max_obligations=max_drilldown_refs)
     budgets = recommend_budgets(
         dataset,
         subscription_report=subs_for_currency_models,
@@ -1156,19 +1156,8 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
     # 8. Financial Forecasting & Runway
     sections.append(_render_financial_forecast_html_section(feats["8_financial_forecasting"]))
 
-    # 9. Debt Intelligence
-    db = feats["9_debt_intelligence"]
-    db_html = ["<h2>9. Debt Intelligence <span class='badge actual'>OBLIGATIONS</span></h2>"]
-    for ccy, cdata in sorted((db.get("currencies") or {}).items()):
-        s = cdata["summary"]
-        db_html.append(
-            f"<h3>{html.escape(ccy)} — Owed to Owner: {s['owed_to_owner_open']} | Owner Owes: {s['owner_owes_open']} | "
-            f"Held for Others: {s['held_funds_for_others_open']} | Overdue Count: {s['overdue_count']}</h3>"
-        )
-        ch = ((db.get("charts") or {}).get(ccy) or {}).get("debt_position_summary") or {}
-        if ch.get("labels"):
-            db_html.append(render_svg_bar_chart(ch["title"], ch["labels"], ch["values"], currency=ccy, bar_color="palette"))
-    sections.append("\n".join(db_html))
+    # 9. Debt Intelligence & Settlement History
+    sections.append(_render_debt_html_section(feats["9_debt_intelligence"]))
 
     # 10. Savings Goals
     sg = feats["10_savings_goals"]
@@ -1603,6 +1592,367 @@ def _write_financial_forecast_excel_sheet(ws_ff, ff: Dict[str, Any]) -> None:
         set_text_cell(ws_ff, r, 1, f"Consolidated Total ({cons.get('target_currency', '')})").font = _BOLD_FONT
         ws_ff.cell(r, 7, _num_or_none(cons.get("consolidated_starting_unallocated")))
         ws_ff.cell(r, 8, _num_or_none(cons.get("consolidated_expected_ending_unallocated")))
+
+
+def _clip_excel_text(text: str, max_len: int = 32_000) -> str:
+    if len(text) <= max_len:
+        return text
+    suffix = " … [truncated]"
+    return text[: max_len - len(suffix)] + suffix
+
+
+def _format_debt_event_links(ob: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    for s in ob.get("repayment_history") or ():
+        parts.append(f"Tx {s.get('settlement_tx_id', '?')} ({s.get('local_date', '?')}: {s.get('amount', '0.00')})")
+    for a in ob.get("adjustment_history") or ():
+        tag = "FORFEITED" if a.get("event_type") == "forfeiture" else "WRITTEN OFF"
+        parts.append(f"[{tag}] Tx {a.get('settlement_tx_id', '?')} ({a.get('local_date', '?')}: {a.get('amount', '0.00')})")
+    return "; ".join(parts) if parts else "None"
+
+
+def _render_debt_html_section(db: Dict[str, Any]) -> str:
+    """Render Feature 9 (Debt Intelligence & Settlement History) HTML + SVG with JSON/Excel parity."""
+    max_html_obs = 200
+    parts = [
+        "<h2>9. Debt Intelligence &amp; Settlement History <span class='badge actual'>OBLIGATIONS</span></h2>",
+        f"<p><em>{html.escape(str(db.get('overdue_rule') or ''))}</em></p>",
+    ]
+    if db.get("net_position_disclaimer"):
+        parts.append(f"<p><em>{html.escape(str(db['net_position_disclaimer']))}</em></p>")
+    if db.get("warnings"):
+        parts.append("<ul>" + "".join(f"<li>{html.escape(str(w))}</li>" for w in db["warnings"]) + "</ul>")
+
+    currencies = db.get("currencies") or {}
+    if not currencies:
+        parts.append("<p>No obligations recorded on or before the report as-of date.</p>")
+        return "\n".join(parts)
+
+    for ccy, cdata in sorted(currencies.items()):
+        s = cdata["summary"]
+        trunc = cdata.get("drilldown_truncation") or {}
+        parts.append(
+            f"<h3>{html.escape(ccy)} — Owed to Owner: {html.escape(str(s['owed_to_owner_open']))} | "
+            f"Owner Owes: {html.escape(str(s['owner_owes_open']))} | "
+            f"Held for Others: {html.escape(str(s['held_funds_for_others_open']))} | "
+            f"Overdue Count: {s['overdue_count']}</h3>"
+        )
+        parts.append(
+            "<table><tr><th>Metric</th><th>Amount / Count</th><th>Notes</th></tr>"
+            f"<tr><td>Owed to Owner (Open Gross)</td><td>{html.escape(str(s['owed_to_owner_open']))} {html.escape(ccy)}</td>"
+            f"<td>Overdue: {html.escape(str(s['overdue_receivables']))} | Undated: {html.escape(str(s.get('undated_open_receivables', '0.00')))}</td></tr>"
+            f"<tr><td>Owner Owes (Open Gross)</td><td>{html.escape(str(s['owner_owes_open']))} {html.escape(ccy)}</td>"
+            f"<td>Overdue Direct: {html.escape(str(s.get('overdue_payables_direct', s['overdue_payables'])))} | Undated: {html.escape(str(s.get('undated_open_payables', '0.00')))}</td></tr>"
+            f"<tr><td>Held Funds for Others (Open Gross)</td><td>{html.escape(str(s['held_funds_for_others_open']))} {html.escape(ccy)}</td>"
+            f"<td>Not spendable cash | Overdue Held: {html.escape(str(s.get('overdue_held_funds', '0.00')))}</td></tr>"
+            f"<tr><td>Net Position (Informational Only)</td><td>{html.escape(str(s['net_position_for_owner']))} {html.escape(ccy)}</td>"
+            "<td>Gross balances &amp; individual obligations remain intact</td></tr>"
+            f"<tr><td>Settled / Forfeited / Written Off</td><td>{html.escape(str(s['settled_total']))} / {html.escape(str(s['forfeited_total']))} / {html.escape(str(s['written_off_total']))} {html.escape(ccy)}</td>"
+            f"<td>Repayments Received: {html.escape(str(s.get('repayments_received_total', '0.00')))} | Paid: {html.escape(str(s.get('repayments_paid_total', '0.00')))} | Held Settled: {html.escape(str(s.get('held_funds_settled_total', '0.00')))}</td></tr>"
+            f"<tr><td>Counts (Open / Closed / Overdue / Due Today+Approaching / Undated)</td>"
+            f"<td>{s.get('open_obligation_count', 0)} / {s.get('closed_obligation_count', 0)} / {s['overdue_count']} / {s['approaching_or_due_today_count']} / {s.get('due_date_unknown_open_count', 0) + s.get('due_date_unverified_historically_count', 0)}</td>"
+            f"<td>Treats (No Repayment): {s.get('treat_count', 0)} ({html.escape(str(s.get('treat_total', '0.00')))} {html.escape(ccy)})</td></tr>"
+            "</table>"
+        )
+        ch = ((db.get("charts") or {}).get(ccy) or {}).get("debt_position_summary") or {}
+        if ch.get("labels"):
+            parts.append(render_svg_bar_chart(ch["title"], ch["labels"], ch["values"], currency=ccy, bar_color="palette"))
+
+        by_cat = cdata.get("by_category") or {}
+        if by_cat:
+            rows = [
+                f"<tr><td>{html.escape(cat)}</td><td>{html.escape(str(v['original_total']))}</td>"
+                f"<td>{html.escape(str(v['settled_total']))}</td><td>{html.escape(str(v['forfeited_total']))}</td>"
+                f"<td>{html.escape(str(v['written_off_total']))}</td><td>{html.escape(str(v['remaining_total']))}</td>"
+                f"<td>{v['open_count']} / {v['closed_count']} / {v['overdue_count']}</td></tr>"
+                for cat, v in sorted(by_cat.items())
+            ]
+            parts.append(
+                f"<h4>By Obligation Category ({html.escape(ccy)})</h4>"
+                "<table><tr><th>Category</th><th>Original</th><th>Settled</th><th>Forfeited</th><th>Written Off</th>"
+                "<th>Remaining</th><th>Open / Closed / Overdue</th></tr>" + "".join(rows) + "</table>"
+            )
+
+        by_cp = cdata.get("by_counterparty") or []
+        if by_cp:
+            rows = [
+                f"<tr><td>{html.escape(str(cp['counterparty']))}</td>"
+                f"<td>{html.escape(str(cp['owed_to_owner']))}</td><td>{html.escape(str(cp['owner_owes']))}</td>"
+                f"<td>{html.escape(str(cp['held_for_counterparty']))}</td>"
+                f"<td>{html.escape(str(cp.get('repayments_received', '0.00')))} / {html.escape(str(cp.get('repayments_paid', '0.00')))}</td>"
+                f"<td>{html.escape(str(cp['net_for_owner']))}</td>"
+                f"<td>{html.escape(str(cp['overdue_to_owner']))} / {html.escape(str(cp['overdue_by_owner']))}</td></tr>"
+                for cp in by_cp
+            ]
+            parts.append(
+                f"<h4>By Counterparty — Gross Positions &amp; Informational Net ({html.escape(ccy)})</h4>"
+                "<table><tr><th>Counterparty</th><th>Owed to Owner</th><th>Owner Owes</th><th>Held for Counterparty</th>"
+                "<th>Repayments Recv / Paid</th><th>Net (Info Only)</th><th>Overdue Recv / Pay</th></tr>"
+                + "".join(rows) + "</table>"
+            )
+
+        obs_list = cdata.get("obligations") or []
+        shown_obs = obs_list[:max_html_obs]
+        total_matching = int(trunc.get("total_matching_count", len(obs_list)))
+        if shown_obs:
+            rows = []
+            for ob in shown_obs:
+                otx = ob.get("original_transaction") or {}
+                orig_ref = f"Tx {otx.get('transaction_id', '?')} ({otx.get('local_date', '?')}, {otx.get('account_display', '?')})"
+                if ob.get("due_date"):
+                    due_disp = ob["due_date"]
+                elif ob.get("due_status") == "closed":
+                    due_disp = "—"
+                elif ob.get("due_status") == "due_date_unverified_historically":
+                    due_disp = "Unverified"
+                else:
+                    due_disp = "Unknown"
+                hist_txt = _format_debt_event_links(ob)
+                unc_txt = "; ".join(ob.get("uncertainty_notes") or ()) or ""
+                rows.append(
+                    f"<tr><td>{html.escape(str(ob['obligation_id']))}</td>"
+                    f"<td>{html.escape(str(ob['debt_category']))}</td>"
+                    f"<td>{html.escape(str(ob['counterparty']))}</td>"
+                    f"<td>{html.escape(str(ob['original_amount']))}</td>"
+                    f"<td>{html.escape(str(ob['settled_amount']))}</td>"
+                    f"<td>{html.escape(str(ob['forfeited_amount']))} / {html.escape(str(ob['written_off_amount']))}</td>"
+                    f"<td>{html.escape(str(ob['remaining_amount']))}</td>"
+                    f"<td>{html.escape(str(ob['status']))}</td>"
+                    f"<td>{html.escape(str(due_disp))} ({html.escape(str(ob['due_status']))})</td>"
+                    f"<td>{html.escape(orig_ref)}</td>"
+                    f"<td>{html.escape(hist_txt)}</td>"
+                    f"<td>{html.escape(unc_txt)}</td></tr>"
+                )
+            parts.append(
+                f"<h4>Obligations &amp; Linked Settlement History ({html.escape(ccy)})</h4>"
+                "<table><tr><th>ID</th><th>Category</th><th>Counterparty</th><th>Original</th><th>Settled</th>"
+                "<th>Forf / W-Off</th><th>Remaining</th><th>Status</th><th>Due Date</th><th>Originating Tx</th>"
+                "<th>Linked Events</th><th>Uncertainty</th></tr>" + "".join(rows) + "</table>"
+            )
+        if len(shown_obs) < total_matching:
+            parts.append(
+                f"<p><em>Drilldown truncated: showing {len(shown_obs)} of {total_matching} matching {html.escape(ccy)} "
+                "obligations (summary, category, and counterparty totals above reflect all obligations).</em></p>"
+            )
+
+        unc_list = cdata.get("uncertainty_disclosures") or []
+        rep_list = cdata.get("replayed_events_detected") or []
+        if unc_list or rep_list:
+            shown_unc = unc_list[:30]
+            shown_rep = rep_list[:30]
+            items: List[str] = []
+            for u in shown_unc:
+                items.append(
+                    f"<li><strong>{html.escape(str(u['obligation_id']))} ({html.escape(str(u['counterparty']))}):</strong> "
+                    f"{html.escape(' '.join(u.get('notes') or ()))}</li>"
+                )
+            for rv in shown_rep:
+                items.append(
+                    f"<li><strong>Replayed Event ({html.escape(str(rv['obligation_id']))}):</strong> "
+                    f"{html.escape(str(rv.get('reason', '')))}</li>"
+                )
+            parts.append(f"<h4>Uncertainty &amp; Integrity Disclosures ({html.escape(ccy)})</h4><ul>{''.join(items)}</ul>")
+            tot_unc = max(int(s.get("historical_uncertainty_count", 0)), len(unc_list))
+            tot_rep = max(int(s.get("replayed_events_count", 0)), len(rep_list))
+            if len(shown_unc) < tot_unc or len(shown_rep) < tot_rep:
+                parts.append(
+                    f"<p><em>Disclosures truncated: showing {len(shown_unc)} of {tot_unc} uncertainty disclosures "
+                    f"and {len(shown_rep)} of {tot_rep} replayed-event disclosures.</em></p>"
+                )
+
+    return "\n".join(parts)
+
+
+def _write_debt_excel_sheet(ws_db, db: Dict[str, Any]) -> None:
+    """Populate derived Excel sheet `9 Debt Intelligence` with exact JSON/HTML parity & native BarChart."""
+    max_excel_obs = 2_000
+    r = 1
+    set_text_cell(ws_db, r, 1, f"Debt Intelligence & Settlement History (As-of {db.get('as_of_date', '')})").font = _TITLE_FONT
+    r += 1
+    set_text_cell(ws_db, r, 1, str(db.get("overdue_rule") or ""))
+    r += 1
+    if db.get("net_position_disclaimer"):
+        set_text_cell(ws_db, r, 1, str(db["net_position_disclaimer"]))
+        r += 1
+    for w in db.get("warnings") or ():
+        set_text_cell(ws_db, r, 1, f"Warning: {w}")
+        r += 1
+    r += 1
+
+    currencies = db.get("currencies") or {}
+    if not currencies:
+        set_text_cell(ws_db, r, 1, "No obligations recorded on or before the report as-of date.")
+        return
+
+    for ccy, cdata in sorted(currencies.items()):
+        s = cdata["summary"]
+        trunc = cdata.get("drilldown_truncation") or {}
+        ch = ((db.get("charts") or {}).get(ccy) or {}).get("debt_position_summary") or {}
+
+        # 1. Summary position + BarChart
+        set_text_cell(ws_db, r, 1, f"Debt & Obligation Position ({ccy})").font = _BOLD_FONT
+        r += 1
+        _write_table_header(ws_db, r, ["Metric", "Amount", "Notes"])
+        hdr_r = r
+        r += 1
+        start_r = r
+        for lbl, val in zip(ch.get("labels", []), ch.get("values", [])):
+            set_text_cell(ws_db, r, 1, lbl)
+            ws_db.cell(r, 2, _num_or_none(val))
+            r += 1
+        end_r = r - 1
+        if end_r >= start_r:
+            bc = BarChart()
+            bc.title = f"Debt Summary ({ccy})"
+            bc.add_data(Reference(ws_db, min_col=2, min_row=hdr_r, max_row=end_r), titles_from_data=True)
+            bc.set_categories(Reference(ws_db, min_col=1, min_row=start_r, max_row=end_r))
+            ws_db.add_chart(bc, f"E{hdr_r}")
+
+        undated_cnt = int(s.get("due_date_unknown_open_count", 0)) + int(s.get("due_date_unverified_historically_count", 0))
+        extra_metrics = [
+            ("Net Position (Informational Only)", s["net_position_for_owner"], "Gross balances & obligations preserved"),
+            ("Overdue Payables (Direct)", s.get("overdue_payables_direct", s["overdue_payables"]), ""),
+            ("Overdue Held Funds", s.get("overdue_held_funds", "0.00"), ""),
+            ("Undated Open Receivables", s.get("undated_open_receivables", "0.00"), "Never marked overdue"),
+            ("Undated Open Payables", s.get("undated_open_payables", "0.00"), "Never marked overdue"),
+            ("Undated Open Held Funds", s.get("undated_open_held_funds", "0.00"), "Never marked overdue"),
+            (
+                "Settled Total",
+                s["settled_total"],
+                f"Recv: {s.get('repayments_received_total', '0.00')} | Paid: {s.get('repayments_paid_total', '0.00')} | Held Settled: {s.get('held_funds_settled_total', '0.00')}",
+            ),
+            ("Forfeited Total", s["forfeited_total"], f"Legacy undated: {s.get('legacy_undated_forfeited_total', '0.00')}"),
+            ("Written Off Total", s["written_off_total"], f"Legacy undated: {s.get('legacy_undated_written_off_total', '0.00')}"),
+            ("Treats Total (No Repayment)", s.get("treat_total", "0.00"), f"Count: {s.get('treat_count', 0)}"),
+        ]
+        for lbl, val, note in extra_metrics:
+            set_text_cell(ws_db, r, 1, lbl)
+            ws_db.cell(r, 2, _num_or_none(val))
+            if note:
+                set_text_cell(ws_db, r, 3, note)
+            r += 1
+        set_text_cell(ws_db, r, 1, "Obligation Counts (Open / Closed / Overdue / Approaching / Undated)")
+        set_text_cell(
+            ws_db,
+            r,
+            2,
+            f"{s.get('open_obligation_count', 0)} / {s.get('closed_obligation_count', 0)} / {s['overdue_count']} / {s['approaching_or_due_today_count']} / {undated_cnt}",
+        )
+        r += 2
+
+        # 2. Category Breakdown
+        by_cat = cdata.get("by_category") or {}
+        if by_cat:
+            set_text_cell(ws_db, r, 1, f"By Obligation Category ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(ws_db, r, ["Category", "Original", "Settled", "Forfeited", "Written Off", "Remaining", "Open", "Closed", "Overdue"])
+            r += 1
+            for cat, v in sorted(by_cat.items()):
+                set_text_cell(ws_db, r, 1, cat)
+                ws_db.cell(r, 2, _num_or_none(v["original_total"]))
+                ws_db.cell(r, 3, _num_or_none(v["settled_total"]))
+                ws_db.cell(r, 4, _num_or_none(v["forfeited_total"]))
+                ws_db.cell(r, 5, _num_or_none(v["written_off_total"]))
+                ws_db.cell(r, 6, _num_or_none(v["remaining_total"]))
+                ws_db.cell(r, 7, int(v["open_count"]))
+                ws_db.cell(r, 8, int(v["closed_count"]))
+                ws_db.cell(r, 9, int(v["overdue_count"]))
+                r += 1
+            r += 1
+
+        # 3. Counterparty Gross & Informational Net Summary
+        by_cp = cdata.get("by_counterparty") or []
+        if by_cp:
+            set_text_cell(ws_db, r, 1, f"By Counterparty ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(
+                ws_db, r,
+                ["Counterparty", "Owed to Owner", "Owner Owes", "Held for Counterparty", "Repayments Received", "Repayments Paid", "Net (Info Only)", "Overdue Recv", "Overdue Pay", "Treats Total"],
+            )
+            r += 1
+            for cp in by_cp:
+                set_text_cell(ws_db, r, 1, str(cp["counterparty"]))
+                ws_db.cell(r, 2, _num_or_none(cp["owed_to_owner"]))
+                ws_db.cell(r, 3, _num_or_none(cp["owner_owes"]))
+                ws_db.cell(r, 4, _num_or_none(cp["held_for_counterparty"]))
+                ws_db.cell(r, 5, _num_or_none(cp.get("repayments_received", "0.00")))
+                ws_db.cell(r, 6, _num_or_none(cp.get("repayments_paid", "0.00")))
+                ws_db.cell(r, 7, _num_or_none(cp["net_for_owner"]))
+                ws_db.cell(r, 8, _num_or_none(cp["overdue_to_owner"]))
+                ws_db.cell(r, 9, _num_or_none(cp["overdue_by_owner"]))
+                ws_db.cell(r, 10, _num_or_none(cp.get("treats_total", "0.00")))
+                r += 1
+            r += 1
+
+        # 4. Obligations & Linked Settlement/Adjustment History
+        obs_list = cdata.get("obligations") or []
+        shown_obs = obs_list[:max_excel_obs]
+        total_matching = int(trunc.get("total_matching_count", len(obs_list)))
+        if shown_obs:
+            set_text_cell(ws_db, r, 1, f"Obligations & Linked History ({ccy})").font = _BOLD_FONT
+            r += 1
+            _write_table_header(
+                ws_db, r,
+                ["Obligation ID", "Category", "Direction", "Counterparty", "Original", "Settled", "Forfeited", "Written Off", "Remaining", "Status", "Due Date", "Due Status", "Originating Tx", "Linked Events", "Uncertainty Notes"],
+            )
+            r += 1
+            for ob in shown_obs:
+                otx = ob.get("original_transaction") or {}
+                set_text_cell(ws_db, r, 1, str(ob["obligation_id"]))
+                set_text_cell(ws_db, r, 2, str(ob["debt_category"]))
+                set_text_cell(ws_db, r, 3, str(ob["direction"]))
+                set_text_cell(ws_db, r, 4, str(ob["counterparty"]))
+                ws_db.cell(r, 5, _num_or_none(ob["original_amount"]))
+                ws_db.cell(r, 6, _num_or_none(ob["settled_amount"]))
+                ws_db.cell(r, 7, _num_or_none(ob["forfeited_amount"]))
+                ws_db.cell(r, 8, _num_or_none(ob["written_off_amount"]))
+                ws_db.cell(r, 9, _num_or_none(ob["remaining_amount"]))
+                set_text_cell(ws_db, r, 10, str(ob["status"]))
+                if ob.get("due_date"):
+                    set_text_cell(ws_db, r, 11, str(ob["due_date"]))
+                else:
+                    ws_db.cell(r, 11, None)
+                set_text_cell(ws_db, r, 12, str(ob["due_status"]))
+                set_text_cell(ws_db, r, 13, _clip_excel_text(f"Tx {otx.get('transaction_id', '?')} ({otx.get('local_date', '?')}, {otx.get('account_display', '?')})"))
+                set_text_cell(ws_db, r, 14, _clip_excel_text(_format_debt_event_links(ob)))
+                set_text_cell(ws_db, r, 15, _clip_excel_text("; ".join(ob.get("uncertainty_notes") or ())))
+                r += 1
+        if len(shown_obs) < total_matching:
+            set_text_cell(
+                ws_db, r, 1,
+                f"Truncated: showing {len(shown_obs)} of {total_matching} matching {ccy} obligations "
+                "(summary, category, and counterparty totals above reflect all obligations).",
+            )
+            r += 1
+        if shown_obs or len(shown_obs) < total_matching:
+            r += 1
+
+        # 5. Uncertainty & Replayed-Event Disclosures
+        unc_list = cdata.get("uncertainty_disclosures") or []
+        rep_list = cdata.get("replayed_events_detected") or []
+        if unc_list or rep_list:
+            shown_unc = unc_list[:50]
+            shown_rep = rep_list[:50]
+            set_text_cell(ws_db, r, 1, f"Uncertainty & Integrity Disclosures ({ccy})").font = _BOLD_FONT
+            r += 1
+            for u in shown_unc:
+                set_text_cell(ws_db, r, 1, _clip_excel_text(f"{u['obligation_id']} ({u['counterparty']}): {' '.join(u.get('notes') or ())}"))
+                r += 1
+            for rv in shown_rep:
+                set_text_cell(ws_db, r, 1, _clip_excel_text(f"Replayed Event ({rv['obligation_id']}): {rv.get('reason', '')}"))
+                r += 1
+            tot_unc = max(int(s.get("historical_uncertainty_count", 0)), len(unc_list))
+            tot_rep = max(int(s.get("replayed_events_count", 0)), len(rep_list))
+            if len(shown_unc) < tot_unc or len(shown_rep) < tot_rep:
+                set_text_cell(
+                    ws_db,
+                    r,
+                    1,
+                    f"Disclosures truncated: showing {len(shown_unc)} of {tot_unc} uncertainty disclosures "
+                    f"and {len(shown_rep)} of {tot_rep} replayed-event disclosures.",
+                )
+                r += 1
+            r += 1
 
 
 def _write_travel_excel_sheet(ws_tr, tr: Dict[str, Any]) -> None:
@@ -2494,29 +2844,8 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
     # Sheet 9: Financial Forecast & Runway + Native LineChart with Zero-Balance Reference Line
     _write_financial_forecast_excel_sheet(wb.create_sheet("8 Financial Forecast"), feats["8_financial_forecasting"])
 
-    # Sheet 10: Debt Intelligence + BarChart
-    ws_db = wb.create_sheet("9 Debt Intelligence")
-    r = 1
-    for ccy, cdata in sorted((feats["9_debt_intelligence"].get("currencies") or {}).items()):
-        ch = ((feats["9_debt_intelligence"].get("charts") or {}).get(ccy) or {}).get("debt_position_summary") or {}
-        set_text_cell(ws_db, r, 1, f"Debt & Obligation Position ({ccy})").font = _BOLD_FONT
-        r += 1
-        _write_table_header(ws_db, r, ["Metric", "Amount"])
-        hdr_r = r
-        r += 1
-        start_r = r
-        for lbl, val in zip(ch.get("labels", []), ch.get("values", [])):
-            set_text_cell(ws_db, r, 1, lbl)
-            ws_db.cell(r, 2, float(Decimal(val)))
-            r += 1
-        end_r = r - 1
-        if end_r >= start_r:
-            bc = BarChart()
-            bc.title = f"Debt Summary ({ccy})"
-            bc.add_data(Reference(ws_db, min_col=2, min_row=hdr_r, max_row=end_r), titles_from_data=True)
-            bc.set_categories(Reference(ws_db, min_col=1, min_row=start_r, max_row=end_r))
-            ws_db.add_chart(bc, f"D{hdr_r}")
-        r += 2
+    # Sheet 10: Debt Intelligence & Settlement History + BarChart
+    _write_debt_excel_sheet(wb.create_sheet("9 Debt Intelligence"), feats["9_debt_intelligence"])
 
     # Sheet 11: Savings Goals + BarChart
     ws_sg = wb.create_sheet("10 Savings Goals")

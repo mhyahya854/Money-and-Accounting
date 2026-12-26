@@ -843,15 +843,28 @@ def build_accounting_preview(
         ]
         if settlement_targets:
             applied_by_ob: Dict[Tuple[str, str], Decimal] = {}
+            seen_target_events: set[Tuple[str, str, str]] = set()
+            norm_cur_tx_id = normalize_tx_id(tx.transaction_id)
             for st in settlement_targets:
-                if bool(st.get("is_forfeiture", False)) and bool(st.get("is_write_off", False)):
+                is_forf = bool(st.get("is_forfeiture", False))
+                is_wo = bool(st.get("is_write_off", False))
+                if is_forf and is_wo:
                     report.add_error(
                         f"Settlement target for {st.get('obligation_id') or '?'} cannot set both "
                         "is_forfeiture=True and is_write_off=True simultaneously."
                     )
                     continue
+                ev_kind = "forfeiture" if is_forf else ("write_off" if is_wo else "settlement")
                 orig_tid = normalize_tx_id(str(st.get("original_tx_id") or ""))
                 ob_id = str(st.get("obligation_id") or "").strip()
+                ev_target_key = (orig_tid, ob_id, ev_kind)
+                if ev_target_key in seen_target_events:
+                    report.add_error(
+                        f"Duplicate/replayed {ev_kind} target for obligation '{ob_id}' on Transaction '{orig_tid}' "
+                        "within the same commit."
+                    )
+                    continue
+                seen_target_events.add(ev_target_key)
                 matched_ob = next(
                     (
                         o
@@ -869,6 +882,23 @@ def build_accounting_preview(
                     continue
                 ob_obj = matched_ob["obligation"]
                 ob_obj.refresh_status()
+                if ev_kind == "settlement" and any(
+                    normalize_tx_id(s.settlement_tx_id) == norm_cur_tx_id for s in ob_obj.settlements
+                ):
+                    report.add_error(
+                        f"Duplicate/replayed settlement event: Transaction '{tx.transaction_id}' "
+                        f"is already recorded on obligation '{ob_id}'."
+                    )
+                    continue
+                if ev_kind in ("forfeiture", "write_off") and any(
+                    a.event_type == ev_kind and normalize_tx_id(a.settlement_tx_id) == norm_cur_tx_id
+                    for a in ob_obj.adjustments
+                ):
+                    report.add_error(
+                        f"Duplicate/replayed {ev_kind} event: Transaction '{tx.transaction_id}' "
+                        f"is already recorded on obligation '{ob_id}'."
+                    )
+                    continue
                 amt = quantize_money(st.get("amount") or ZERO)
                 if amt <= ZERO:
                     report.add_error(f"Settlement amount for {ob_id} must be positive, got {amt:.2f}.")
@@ -1138,16 +1168,23 @@ def _plan_and_start_commit_session(
         affected_master_years.add(counterparty_tx.year)
 
     settlement_snapshot_paths: List[Path] = []
+    settlement_planned_created_jsons: List[Path] = []
     if settlement_targets:
         all_obs = find_all_obligations(
             paths, registry, only_open=False, _pre_scanned_workbooks=pre_scan
         )
+        tx_by_wb_id: Dict[Tuple[Path, str], TransactionRecord] = {}
+        for wb_e in pre_scan.get("workbooks") or []:
+            wb_p_e = wb_e["workbook_path"]
+            for t_e in wb_e.get("txs") or []:
+                tx_by_wb_id[(wb_p_e, normalize_tx_id(t_e.transaction_id))] = t_e
         for st in settlement_targets:
+            norm_orig_tid = normalize_tx_id(str(st["original_tx_id"]))
             matched_ob = next(
                 (
                     ob_entry
                     for ob_entry in all_obs
-                    if ob_entry["transaction_id"] == normalize_tx_id(str(st["original_tx_id"]))
+                    if normalize_tx_id(str(ob_entry["transaction_id"])) == norm_orig_tid
                     and ob_entry["obligation"].obligation_id == st["obligation_id"]
                 ),
                 None,
@@ -1160,6 +1197,12 @@ def _plan_and_start_commit_session(
             settlement_snapshot_paths.append(matched_ob["workbook_path"])
             if matched_ob.get("json_path"):
                 settlement_snapshot_paths.append(matched_ob["json_path"])
+            else:
+                orig_t_obj = tx_by_wb_id.get((matched_ob["workbook_path"], norm_orig_tid))
+                if orig_t_obj is not None and matched_ob.get("evidence_dir") is not None:
+                    settlement_planned_created_jsons.append(
+                        transaction_json_path(matched_ob["evidence_dir"], orig_t_obj)
+                    )
             affected_master_years.add(int(matched_ob["year"]))
 
     def _collect_new_dirs(target_dirs: List[Path], acc_list: List[Path]) -> None:
@@ -1231,6 +1274,16 @@ def _plan_and_start_commit_session(
             "counterparty_account_id": counterparty_tx.account_id if counterparty_tx else None,
             "year": tx.year,
             "affected_master_years": sorted(affected_master_years),
+            "settlement_target_obligations": [
+                {"tx_id": tid_k, "obligation_id": ob_k}
+                for tid_k, ob_k in sorted(
+                    {
+                        (normalize_tx_id(str(st["original_tx_id"])), str(st["obligation_id"]))
+                        for st in (settlement_targets or [])
+                        if st.get("original_tx_id") and st.get("obligation_id")
+                    }
+                )
+            ],
             "income_cycle": tx.income_cycle,
             "commit_approval_id": commit_approval_id,
             "raw_files_rel": [paths.to_relative_posix(p) for _, p in source_evidence_files],
@@ -1238,6 +1291,8 @@ def _plan_and_start_commit_session(
     )
     for new_d in cycle_provision_new_dirs:
         session.register_planned_created_dir(new_d)
+    for planned_st_jp in settlement_planned_created_jsons:
+        session.register_planned_created_file(planned_st_jp)
     return (
         session,
         affected_master_years,

@@ -24,9 +24,10 @@ from .models import (
     ObligationRecord,
     TransactionItem,
     TransactionRecord,
+    strip_inflight_obligation_events,
 )
 from .money import ZERO, money_str, quantize_money, to_decimal
-from .numbering import build_transaction_artifact_stem, tx_ids_equivalent
+from .numbering import build_transaction_artifact_stem, normalize_tx_id, tx_ids_equivalent
 from .paths import ProjectPaths, atomic_write_json
 
 
@@ -271,8 +272,62 @@ def find_json_for_tx_id(evidence_dir: Path, tx_id: str) -> Optional[Path]:
     return None
 
 
+def _diff_single_obligation_vs_json(eo: ObligationRecord, jo: ObligationRecord, *, full: bool) -> List[str]:
+    out: List[str] = []
+    e_set = [(s.settlement_tx_id, s.local_date, str(quantize_money(s.amount))) for s in eo.settlements]
+    j_set = [(s.settlement_tx_id, s.local_date, str(quantize_money(s.amount))) for s in jo.settlements]
+    e_adj = [(a.settlement_tx_id, a.event_type, a.local_date, str(quantize_money(a.amount))) for a in eo.adjustments]
+    j_adj = [(a.settlement_tx_id, a.event_type, a.local_date, str(quantize_money(a.amount))) for a in jo.adjustments]
+    e_dh = [(d.effective_date, d.due_date) for d in eo.due_date_history]
+    j_dh = [(d.effective_date, d.due_date) for d in jo.due_date_history]
+    if full:
+        if eo.obligation_id != jo.obligation_id:
+            out.append(f"obligation_id: Excel={eo.obligation_id} vs JSON={jo.obligation_id}")
+        if eo.currency.upper() != jo.currency.upper():
+            out.append(f"obligation {eo.obligation_id} currency: Excel={eo.currency} vs JSON={jo.currency}")
+        if eo.status != jo.status:
+            out.append(f"obligation {eo.obligation_id} status: Excel={eo.status} vs JSON={jo.status}")
+        if (eo.due_date or None) != (jo.due_date or None):
+            out.append(f"obligation {eo.obligation_id} due_date: Excel={eo.due_date} vs JSON={jo.due_date}")
+        for ob_f in ("original_amount", "settled_amount", "forfeited_amount", "written_off_amount", "remaining_amount"):
+            if quantize_money(getattr(eo, ob_f)) != quantize_money(getattr(jo, ob_f)):
+                out.append(
+                    f"obligation {eo.obligation_id} {ob_f}: Excel={getattr(eo, ob_f)} vs JSON={getattr(jo, ob_f)}"
+                )
+        if e_set != j_set:
+            out.append(f"obligation {eo.obligation_id} settlements: Excel={e_set} vs JSON={j_set}")
+        if e_adj != j_adj:
+            out.append(f"obligation {eo.obligation_id} adjustments: Excel={e_adj} vs JSON={j_adj}")
+        if e_dh != j_dh:
+            out.append(f"obligation {eo.obligation_id} due_date_history: Excel={e_dh} vs JSON={j_dh}")
+    elif (
+        eo.obligation_id != jo.obligation_id
+        or eo.currency.upper() != jo.currency.upper()
+        or eo.status != jo.status
+        or quantize_money(eo.original_amount) != quantize_money(jo.original_amount)
+        or quantize_money(eo.settled_amount) != quantize_money(jo.settled_amount)
+        or quantize_money(eo.forfeited_amount) != quantize_money(jo.forfeited_amount)
+        or quantize_money(eo.written_off_amount) != quantize_money(jo.written_off_amount)
+        or quantize_money(eo.remaining_amount) != quantize_money(jo.remaining_amount)
+        or (eo.due_date or None) != (jo.due_date or None)
+        or e_set != j_set
+        or e_adj != j_adj
+        or e_dh != j_dh
+    ):
+        out.append(
+            f"obligation {eo.obligation_id}: Excel=({eo.status}, rem={eo.remaining_amount}) "
+            f"vs JSON=({jo.status}, rem={jo.remaining_amount})"
+        )
+    return out
+
+
 def compare_excel_vs_json(
-    excel_tx: TransactionRecord, json_tx: TransactionRecord, *, full: bool = False
+    excel_tx: TransactionRecord,
+    json_tx: TransactionRecord,
+    *,
+    full: bool = False,
+    exempt_obligation_ids: Optional[set[str]] = None,
+    inflight_tx_id: Optional[str] = None,
 ) -> List[str]:
     """Compare canonical Excel transaction record against its derived JSON sidecar.
 
@@ -316,10 +371,21 @@ def compare_excel_vs_json(
             if ev is not None and (jv is None or quantize_money(ev) != quantize_money(jv)):
                 diffs.append(f"{field_name}: Excel={ev} vs JSON={jv}")
 
+    exempt_ids = exempt_obligation_ids or set()
+    tx_has_exempt_ob = bool(exempt_ids and inflight_tx_id) and any(
+        o.obligation_id in exempt_ids for o in excel_tx.obligations
+    )
     if sorted(set(excel_tx.related_transaction_ids)) != sorted(set(json_tx.related_transaction_ids)):
-        diffs.append(
-            f"related_transaction_ids: Excel={excel_tx.related_transaction_ids} vs JSON={json_tx.related_transaction_ids}"
-        )
+        allowed_inflight_only = False
+        if tx_has_exempt_ob and inflight_tx_id:
+            norm_inf = normalize_tx_id(inflight_tx_id)
+            e_rel = {normalize_tx_id(x) for x in excel_tx.related_transaction_ids} - {norm_inf}
+            j_rel = {normalize_tx_id(x) for x in json_tx.related_transaction_ids} - {norm_inf}
+            allowed_inflight_only = e_rel == j_rel
+        if not allowed_inflight_only:
+            diffs.append(
+                f"related_transaction_ids: Excel={excel_tx.related_transaction_ids} vs JSON={json_tx.related_transaction_ids}"
+            )
     if full:
         if (excel_tx.counterparty_account_id or None) != (json_tx.counterparty_account_id or None):
             diffs.append(
@@ -340,36 +406,12 @@ def compare_excel_vs_json(
         for eo, jo in zip(excel_tx.obligations, json_tx.obligations):
             eo.refresh_status()
             jo.refresh_status()
-            if full:
-                if eo.obligation_id != jo.obligation_id:
-                    diffs.append(f"obligation_id: Excel={eo.obligation_id} vs JSON={jo.obligation_id}")
-                if eo.status != jo.status:
-                    diffs.append(f"obligation {eo.obligation_id} status: Excel={eo.status} vs JSON={jo.status}")
-                if (eo.due_date or None) != (jo.due_date or None):
-                    diffs.append(f"obligation {eo.obligation_id} due_date: Excel={eo.due_date} vs JSON={jo.due_date}")
-                for ob_f in ("original_amount", "settled_amount", "forfeited_amount", "written_off_amount", "remaining_amount"):
-                    if quantize_money(getattr(eo, ob_f)) != quantize_money(getattr(jo, ob_f)):
-                        diffs.append(
-                            f"obligation {eo.obligation_id} {ob_f}: Excel={getattr(eo, ob_f)} vs JSON={getattr(jo, ob_f)}"
-                        )
-                e_set = [(s.settlement_tx_id, str(quantize_money(s.amount))) for s in eo.settlements]
-                j_set = [(s.settlement_tx_id, str(quantize_money(s.amount))) for s in jo.settlements]
-                if e_set != j_set:
-                    diffs.append(f"obligation {eo.obligation_id} settlements: Excel={e_set} vs JSON={j_set}")
-            elif (
-                eo.obligation_id != jo.obligation_id
-                or eo.status != jo.status
-                or quantize_money(eo.original_amount) != quantize_money(jo.original_amount)
-                or quantize_money(eo.settled_amount) != quantize_money(jo.settled_amount)
-                or quantize_money(eo.forfeited_amount) != quantize_money(jo.forfeited_amount)
-                or quantize_money(eo.written_off_amount) != quantize_money(jo.written_off_amount)
-                or quantize_money(eo.remaining_amount) != quantize_money(jo.remaining_amount)
-                or (eo.due_date or None) != (jo.due_date or None)
-            ):
-                diffs.append(
-                    f"obligation {eo.obligation_id}: Excel=({eo.status}, rem={eo.remaining_amount}) "
-                    f"vs JSON=({jo.status}, rem={jo.remaining_amount})"
-                )
+            ob_diffs = _diff_single_obligation_vs_json(eo, jo, full=full)
+            if ob_diffs and inflight_tx_id and eo.obligation_id in exempt_ids and eo.obligation_id == jo.obligation_id:
+                stripped_eo = strip_inflight_obligation_events(eo, inflight_tx_id)
+                if not _diff_single_obligation_vs_json(stripped_eo, jo, full=full):
+                    ob_diffs = []
+            diffs.extend(ob_diffs)
 
     if len(excel_tx.items) != len(json_tx.items):
         diffs.append(f"item_count: Excel={len(excel_tx.items)} vs JSON={len(json_tx.items)}")

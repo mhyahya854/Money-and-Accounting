@@ -44,6 +44,7 @@ from .actual_forecast_primitives import (
     is_schedule_occurrence_posted,
     parse_recur_config_dict,
 )
+from ..numbering import normalize_tx_id
 from .dataset import (
     D_ZERO,
     IntelligenceDataset,
@@ -291,10 +292,15 @@ def _index_advance_settlements(
         for ob in obs:
             if ob.obligation_type != "advance_held" or not ob.settlements:
                 continue
+            seen_s: set[str] = set()
             for s in ob.settlements:
                 sd = _parse_optional_iso_date(s.local_date)
                 if sd is not None and sd <= as_of and s.settlement_tx_id:
-                    adv_by_tx.setdefault(str(s.settlement_tx_id), []).append((ob.counterparty, q2(s.amount)))
+                    k = normalize_tx_id(str(s.settlement_tx_id))
+                    if k in seen_s:
+                        continue
+                    seen_s.add(k)
+                    adv_by_tx.setdefault(k, []).append((ob.counterparty, q2(s.amount)))
     return adv_by_tx
 
 
@@ -303,8 +309,9 @@ def _extract_tx_participants(
     adv_links: Sequence[Tuple[str, Decimal]],
 ) -> Tuple[str, ...]:
     names: set[str] = set()
+    tx_ccy = tx.currency.upper()
     for ob in tx.obligations:
-        if ob.obligation_type in ("subscription_shared", "receivable_shared", "payable_shared"):
+        if ob.obligation_type in ("subscription_shared", "receivable_shared", "payable_shared") and ob.currency.upper() == tx_ccy:
             cp = ob.counterparty.strip()
             if cp:
                 names.add(cp)
@@ -493,13 +500,13 @@ def _split_provider_bucket(
     stage3: List[Tuple[str, str, List[TxEntry]]] = []
     for skey, disp, ents in stage2:
         if len(ents) <= 1 or has_obligations_or_adv is False or (
-            has_obligations_or_adv is None and not any(e.tx.obligations or e.tx.transaction_id in adv_by_tx for e in ents)
+            has_obligations_or_adv is None and not any(e.tx.obligations or normalize_tx_id(e.tx.transaction_id) in adv_by_tx for e in ents)
         ):
             stage3.append((skey, disp, ents))
             continue
         by_cohort: Dict[Tuple[str, ...], List[TxEntry]] = defaultdict(list)
         for e in ents:
-            by_cohort[_extract_tx_participants(e.tx, adv_by_tx.get(e.tx.transaction_id, ()))].append(e)
+            by_cohort[_extract_tx_participants(e.tx, adv_by_tx.get(normalize_tx_id(e.tx.transaction_id), ()))].append(e)
         if len(by_cohort) <= 1:
             stage3.append((skey, disp, ents))
             continue
@@ -971,6 +978,7 @@ def _reconstruct_series_charges(
     adv_by_tx: Dict[str, List[Tuple[str, Decimal]]],
     effective_as_of: date,
     dataset_as_of: date,
+    snapshot_as_of: Optional[date] = None,
     initial_participants: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Reconstruct per-charge & aggregate historical financials read-only as of `effective_as_of`."""
@@ -995,11 +1003,16 @@ def _reconstruct_series_charges(
         ob_pay_set = ob_pay_rem = D_ZERO
         has_treat_ob = tx.transaction_type == "shared_payment_treat"
 
+        tx_ccy = tx.currency.upper()
         for ob in tx.obligations:
             if ob.obligation_type == "treat" or ob.status in ("TREAT", "NO REPAYMENT REQUIRED"):
                 has_treat_ob = True
                 continue
-            s_amt, r_amt, _, lim = _evaluate_obligation_as_of(ob, effective_as_of, dataset_as_of)
+            if ob.currency.upper() != tx_ccy:
+                continue
+            s_amt, r_amt, _, lim = _evaluate_obligation_as_of(
+                ob, effective_as_of, dataset_as_of, snapshot_as_of=snapshot_as_of
+            )
             if lim:
                 has_undated_lim = True
             cp = ob.counterparty.strip() or "Unknown Participant"
@@ -1018,7 +1031,7 @@ def _reconstruct_series_charges(
                 ob_pay_rem += r_amt
                 part_breakdown[cp]["owner_owes_as_of"] += r_amt
 
-        adv_links = adv_by_tx.get(tx.transaction_id, ())
+        adv_links = adv_by_tx.get(normalize_tx_id(tx.transaction_id), ())
         adv_linked_total = D_ZERO
         for cp, a_amt in adv_links:
             participants.add(cp.strip() or "Unknown Participant")
@@ -1367,7 +1380,7 @@ def _group_subscription_candidates(
                 bucket_first_sig[pkey] = sig
             elif first_s != sig:
                 bucket_multi_sig.add(pkey)
-        if tx.obligations or (has_adv and tid in adv_by_tx):
+        if tx.obligations or (has_adv and normalize_tx_id(tid) in adv_by_tx):
             bucket_has_obs_or_adv.add(pkey)
         if pkey not in provider_display_map:
             provider_display_map[pkey] = p_disp or raw_provider
@@ -1604,13 +1617,13 @@ def _evaluate_subscription_series(
         adv_by_tx=adv_by_tx,
         effective_as_of=effective_as_of,
         dataset_as_of=dataset.as_of_date,
+        snapshot_as_of=dataset.canonical_snapshot_date,
         initial_participants=owner_cfg["participants"] if owner_cfg else (),
     )
     per_charge_metrics = recon["per_charge"]
     limitation_note: Optional[str] = (
-        f"{disp_name} ({ccy}): obligation contains undated forfeited/written-off amount(s); "
-        f"point-in-time reconstruction as of {effective_as_of.isoformat()} reflects dated settlements only "
-        "(deferred to Feature 9 Debt Intelligence for dated write-off records)."
+        f"{disp_name} ({ccy}): obligation contains legacy undated forfeited/written-off amount(s); "
+        f"point-in-time reconstruction as of {effective_as_of.isoformat()} reflects dated events only."
         if recon["has_undated_limitation"]
         else None
     )

@@ -18,6 +18,10 @@ import openpyxl
 
 from .constants import CLOSED_OBLIGATION_STATUSES
 from .excel_engine import (
+    _EXCEL_MAX_CELL_CHARS,
+    _OB_DUE_DATE_RE,
+    _OB_DUE_LOG_RE,
+    _format_due_log_tag,
     atomic_save_workbook,
     parse_canonical_workbook,
     rebuild_sheet_with_transactions,
@@ -32,8 +36,15 @@ from .json_records import (
     transaction_json_path,
     write_transaction_json,
 )
-from .models import AccountRecord, ObligationRecord, SettlementPaymentRecord, TransactionRecord
+from .models import (
+    AccountRecord,
+    DueDateAmendmentRecord,
+    ObligationRecord,
+    SettlementPaymentRecord,
+    TransactionRecord,
+)
 from .money import ZERO, quantize_money
+from .numbering import normalize_tx_id, tx_ids_equivalent
 from .paths import ProjectPaths, discover_account_workbooks, format_unreadable_wb_error
 from .registry import AccountRegistry, CanonicalIntegrityError
 
@@ -231,7 +242,7 @@ def apply_settlement_to_obligation(
     matches = [
         item
         for item in find_all_obligations(paths, registry, only_open=False)
-        if item["transaction_id"] == original_tx_id
+        if tx_ids_equivalent(str(item["transaction_id"]), str(original_tx_id))
         and item["obligation"].obligation_id == obligation_id
     ]
     if not matches:
@@ -248,7 +259,7 @@ def apply_settlement_to_obligation(
     cycle_txs, links = _reload_cycle_transactions_from_excel(
         paths, orig_acc, entry["year"], entry["income_cycle"]
     )
-    orig_tx = next((t for t in cycle_txs if t.transaction_id == original_tx_id), None)
+    orig_tx = next((t for t in cycle_txs if tx_ids_equivalent(t.transaction_id, str(original_tx_id))), None)
     if orig_tx is None:
         raise KeyError(f"Original transaction '{original_tx_id}' not found in {orig_wb_path}.")
 
@@ -258,6 +269,12 @@ def apply_settlement_to_obligation(
             target_ob = ob
             break
     assert target_ob is not None
+
+    if target_ob.currency.upper() != settlement_tx.currency.upper():
+        raise ValueError(
+            f"Settlement currency mismatch for {obligation_id}: obligation is {target_ob.currency}, "
+            f"settlement transaction is {settlement_tx.currency}."
+        )
 
     if is_forfeiture and is_write_off:
         raise ValueError(
@@ -291,9 +308,53 @@ def apply_settlement_to_obligation(
             finally:
                 swb.close()
 
+    event_type = "forfeiture" if is_forfeiture else ("write_off" if is_write_off else "settlement")
+    norm_settle_tx_id = normalize_tx_id(settlement_tx.transaction_id)
+    if event_type == "settlement":
+        if any(normalize_tx_id(s.settlement_tx_id) == norm_settle_tx_id for s in target_ob.settlements):
+            raise ValueError(
+                f"Duplicate/replayed settlement event: Transaction '{settlement_tx.transaction_id}' "
+                f"was already applied to obligation '{obligation_id}'."
+            )
+    else:
+        if any(
+            a.event_type == event_type and normalize_tx_id(a.settlement_tx_id) == norm_settle_tx_id
+            for a in target_ob.adjustments
+        ):
+            raise ValueError(
+                f"Duplicate/replayed {event_type} event: Transaction '{settlement_tx.transaction_id}' "
+                f"was already applied to obligation '{obligation_id}'."
+            )
+
     if is_forfeiture:
+        target_ob.adjustments.append(
+            SettlementPaymentRecord(
+                settlement_tx_id=settlement_tx.transaction_id,
+                amount=amt,
+                local_date=settlement_tx.local_date.isoformat(),
+                local_time=settlement_tx.local_time.strftime("%H:%M:%S"),
+                country=settlement_tx.country,
+                target_sheet=target_sheet,
+                target_workbook_rel=target_wb_rel,
+                note=note or f"Forfeited via Transaction {settlement_tx.transaction_id}",
+                event_type="forfeiture",
+            )
+        )
         target_ob.forfeited_amount = quantize_money(target_ob.forfeited_amount + amt)
     elif is_write_off:
+        target_ob.adjustments.append(
+            SettlementPaymentRecord(
+                settlement_tx_id=settlement_tx.transaction_id,
+                amount=amt,
+                local_date=settlement_tx.local_date.isoformat(),
+                local_time=settlement_tx.local_time.strftime("%H:%M:%S"),
+                country=settlement_tx.country,
+                target_sheet=target_sheet,
+                target_workbook_rel=target_wb_rel,
+                note=note or f"Written off via Transaction {settlement_tx.transaction_id}",
+                event_type="write_off",
+            )
+        )
         target_ob.written_off_amount = quantize_money(target_ob.written_off_amount + amt)
     else:
         target_ob.settlements.append(
@@ -306,6 +367,7 @@ def apply_settlement_to_obligation(
                 target_sheet=target_sheet,
                 target_workbook_rel=target_wb_rel,
                 note=note or f"Settled via Transaction {settlement_tx.transaction_id}",
+                event_type="settlement",
             )
         )
 
@@ -318,10 +380,12 @@ def apply_settlement_to_obligation(
     )
 
     return {
-        "original_tx_id": original_tx_id,
+        "original_tx_id": orig_tx.transaction_id,
         "obligation_id": obligation_id,
         "new_status": target_ob.status,
         "settled_amount": str(target_ob.settled_amount),
+        "forfeited_amount": str(target_ob.forfeited_amount),
+        "written_off_amount": str(target_ob.written_off_amount),
         "remaining_amount": str(target_ob.remaining_amount),
         "original_workbook": paths.to_relative_posix(orig_wb_path),
     }
@@ -335,23 +399,29 @@ def update_obligation_due_date(
     due_date: Optional[str],
     *,
     approved: bool = False,
+    effective_date: Optional[str] = None,
+    sync_master: bool = True,
 ) -> Dict[str, Any]:
     """Amend or clear an explicitly agreed due date on an existing canonical obligation
     without altering the original transaction amounts, balances, or immutable HTML proof.
     """
     if not approved:
         raise PermissionError("Updating an obligation due date requires explicit owner approval (`approved=True`).")
+    from datetime import date as _date
+
     normalized_due: Optional[str] = None
     if due_date is not None and str(due_date).strip():
-        from datetime import date as _date
-
         normalized_due = _date.fromisoformat(str(due_date).strip()).isoformat()
+    explicit_eff_date: Optional[_date] = None
+    if effective_date is not None and str(effective_date).strip():
+        explicit_eff_date = _date.fromisoformat(str(effective_date).strip())
 
     from .recovery import (
         ExecutionLock,
         TemporaryRollbackSession,
         assert_no_unresolved_recovery_state,
     )
+    from .sync_master import synchronize_master_workbook
 
     with ExecutionLock(paths.temporary_dir, owner_script="update_obligation_due_date"):
         assert_no_unresolved_recovery_state(paths, operation="update_obligation_due_date")
@@ -359,7 +429,7 @@ def update_obligation_due_date(
         matches = [
             item
             for item in find_all_obligations(paths, registry, only_open=False)
-            if item["transaction_id"] == original_tx_id
+            if tx_ids_equivalent(str(item["transaction_id"]), str(original_tx_id))
             and item["obligation"].obligation_id == obligation_id
         ]
         if not matches:
@@ -376,50 +446,127 @@ def update_obligation_due_date(
         cycle_txs, links = _reload_cycle_transactions_from_excel(
             paths, orig_acc, entry["year"], entry["income_cycle"]
         )
-        orig_tx = next((t for t in cycle_txs if t.transaction_id == original_tx_id), None)
+        orig_tx = next((t for t in cycle_txs if tx_ids_equivalent(t.transaction_id, str(original_tx_id))), None)
         if orig_tx is None:
             raise KeyError(f"Original transaction '{original_tx_id}' not found in {orig_wb_path}.")
         target_ob = next((ob for ob in orig_tx.obligations if ob.obligation_id == obligation_id), None)
         assert target_ob is not None
 
-        import re as _re
+        if (target_ob.obligation_type == "treat" or target_ob.status in ("TREAT", "NO REPAYMENT REQUIRED")) and normalized_due is not None:
+            raise ValueError(
+                f"Obligation '{obligation_id}' is a treat (no repayment expected) and cannot have a due date."
+            )
+
+        existing_dated_effs = [
+            _date.fromisoformat(d.effective_date)
+            for d in target_ob.due_date_history
+            if d.effective_date
+        ]
+        min_allowed_eff = max(existing_dated_effs) if existing_dated_effs else orig_tx.local_date
+        if explicit_eff_date is not None:
+            if explicit_eff_date < orig_tx.local_date:
+                raise ValueError(
+                    f"Due-date amendment effective_date ({explicit_eff_date.isoformat()}) cannot precede "
+                    f"originating transaction local_date ({orig_tx.local_date.isoformat()})."
+                )
+            if existing_dated_effs and explicit_eff_date < min_allowed_eff:
+                raise ValueError(
+                    f"Due-date amendment effective_date ({explicit_eff_date.isoformat()}) cannot precede "
+                    f"existing recorded amendment date ({min_allowed_eff.isoformat()})."
+                )
+            eff_iso = explicit_eff_date.isoformat()
+        else:
+            eff_iso = max(_date.today(), min_allowed_eff).isoformat()
 
         old_due = target_ob.due_date
-        target_ob.summary_text = _re.sub(r"\s*\[Due:\s*\d{4}-\d{2}-\d{2}\]", "", target_ob.summary_text).strip()
+        # Idempotent no-op guard: do not bloat due_date_history on repeated identical updates
+        if old_due == normalized_due and (
+            target_ob.due_date_history or old_due is None or explicit_eff_date is None
+        ):
+            return {
+                "original_tx_id": orig_tx.transaction_id,
+                "obligation_id": obligation_id,
+                "previous_due_date": old_due,
+                "due_date": normalized_due,
+                "effective_date": (
+                    target_ob.due_date_history[-1].effective_date if target_ob.due_date_history else None
+                ),
+                "unchanged": True,
+                "original_workbook": paths.to_relative_posix(orig_wb_path),
+            }
+
+        target_ob.summary_text = _OB_DUE_LOG_RE.sub("", target_ob.summary_text).strip()
+        target_ob.summary_text = _OB_DUE_DATE_RE.sub("", target_ob.summary_text).strip()
+        if not target_ob.due_date_history and old_due is not None and not (
+            old_due == normalized_due and eff_iso == orig_tx.local_date.isoformat()
+        ):
+            target_ob.due_date_history.append(
+                DueDateAmendmentRecord(effective_date=None, due_date=old_due)
+            )
+        target_ob.due_date_history.append(
+            DueDateAmendmentRecord(effective_date=eff_iso, due_date=normalized_due)
+        )
         target_ob.due_date = normalized_due
         target_ob.refresh_status()
 
-        existing_json = find_json_for_tx_id(orig_ev_dir, original_tx_id)
+        projected_cell_txt = f"{target_ob.render_status_text()}{_format_due_log_tag(target_ob.due_date_history)}"
+        if len(projected_cell_txt) > _EXCEL_MAX_CELL_CHARS:
+            raise ValueError(
+                f"Obligation '{obligation_id}' summary + due-date log ({len(projected_cell_txt)} chars) "
+                f"exceeds Excel's {_EXCEL_MAX_CELL_CHARS:,}-character cell limit."
+            )
+
+        existing_json = find_json_for_tx_id(orig_ev_dir, orig_tx.transaction_id)
+        master_wb_path = paths.master_workbook(entry["year"])
 
         session = TemporaryRollbackSession(
             paths,
-            tx_id=original_tx_id,
+            tx_id=orig_tx.transaction_id,
             account_id=orig_acc.account_id,
-            checkpoint_filename=f"checkpoint_duedate_{original_tx_id}_{obligation_id}.json",
-            session_prefix=f"duedate_{original_tx_id}",
+            checkpoint_filename=f"checkpoint_duedate_{orig_tx.transaction_id}_{obligation_id}.json",
+            session_prefix=f"duedate_{orig_tx.transaction_id}",
         )
         session.operation_type = "obligation_due_date_update"
-        session.start({"obligation_id": obligation_id})
+        session.start({"obligation_id": obligation_id, "year": entry["year"]})
         try:
             session.snapshot_existing_file(orig_wb_path)
             if existing_json is not None:
                 session.snapshot_existing_file(existing_json)
             else:
                 session.register_planned_created_file(transaction_json_path(orig_ev_dir, orig_tx))
+            if sync_master:
+                session.snapshot_existing_file(paths.account_registry)
+                if master_wb_path.exists():
+                    session.snapshot_existing_file(master_wb_path)
+                else:
+                    if not master_wb_path.parent.exists():
+                        session.register_planned_created_dir(master_wb_path.parent)
+                    session.register_planned_created_file(master_wb_path)
             session.update_stage("STAGED")
             _save_rebuilt_cycle_and_json(
                 orig_wb_path, orig_ev_dir, orig_acc, orig_tx, cycle_txs, links, context_label="due-date update"
             )
+            if sync_master:
+                synchronize_master_workbook(
+                    paths,
+                    registry,
+                    entry["year"],
+                    regenerate_json_from_excel=False,
+                    active_session=session,
+                )
             session.update_stage("COMPLETED")
             session.cleanup()
+        except InterruptedError:
+            raise
         except Exception:
             session.rollback()
             raise
 
         return {
-            "original_tx_id": original_tx_id,
+            "original_tx_id": orig_tx.transaction_id,
             "obligation_id": obligation_id,
             "previous_due_date": old_due,
             "due_date": normalized_due,
+            "effective_date": eff_iso,
             "original_workbook": paths.to_relative_posix(orig_wb_path),
         }

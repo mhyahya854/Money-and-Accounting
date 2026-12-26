@@ -224,7 +224,16 @@ def build_canonical_approval_document(
                 "note": str(st.get("note") or ""),
             }
         )
-    norm_settlements.sort(key=lambda s: (s["original_tx_id"], s["obligation_id"], s["amount"] or ""))
+    norm_settlements.sort(
+        key=lambda s: (
+            s["original_tx_id"],
+            s["obligation_id"],
+            s["amount"] or "",
+            s["is_forfeiture"],
+            s["is_write_off"],
+            s["note"],
+        )
+    )
 
     doc = {
         "approval_schema_version": "2.0.0",
@@ -322,6 +331,13 @@ def capture_canonical_state_snapshot(
                     "settled_amount": (
                         money_str(matched["obligation"].settled_amount) if matched else None
                     ),
+                    "forfeited_amount": (
+                        money_str(matched["obligation"].forfeited_amount) if matched else None
+                    ),
+                    "written_off_amount": (
+                        money_str(matched["obligation"].written_off_amount) if matched else None
+                    ),
+                    "adjustments_count": len(matched["obligation"].adjustments) if matched else None,
                 }
             )
         obligations_state.sort(key=lambda o: (o["original_tx_id"], o["obligation_id"]))

@@ -945,6 +945,7 @@ def _slice_dataset_as_of(dataset: IntelligenceDataset, cutoff: date) -> Intellig
         travel_timeline=dataset.travel_timeline,
         scan_errors=dataset.scan_errors,
         future_excluded_count=dataset.future_excluded_count + (len(dataset.canonical_entries) - len(canon)),
+        canonical_snapshot_date=dataset.canonical_snapshot_date or dataset.as_of_date,
     )
 
 
