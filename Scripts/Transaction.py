@@ -3801,72 +3801,15 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 comparison_currency=args.comparison_currency,
             )
             return {"ok": tr_res.get("status", "ok") == "ok", **tr_res}
-        if feat == "financial-forecast":
-            subs_r = analyze_subscriptions(ds, currency=args.currency, as_of_date=as_of_d)
-            sf_r = forecast_spending(ds, subscription_report=subs_r, currency=args.currency)
-            inf_r = analyze_personal_inflation(
-                ds, country=args.country, currency=args.currency, as_of_date=as_of_d, subscription_report=subs_r
-            )
-            tr_r = (
-                analyze_travel_expenditure(ds, currency=args.currency, as_of_date=as_of_d, inflation_report=inf_r)
-                if (args.scenario_country or (ds.config.get("future_locations") if isinstance(ds.config, dict) else None) or (ds.config.get("travel_trips") if isinstance(ds.config, dict) else None))
-                else None
-            )
-            return {
-                "ok": True,
-                **forecast_financial_position(
-                    ds,
-                    spending_forecast_report=sf_r,
-                    subscription_report=subs_r,
-                    inflation_report=inf_r,
-                    travel_report=tr_r,
-                    currency=args.currency,
-                    country=args.country,
-                    as_of_date=as_of_d,
-                    horizon_cycles=args.horizon_cycles,
-                    horizon_days=args.horizon_days,
-                    delayed_income_days=args.delayed_income_days,
-                    unexpected_expenditure=shock_map,
-                    unexpected_expenditure_date=args.unexpected_expenditure_date,
-                    inflation_shock_pct=args.inflation_shock_pct,
-                    scenario_country=args.scenario_country,
-                    consolidation_currency=args.comparison_currency,
-                ),
-            }
-        if feat == "debts":
-            return {
-                "ok": True,
-                **analyze_debts(
-                    ds,
-                    currency=args.currency,
-                    counterparty=args.counterparty,
-                    as_of_date=as_of_d,
-                    approaching_days=args.approaching_days,
-                    include_closed=not bool(args.open_only),
-                    max_obligations=args.max_obligations,
-                ),
-            }
-        if feat == "savings-goals":
+        if feat in ("financial-forecast", "savings-goals"):
             subs_r = analyze_subscriptions(ds, currency=args.currency, as_of_date=as_of_d)
             sf_r = (
                 forecast_spending(ds, subscription_report=subs_r, currency=args.currency)
-                if (as_of_d is None or as_of_d >= ds.as_of_date)
+                if (feat == "financial-forecast" or as_of_d is None or as_of_d >= ds.as_of_date)
                 else None
             )
             inf_r = analyze_personal_inflation(
-                ds,
-                country=args.country,
-                currency=args.currency,
-                as_of_date=as_of_d,
-                subscription_report=subs_r,
-            )
-            bud_r = recommend_budgets(
-                ds,
-                subscription_report=subs_r,
-                inflation_report=inf_r,
-                currency=args.currency,
-                country=args.country,
-                as_of_date=as_of_d,
+                ds, country=args.country, currency=args.currency, as_of_date=as_of_d, subscription_report=subs_r
             )
             tr_r = (
                 analyze_travel_expenditure(ds, currency=args.currency, as_of_date=as_of_d, inflation_report=inf_r)
@@ -3895,6 +3838,16 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 scenario_country=args.scenario_country,
                 consolidation_currency=args.comparison_currency,
             )
+            if feat == "financial-forecast":
+                return {"ok": True, **ff_r}
+            bud_r = recommend_budgets(
+                ds,
+                subscription_report=subs_r,
+                inflation_report=inf_r,
+                currency=args.currency,
+                country=args.country,
+                as_of_date=as_of_d,
+            )
             return {
                 "ok": True,
                 **analyze_savings_goals(
@@ -3907,6 +3860,19 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                     as_of_date=as_of_d,
                     horizon_cycles=args.horizon_cycles,
                     horizon_days=args.horizon_days,
+                ),
+            }
+        if feat == "debts":
+            return {
+                "ok": True,
+                **analyze_debts(
+                    ds,
+                    currency=args.currency,
+                    counterparty=args.counterparty,
+                    as_of_date=as_of_d,
+                    approaching_days=args.approaching_days,
+                    include_closed=not bool(args.open_only),
+                    max_obligations=args.max_obligations,
                 ),
             }
         raise ValueError(f"Unsupported intelligence feature: {feat}")

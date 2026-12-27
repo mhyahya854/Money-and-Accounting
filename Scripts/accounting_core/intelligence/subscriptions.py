@@ -56,6 +56,7 @@ from .dataset import (
     normalize_key,
     pct,
     q2,
+    q2_fast as _q2_fast,
 )
 from .fava_primitives import ONE_DAY
 
@@ -121,15 +122,6 @@ _GENERIC_NAME_STOPWORDS = frozenset(
         "offer", "coupon", "renewal", "renew", "upgrade",
     }
 )
-
-
-def _q2_fast(val: Any) -> Decimal:
-    """Return exact Decimal without `to_decimal` overhead when already a finite Decimal."""
-    if isinstance(val, Decimal) and val.is_finite():
-        exp = val.as_tuple().exponent
-        if isinstance(exp, int) and exp >= -2:
-            return val
-    return q2(val)
 
 
 def _is_subscription_account(account_name: str, display_name: str) -> bool:

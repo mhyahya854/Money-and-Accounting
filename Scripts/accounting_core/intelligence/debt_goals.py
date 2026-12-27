@@ -1970,6 +1970,49 @@ def _extract_dated_opportunities(
     return opps, h_end, tot_cap, tot_cap, D_ZERO, bool(exp_sc.get("shortfall_date"))
 
 
+def _sum_contributions_by_date(events: Sequence[Dict[str, Any]], deadline: date) -> Decimal:
+    return q2(sum((q2(ev["amount"]) for ev in events if date.fromisoformat(ev["date"]) <= deadline), D_ZERO))
+
+
+def _build_sim_pool_result(
+    *,
+    sim_rem: Dict[str, Decimal],
+    tot_feas: Dict[str, Decimal],
+    tot_unfunded: Dict[str, Decimal],
+    next_feas: Dict[str, Optional[Decimal]],
+    comp_date: Dict[str, Optional[date]],
+    comp_cycles: Dict[str, Optional[int]],
+    partial_final: Dict[str, bool],
+    contrib_events: Dict[str, List[Dict[str, Any]]],
+    basis_used: Dict[str, str],
+    opp_dates: List[date],
+    opp_ledger: List[Dict[str, Any]],
+    tot_alloc_all: Decimal,
+    final_safe_cap: Optional[Decimal],
+    all_opp_ok: bool,
+    horizon_ok: bool,
+    per_goal_ok: bool,
+) -> Dict[str, Any]:
+    return {
+        "remaining_at_horizon_end": sim_rem,
+        "feasible_in_horizon": tot_feas,
+        "unfunded_planned_in_horizon": tot_unfunded,
+        "feasible_next_contribution": next_feas,
+        "projected_completion_date": comp_date,
+        "projected_completion_cycles": comp_cycles,
+        "partial_final_contribution": partial_final,
+        "contribution_events": contrib_events,
+        "contribution_basis_used": basis_used,
+        "opportunity_dates": opp_dates,
+        "opportunity_ledger": opp_ledger,
+        "total_feasible_allocated": tot_alloc_all,
+        "total_safe_capacity": final_safe_cap,
+        "per_opportunity_within_capacity": all_opp_ok,
+        "horizon_total_within_safe_capacity": horizon_ok,
+        "per_goal_reconciled": per_goal_ok,
+    }
+
+
 def _simulate_shared_goal_pool(
     *,
     eligible_goals: Sequence[SavingsGoalPointInTimeState],
@@ -2009,24 +2052,13 @@ def _simulate_shared_goal_pool(
         parsed_opps.append((od, fl_val, opp))
 
     if not balances_known or not parsed_opps or all(fl is None for _, fl, _ in parsed_opps):
-        return {
-            "remaining_at_horizon_end": sim_rem,
-            "feasible_in_horizon": tot_feas,
-            "unfunded_planned_in_horizon": tot_unfunded,
-            "feasible_next_contribution": next_feas,
-            "projected_completion_date": comp_date,
-            "projected_completion_cycles": comp_cycles,
-            "partial_final_contribution": partial_final,
-            "contribution_events": contrib_events,
-            "contribution_basis_used": basis_used,
-            "opportunity_dates": [od for od, _, _ in parsed_opps],
-            "opportunity_ledger": [],
-            "total_feasible_allocated": D_ZERO,
-            "total_safe_capacity": None,
-            "per_opportunity_within_capacity": True,
-            "horizon_total_within_safe_capacity": True,
-            "per_goal_reconciled": True,
-        }
+        return _build_sim_pool_result(
+            sim_rem=sim_rem, tot_feas=tot_feas, tot_unfunded=tot_unfunded, next_feas=next_feas,
+            comp_date=comp_date, comp_cycles=comp_cycles, partial_final=partial_final,
+            contrib_events=contrib_events, basis_used=basis_used,
+            opp_dates=[od for od, _, _ in parsed_opps], opp_ledger=[],
+            tot_alloc_all=D_ZERO, final_safe_cap=None, all_opp_ok=True, horizon_ok=True, per_goal_ok=True,
+        )
 
     cum_used = D_ZERO
     opp_ledger: List[Dict[str, Any]] = []
@@ -2136,24 +2168,16 @@ def _simulate_shared_goal_pool(
         q2(tot_feas[g.goal_id] + sim_rem[g.goal_id]) == max(D_ZERO, q2(remaining_by_gid.get(g.goal_id, D_ZERO)))
         for g in ordered
     )
-    return {
-        "remaining_at_horizon_end": sim_rem,
-        "feasible_in_horizon": tot_feas,
-        "unfunded_planned_in_horizon": tot_unfunded,
-        "feasible_next_contribution": next_feas,
-        "projected_completion_date": comp_date,
-        "projected_completion_cycles": comp_cycles,
-        "partial_final_contribution": partial_final,
-        "contribution_events": contrib_events,
-        "contribution_basis_used": basis_used,
-        "opportunity_dates": [od for od, _, _ in parsed_opps],
-        "opportunity_ledger": opp_ledger,
-        "total_feasible_allocated": tot_alloc_all,
-        "total_safe_capacity": final_safe_cap,
-        "per_opportunity_within_capacity": all_opp_ok,
-        "horizon_total_within_safe_capacity": tot_alloc_all <= final_safe_cap and tot_alloc_all == cum_used,
-        "per_goal_reconciled": per_goal_ok,
-    }
+    return _build_sim_pool_result(
+        sim_rem=sim_rem, tot_feas=tot_feas, tot_unfunded=tot_unfunded, next_feas=next_feas,
+        comp_date=comp_date, comp_cycles=comp_cycles, partial_final=partial_final,
+        contrib_events=contrib_events, basis_used=basis_used,
+        opp_dates=[od for od, _, _ in parsed_opps], opp_ledger=opp_ledger,
+        tot_alloc_all=tot_alloc_all, final_safe_cap=final_safe_cap,
+        all_opp_ok=all_opp_ok,
+        horizon_ok=(tot_alloc_all <= final_safe_cap and tot_alloc_all == cum_used),
+        per_goal_ok=per_goal_ok,
+    )
 
 
 def analyze_savings_goals(
@@ -2641,15 +2665,8 @@ def analyze_savings_goals(
                         elif cycles_until_dl == 0:
                             dl_shortfall_repr = rem_repr
                         else:
-                            feas_by_dl_repr = q2(
-                                sum(
-                                    (
-                                        q2(ev["amount"])
-                                        for ev in sim_repr["contribution_events"].get(g.goal_id, [])
-                                        if date.fromisoformat(ev["date"]) <= td
-                                    ),
-                                    D_ZERO,
-                                )
+                            feas_by_dl_repr = _sum_contributions_by_date(
+                                sim_repr["contribution_events"].get(g.goal_id, ()), td
                             )
                             dl_shortfall_repr = max(D_ZERO, q2(rem_repr - feas_by_dl_repr))
                     if td >= eff_as_of:
@@ -2775,22 +2792,10 @@ def analyze_savings_goals(
                             on_track = None
                             deadline_status = "unknown_starting_balance"
                         else:
-                            feas_by_dl = q2(
-                                sum(
-                                    (q2(ev["amount"]) for ev in g_events if date.fromisoformat(ev["date"]) <= td),
-                                    D_ZERO,
-                                )
-                            )
+                            feas_by_dl = _sum_contributions_by_date(g_events, td)
                             dl_shortfall = max(D_ZERO, q2(rem - feas_by_dl))
-                            feas_by_dl_repr = q2(
-                                sum(
-                                    (
-                                        q2(ev["amount"])
-                                        for ev in sim_repr["contribution_events"].get(g.goal_id, [])
-                                        if date.fromisoformat(ev["date"]) <= td
-                                    ),
-                                    D_ZERO,
-                                )
+                            feas_by_dl_repr = _sum_contributions_by_date(
+                                sim_repr["contribution_events"].get(g.goal_id, ()), td
                             )
                             dl_shortfall_repr = max(D_ZERO, q2(rem_repr - feas_by_dl_repr))
                             on_track = dl_shortfall == D_ZERO

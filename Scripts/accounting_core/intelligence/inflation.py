@@ -27,11 +27,13 @@ from .dataset import (
     IntelligenceDataset,
     TxEntry,
     TxSpendingEffect,
+    _parse_iso_date_opt as _parse_iso_date_strict,
     classify_tx_spending,
     infer_income_cycles,
     normalize_key,
     pct,
     q2,
+    q2_fast as _q2_fast,
     q4,
     resolve_savings_goal_as_of,
     safe_div,
@@ -273,20 +275,6 @@ def _parse_num_token(tok: str) -> Optional[Decimal]:
         return None
 
 
-def _parse_iso_date_strict(raw: Any) -> Optional[date]:
-    if raw is None or isinstance(raw, (bool, datetime)):
-        return None
-    if isinstance(raw, date):
-        return raw
-    text = str(raw).strip()
-    if not text:
-        return None
-    try:
-        return date.fromisoformat(text)
-    except ValueError:
-        return None
-
-
 def validate_goal_inline_quote(
     amount_raw: Any,
     date_raw: Any,
@@ -332,12 +320,6 @@ def _ceil_cycles(remaining: Decimal, per_cycle: Decimal) -> int:
 def _ceil_money(num: Decimal, den: Decimal) -> Decimal:
     """Exact Decimal division rounded UP to 0.01 so `cycles * contribution >= remaining`."""
     return (num / den).quantize(_D_Q2, rounding=ROUND_CEILING)
-
-
-def _q2_fast(val: Any) -> Decimal:
-    if isinstance(val, Decimal) and val.is_finite() and val.as_tuple().exponent == -2:
-        return val
-    return q2(val)
 
 
 def _norm_key_fast(text: Optional[str]) -> str:

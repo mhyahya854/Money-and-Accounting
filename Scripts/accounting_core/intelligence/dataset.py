@@ -152,6 +152,13 @@ def q2(value: Decimal | int | str) -> Decimal:
     return quantize_money(value)
 
 
+def q2_fast(val: Any) -> Decimal:
+    """Return `val` directly when already a finite 2-dp Decimal, else `q2(val)`."""
+    if isinstance(val, Decimal) and val.is_finite() and val.as_tuple().exponent == -2:
+        return val
+    return q2(val)
+
+
 def q4(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
@@ -1726,7 +1733,7 @@ def personal_item_weights(tx: TransactionRecord) -> List[Decimal]:
     has_non_shared = any((it.category or "").strip() != "Shared Payments" for it in tx.items)
     if has_non_shared:
         return [
-            D_ZERO if (it.category or "").strip() == "Shared Payments" else q2(it.final_price)
+            D_ZERO if (it.category or "").strip() == "Shared Payments" else q2_fast(it.final_price)
             for it in tx.items
         ]
-    return [q2(it.final_price) for it in tx.items]
+    return [q2_fast(it.final_price) for it in tx.items]

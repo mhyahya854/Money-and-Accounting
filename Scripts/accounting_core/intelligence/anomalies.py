@@ -1593,6 +1593,10 @@ def detect_anomalies(
 
     # Single chronological pass over canonical spending entries
     has_travel_periods = bool(travel_periods)
+    travel_periods_by_ctry: Dict[str, List[Tuple[date, date, Optional[date]]]] = defaultdict(list)
+    for pc, ps, pe, cd in travel_periods:
+        travel_periods_by_ctry[pc].append((ps, pe, cd))
+    in_stay_cache: Dict[Tuple[str, date], bool] = {}
     for e, net_amt, refunded_amt in spending_entries:
         tx = e.tx
         tid = tx.transaction_id
@@ -1606,12 +1610,22 @@ def detect_anomalies(
         dt_full = datetime.combine(tx.local_date, tx.local_time)
         gross_amt = _q2_fast(tx.verified_total)
         m_key = _norm_cached(tx.merchant, norm_cache) if tx.merchant else ""
-        in_stay = bool(
-            has_travel_periods and ctry_lo != "unknown" and any(
-                pc == ctry_lo and ps <= tx.local_date <= pe and (not point_in_time or cd is None or cd <= tx.local_date)
-                for pc, ps, pe, cd in travel_periods
-            )
-        )
+        if has_travel_periods and ctry_lo != "unknown":
+            isk = (ctry_lo, tx.local_date)
+            cached_stay = in_stay_cache.get(isk)
+            if cached_stay is None:
+                c_periods = travel_periods_by_ctry.get(ctry_lo)
+                cached_stay = bool(
+                    c_periods and any(
+                        ps <= tx.local_date <= pe and (not point_in_time or cd is None or cd <= tx.local_date)
+                        for ps, pe, cd in c_periods
+                    )
+                )
+                if len(in_stay_cache) < _CACHE_LIMIT:
+                    in_stay_cache[isk] = cached_stay
+            in_stay = cached_stay
+        else:
+            in_stay = False
 
         # 0. Cycle-category item-level allocation (exact 2-dp Decimal sum)
         cyc = (tx.income_cycle or "").strip()

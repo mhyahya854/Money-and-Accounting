@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -241,6 +242,7 @@ class TravelLocationHint:
     source_note: str = "Journal Travel Location-Timeline.json (advisory only)"
 
 
+@lru_cache(maxsize=64)
 def _parse_offset(offset_str: str) -> Optional[timezone]:
     """Parse an explicit UTC offset in valid real-world range [-12:00, +14:00], or return None."""
     text = offset_str.strip().upper()

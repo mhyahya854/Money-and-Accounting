@@ -56,6 +56,7 @@ from .dataset import (
     RECEIVABLE_OBLIGATION_TYPES,
     REFUND_TRANSACTION_TYPES,
     TxEntry,
+    _parse_iso_date_opt as _parse_iso_opt,
     classify_tx_spending,
     evaluate_obligation_as_of,
     evaluate_obligation_state_as_of,
@@ -121,15 +122,6 @@ def _extract_tx_category_amounts(tx: Any, net: Decimal, allocate_fn) -> Sequence
             if cat:
                 by_cat[cat] = by_cat.get(cat, D_ZERO) + amt
     return tuple(by_cat.items())
-
-
-def _parse_iso_opt(raw: Any) -> Optional[date]:
-    if not raw:
-        return None
-    try:
-        return date.fromisoformat(str(raw).strip())
-    except ValueError:
-        return None
 
 
 def _weighted_median(sorted_pairs: Sequence[Tuple[Decimal, int]], total_n: int) -> Optional[Decimal]:

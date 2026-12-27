@@ -1899,20 +1899,25 @@ def _render_savings_goals_html_section(sg: Dict[str, Any]) -> str:
                 + "</table>"
             )
 
-        all_notes: List[str] = list(cdata.get("disclosures") or [])
-        for g in glist:
-            for d_msg in g.get("shortfall_disclosures") or ():
-                all_notes.append(f"{g['name']}: {d_msg}")
-            if g.get("horizon_limit_disclosure"):
-                all_notes.append(f"{g['name']}: {g['horizon_limit_disclosure']}")
-            for u_msg in g.get("uncertainty_notes") or ():
-                all_notes.append(f"{g['name']}: {u_msg}")
-        for qi in cdata.get("quote_validation_issues") or ():
-            all_notes.append(f"Quote excluded ({qi.get('goal_id', '?')}): {qi.get('reason', 'invalid')}")
+        all_notes = _collect_savings_goal_notes(cdata, glist)
         if all_notes:
             parts.append("<ul>" + "".join(f"<li>{html.escape(str(n))}</li>" for n in all_notes[:50]) + "</ul>")
 
     return "\n".join(parts)
+
+
+def _collect_savings_goal_notes(cdata: Dict[str, Any], glist: Sequence[Dict[str, Any]]) -> List[str]:
+    notes: List[str] = list(cdata.get("disclosures") or [])
+    for g in glist:
+        for d_msg in g.get("shortfall_disclosures") or ():
+            notes.append(f"{g['name']}: {d_msg}")
+        if g.get("horizon_limit_disclosure"):
+            notes.append(f"{g['name']}: {g['horizon_limit_disclosure']}")
+        for u_msg in g.get("uncertainty_notes") or ():
+            notes.append(f"{g['name']}: {u_msg}")
+    for qi in cdata.get("quote_validation_issues") or ():
+        notes.append(f"Quote excluded ({qi.get('goal_id', '?')}): {qi.get('reason', 'invalid')}")
+    return notes
 
 
 def _write_savings_goals_excel_sheet(ws_sg, sg: Dict[str, Any]) -> None:
@@ -2060,16 +2065,7 @@ def _write_savings_goals_excel_sheet(ws_sg, sg: Dict[str, Any]) -> None:
                 r += 1
             r += 1
 
-        all_notes: List[str] = list(cdata.get("disclosures") or [])
-        for g in glist:
-            for d_msg in g.get("shortfall_disclosures") or ():
-                all_notes.append(f"{g['name']}: {d_msg}")
-            if g.get("horizon_limit_disclosure"):
-                all_notes.append(f"{g['name']}: {g['horizon_limit_disclosure']}")
-            for u_msg in g.get("uncertainty_notes") or ():
-                all_notes.append(f"{g['name']}: {u_msg}")
-        for qi in cdata.get("quote_validation_issues") or ():
-            all_notes.append(f"Quote excluded ({qi.get('goal_id', '?')}): {qi.get('reason', 'invalid')}")
+        all_notes = _collect_savings_goal_notes(cdata, glist)
         if all_notes:
             set_text_cell(ws_sg, r, 1, f"Disclosures & Limitations ({ccy})").font = _BOLD_FONT
             r += 1
