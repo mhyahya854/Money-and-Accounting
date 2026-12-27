@@ -225,6 +225,37 @@ def _save_rebuilt_cycle_and_json(
     write_transaction_json(orig_ev_dir, orig_tx)
 
 
+def _locate_obligation_context(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    original_tx_id: str,
+    obligation_id: str,
+) -> Tuple[Dict[str, Any], AccountRecord, List[TransactionRecord], Dict[str, Optional[str]], TransactionRecord, ObligationRecord]:
+    """Locate an obligation in canonical Excel and reload its full cycle transactions."""
+    matches = [
+        item
+        for item in find_all_obligations(paths, registry, only_open=False)
+        if tx_ids_equivalent(str(item["transaction_id"]), str(original_tx_id))
+        and item["obligation"].obligation_id == obligation_id
+    ]
+    if not matches:
+        raise KeyError(
+            f"Obligation '{obligation_id}' on Transaction '{original_tx_id}' not found in canonical workbooks."
+        )
+    entry = matches[0]
+    orig_acc = registry.get_account(entry["account_id"])
+    assert orig_acc is not None
+    cycle_txs, links = _reload_cycle_transactions_from_excel(
+        paths, orig_acc, entry["year"], entry["income_cycle"]
+    )
+    orig_tx = next((t for t in cycle_txs if tx_ids_equivalent(t.transaction_id, str(original_tx_id))), None)
+    if orig_tx is None:
+        raise KeyError(f"Original transaction '{original_tx_id}' not found in {entry['workbook_path']}.")
+    target_ob = next((ob for ob in orig_tx.obligations if ob.obligation_id == obligation_id), None)
+    assert target_ob is not None
+    return entry, orig_acc, cycle_txs, links, orig_tx, target_ob
+
+
 def apply_settlement_to_obligation(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -239,36 +270,11 @@ def apply_settlement_to_obligation(
     """Apply a full/partial settlement, deposit return, or forfeiture directly to canonical Excel
     and synchronize the paired JSON sidecar without ever touching finalized HTML proofs.
     """
-    matches = [
-        item
-        for item in find_all_obligations(paths, registry, only_open=False)
-        if tx_ids_equivalent(str(item["transaction_id"]), str(original_tx_id))
-        and item["obligation"].obligation_id == obligation_id
-    ]
-    if not matches:
-        raise KeyError(
-            f"Obligation '{obligation_id}' on Transaction '{original_tx_id}' not found in canonical workbooks."
-        )
-
-    entry = matches[0]
+    entry, orig_acc, cycle_txs, links, orig_tx, target_ob = _locate_obligation_context(
+        paths, registry, original_tx_id, obligation_id
+    )
     orig_wb_path: Path = entry["workbook_path"]
     orig_ev_dir: Path = entry["evidence_dir"]
-    orig_acc = registry.get_account(entry["account_id"])
-    assert orig_acc is not None
-
-    cycle_txs, links = _reload_cycle_transactions_from_excel(
-        paths, orig_acc, entry["year"], entry["income_cycle"]
-    )
-    orig_tx = next((t for t in cycle_txs if tx_ids_equivalent(t.transaction_id, str(original_tx_id))), None)
-    if orig_tx is None:
-        raise KeyError(f"Original transaction '{original_tx_id}' not found in {orig_wb_path}.")
-
-    target_ob: Optional[ObligationRecord] = None
-    for ob in orig_tx.obligations:
-        if ob.obligation_id == obligation_id:
-            target_ob = ob
-            break
-    assert target_ob is not None
 
     if target_ob.currency.upper() != settlement_tx.currency.upper():
         raise ValueError(
@@ -326,50 +332,26 @@ def apply_settlement_to_obligation(
                 f"was already applied to obligation '{obligation_id}'."
             )
 
+    default_note_verb = "Forfeited" if is_forfeiture else ("Written off" if is_write_off else "Settled")
+    ev_rec = SettlementPaymentRecord(
+        settlement_tx_id=settlement_tx.transaction_id,
+        amount=amt,
+        local_date=settlement_tx.local_date.isoformat(),
+        local_time=settlement_tx.local_time.strftime("%H:%M:%S"),
+        country=settlement_tx.country,
+        target_sheet=target_sheet,
+        target_workbook_rel=target_wb_rel,
+        note=note or f"{default_note_verb} via Transaction {settlement_tx.transaction_id}",
+        event_type=event_type,
+    )
     if is_forfeiture:
-        target_ob.adjustments.append(
-            SettlementPaymentRecord(
-                settlement_tx_id=settlement_tx.transaction_id,
-                amount=amt,
-                local_date=settlement_tx.local_date.isoformat(),
-                local_time=settlement_tx.local_time.strftime("%H:%M:%S"),
-                country=settlement_tx.country,
-                target_sheet=target_sheet,
-                target_workbook_rel=target_wb_rel,
-                note=note or f"Forfeited via Transaction {settlement_tx.transaction_id}",
-                event_type="forfeiture",
-            )
-        )
+        target_ob.adjustments.append(ev_rec)
         target_ob.forfeited_amount = quantize_money(target_ob.forfeited_amount + amt)
     elif is_write_off:
-        target_ob.adjustments.append(
-            SettlementPaymentRecord(
-                settlement_tx_id=settlement_tx.transaction_id,
-                amount=amt,
-                local_date=settlement_tx.local_date.isoformat(),
-                local_time=settlement_tx.local_time.strftime("%H:%M:%S"),
-                country=settlement_tx.country,
-                target_sheet=target_sheet,
-                target_workbook_rel=target_wb_rel,
-                note=note or f"Written off via Transaction {settlement_tx.transaction_id}",
-                event_type="write_off",
-            )
-        )
+        target_ob.adjustments.append(ev_rec)
         target_ob.written_off_amount = quantize_money(target_ob.written_off_amount + amt)
     else:
-        target_ob.settlements.append(
-            SettlementPaymentRecord(
-                settlement_tx_id=settlement_tx.transaction_id,
-                amount=amt,
-                local_date=settlement_tx.local_date.isoformat(),
-                local_time=settlement_tx.local_time.strftime("%H:%M:%S"),
-                country=settlement_tx.country,
-                target_sheet=target_sheet,
-                target_workbook_rel=target_wb_rel,
-                note=note or f"Settled via Transaction {settlement_tx.transaction_id}",
-                event_type="settlement",
-            )
-        )
+        target_ob.settlements.append(ev_rec)
 
     if settlement_tx.transaction_id not in orig_tx.related_transaction_ids:
         orig_tx.related_transaction_ids.append(settlement_tx.transaction_id)
@@ -426,31 +408,11 @@ def update_obligation_due_date(
     with ExecutionLock(paths.temporary_dir, owner_script="update_obligation_due_date"):
         assert_no_unresolved_recovery_state(paths, operation="update_obligation_due_date")
 
-        matches = [
-            item
-            for item in find_all_obligations(paths, registry, only_open=False)
-            if tx_ids_equivalent(str(item["transaction_id"]), str(original_tx_id))
-            and item["obligation"].obligation_id == obligation_id
-        ]
-        if not matches:
-            raise KeyError(
-                f"Obligation '{obligation_id}' on Transaction '{original_tx_id}' not found in canonical workbooks."
-            )
-
-        entry = matches[0]
+        entry, orig_acc, cycle_txs, links, orig_tx, target_ob = _locate_obligation_context(
+            paths, registry, original_tx_id, obligation_id
+        )
         orig_wb_path: Path = entry["workbook_path"]
         orig_ev_dir: Path = entry["evidence_dir"]
-        orig_acc = registry.get_account(entry["account_id"])
-        assert orig_acc is not None
-
-        cycle_txs, links = _reload_cycle_transactions_from_excel(
-            paths, orig_acc, entry["year"], entry["income_cycle"]
-        )
-        orig_tx = next((t for t in cycle_txs if tx_ids_equivalent(t.transaction_id, str(original_tx_id))), None)
-        if orig_tx is None:
-            raise KeyError(f"Original transaction '{original_tx_id}' not found in {orig_wb_path}.")
-        target_ob = next((ob for ob in orig_tx.obligations if ob.obligation_id == obligation_id), None)
-        assert target_ob is not None
 
         if (target_ob.obligation_type == "treat" or target_ob.status in ("TREAT", "NO REPAYMENT REQUIRED")) and normalized_due is not None:
             raise ValueError(

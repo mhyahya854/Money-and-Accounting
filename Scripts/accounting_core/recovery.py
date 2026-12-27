@@ -32,15 +32,17 @@ import openpyxl
 from .approvals import mark_approval_consumed
 from .constants import CLOSED_OBLIGATION_STATUSES, TRANSFER_TRANSACTION_TYPES
 from .excel_engine import (
+    _wb_has_content_or_formulas,
     collect_workbook_proof_hyperlinks,
+    find_transaction_blocks,
     parse_canonical_workbook,
     parse_master_workbook,
     sanitize_sheet_title,
     tx_record_to_canonical_occurrence,
     verify_transaction_math,
     verify_workbook_block_formula_semantics,
-    workbook_has_content_or_formulas,
 )
+from .fast_xlsx import load_fast_canonical_workbook
 from .formula_eval import (
     FormulaValidationResult,
     WorkbookFormulaEvaluator,
@@ -662,17 +664,15 @@ def scan_canonical_workbooks(
             wb_occs = list(cached_summary.get("occurrences") or [])
         else:
             try:
-                has_content = workbook_has_content_or_formulas(wb_path)
-                if not has_content:
-                    txs = []
-                    formula_res = FormulaValidationResult(ok=True, formula_count=0)
-                    empty_wb_shas[wb_key] = wb_sha
-                    lb_info: Dict[str, Any] = {}
-                else:
-                    from .fast_xlsx import load_fast_canonical_workbook
-
-                    wb = load_fast_canonical_workbook(wb_path, data_only=False)
-                    try:
+                wb = load_fast_canonical_workbook(wb_path, data_only=False)
+                try:
+                    has_content = _wb_has_content_or_formulas(wb)
+                    if not has_content:
+                        txs = []
+                        formula_res = FormulaValidationResult(ok=True, formula_count=0)
+                        empty_wb_shas[wb_key] = wb_sha
+                        lb_info: Dict[str, Any] = {}
+                    else:
                         ev = WorkbookFormulaEvaluator(wb)
                         formula_res = ev.evaluate_all()
                         preloaded = (wb, ev, formula_res)
@@ -716,8 +716,8 @@ def scan_canonical_workbooks(
                                 "cycle_to_sheet": cycle_to_sheet,
                                 "txs": txs,
                             }
-                    finally:
-                        wb.close()
+                finally:
+                    wb.close()
             except Exception as exc:
                 unreadable_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
                 continue
@@ -987,6 +987,7 @@ def _verify_single_account_wb(
     *,
     parse_txs: bool = False,
     skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
+    _open_wb: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Open an account workbook ONCE to run formula evaluation, LibreOffice check,
     semantic validation, hyperlink extraction, and optional canonical parsing.
@@ -995,7 +996,7 @@ def _verify_single_account_wb(
         skip_libreoffice_shas
         and (wb_path.resolve(), sha256_file(wb_path)) in skip_libreoffice_shas
     )
-    wb = openpyxl.load_workbook(wb_path, data_only=False)
+    wb = _open_wb if _open_wb is not None else load_fast_canonical_workbook(wb_path, data_only=False)
     try:
         ev = WorkbookFormulaEvaluator(wb)
         eval_res = ev.evaluate_all()
@@ -1022,8 +1023,6 @@ def _verify_single_account_wb(
             h4_v = ev.get_cell_value(sn, "H4")
             if first_open is None and h4_v is not None:
                 first_open = quantize_money(h4_v)
-            blks = []
-            from .excel_engine import find_transaction_blocks
             blks = find_transaction_blocks(ws)
             if blks:
                 v_last = ev.get_cell_value(sn, f"H{blks[-1]['bal_after_row']}")
@@ -1038,7 +1037,8 @@ def _verify_single_account_wb(
                 wb_path, account, project_root=project_root, _preloaded=preloaded
             )
     finally:
-        wb.close()
+        if _open_wb is None:
+            wb.close()
     return {
         "eval_res": eval_res,
         "formula_res": formula_res,
@@ -1062,7 +1062,7 @@ def _verify_single_master_wb(
         skip_libreoffice_shas
         and (master_path.resolve(), sha256_file(master_path)) in skip_libreoffice_shas
     )
-    wb = openpyxl.load_workbook(master_path, data_only=False)
+    wb = load_fast_canonical_workbook(master_path, data_only=False)
     try:
         ev = WorkbookFormulaEvaluator(wb)
         eval_res = ev.evaluate_all()
@@ -1429,52 +1429,37 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
     for acc, year_num, y_dir, wb_path in found_wbs:
         wb_rel = paths.to_relative_posix(wb_path)
         ev_dir = y_dir / "Transaction Evidence"
+        wb_loaded = None
         try:
-            has_content = workbook_has_content_or_formulas(wb_path)
-        except Exception as exc:
-            err_msg = format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc)
-            workbook_errors.append(err_msg)
-            scan_errors.append(err_msg)
-            all_ok = False
-            continue
-        if not has_content:
-            # Still inspect H4 opening balance on empty sheets for cross-year continuity
-            try:
-                wb_empty = openpyxl.load_workbook(wb_path, data_only=False)
-                try:
-                    ev_e = WorkbookFormulaEvaluator(wb_empty)
-                    open_b: Optional[Decimal] = None
-                    close_b: Optional[Decimal] = None
-                    prev_sn_empty: Optional[str] = None
-                    for sn in wb_empty.sheetnames:
-                        h4_v = ev_e.get_cell_value(sn, "H4")
-                        cur_b = quantize_money(h4_v) if h4_v is not None else None
-                        if open_b is None and cur_b is not None:
-                            open_b = cur_b
-                        if close_b is not None and cur_b is not None and cur_b != close_b:
-                            workbook_errors.append(
-                                f"[{acc.display_name}] Balance continuity broken across sheets in {wb_path.name}: "
-                                f"sheet '{prev_sn_empty}' closed at {close_b:.2f}, but sheet '{sn}' opens at {cur_b:.2f}."
-                            )
-                            all_ok = False
-                        if cur_b is not None:
-                            close_b = cur_b
-                            prev_sn_empty = sn
-                    account_year_balances.setdefault(acc.account_id, []).append(
-                        (year_num, open_b, close_b, acc.display_name)
-                    )
-                finally:
-                    wb_empty.close()
-            except Exception as exc:
-                err_msg = format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc)
-                workbook_errors.append(err_msg)
-                scan_errors.append(err_msg)
-                all_ok = False
-            continue
+            wb_loaded = load_fast_canonical_workbook(wb_path, data_only=False)
+            has_content = _wb_has_content_or_formulas(wb_loaded)
+            if not has_content:
+                # Still inspect H4 opening balance on empty sheets for cross-year continuity
+                ev_e = WorkbookFormulaEvaluator(wb_loaded)
+                open_b: Optional[Decimal] = None
+                close_b: Optional[Decimal] = None
+                prev_sn_empty: Optional[str] = None
+                for sn in wb_loaded.sheetnames:
+                    h4_v = ev_e.get_cell_value(sn, "H4")
+                    cur_b = quantize_money(h4_v) if h4_v is not None else None
+                    if open_b is None and cur_b is not None:
+                        open_b = cur_b
+                    if close_b is not None and cur_b is not None and cur_b != close_b:
+                        workbook_errors.append(
+                            f"[{acc.display_name}] Balance continuity broken across sheets in {wb_path.name}: "
+                            f"sheet '{prev_sn_empty}' closed at {close_b:.2f}, but sheet '{sn}' opens at {cur_b:.2f}."
+                        )
+                        all_ok = False
+                    if cur_b is not None:
+                        close_b = cur_b
+                        prev_sn_empty = sn
+                account_year_balances.setdefault(acc.account_id, []).append(
+                    (year_num, open_b, close_b, acc.display_name)
+                )
+                continue
 
-        try:
             wb_info = _verify_single_account_wb(
-                wb_path, account=acc, project_root=paths.root, parse_txs=True
+                wb_path, account=acc, project_root=paths.root, parse_txs=True, _open_wb=wb_loaded
             )
         except Exception as exc:
             err_msg = format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc)
@@ -1482,6 +1467,9 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
             scan_errors.append(err_msg)
             all_ok = False
             continue
+        finally:
+            if wb_loaded is not None:
+                wb_loaded.close()
 
         wb_verified[wb_path.resolve()] = wb_info
         account_year_balances.setdefault(acc.account_id, []).append(

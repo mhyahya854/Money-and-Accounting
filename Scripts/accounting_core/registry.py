@@ -524,7 +524,12 @@ class AccountRegistry:
         sha = hashlib.sha256(raw_bytes).hexdigest()
         if sha == self._snap_sha:
             return
-        wb = self._load_wb()
+        try:
+            wb = load_fast_canonical_workbook(self.registry_path, data_only=False)
+        except PermissionError as exc:
+            raise PermissionError(
+                f"Account Registry is locked or open in another application: {self.registry_path}"
+            ) from exc
         try:
             self._snap_accounts = self._accounts_from_wb(wb, include_closed=True)
             ws_state = wb["System State"]
@@ -1099,7 +1104,7 @@ class AccountRegistry:
                     for key, (yr, arch_path, yr_rows) in planned_targets.items():
                         existing_entries: List[Dict[str, Any]] = []
                         if arch_path.exists():
-                            awb = openpyxl.load_workbook(arch_path, data_only=False)
+                            awb = load_fast_canonical_workbook(arch_path, data_only=False)
                             try:
                                 aws = awb["Number Reservations"]
                                 raw_ex: List[Tuple[int, Tuple[Any, ...]]] = []

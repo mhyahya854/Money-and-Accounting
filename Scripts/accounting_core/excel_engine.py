@@ -433,6 +433,35 @@ def _setup_sheet_layout(
     _configure_print_setup(ws)
 
 
+def _create_blank_workbook(
+    target_path: Path,
+    *,
+    year: int,
+    cycle_title: str,
+    account_display: str,
+    currency: str,
+    opening_balance: Optional[Decimal] = None,
+    is_master: bool = False,
+) -> Path:
+    wb = openpyxl.Workbook()
+    try:
+        ws = wb.active
+        ws.title = sanitize_sheet_title("Uninitialized Cycle" if "Uninitialized" in cycle_title else cycle_title)
+        _setup_sheet_layout(
+            ws=ws,
+            year=year,
+            cycle_title=cycle_title,
+            account_display=account_display,
+            currency=currency,
+            opening_balance=opening_balance,
+            is_master=is_master,
+        )
+        atomic_save_workbook(wb, target_path)
+    finally:
+        wb.close()
+    return target_path
+
+
 def create_blank_account_workbook(
     target_path: Path,
     year: int = 2026,
@@ -441,11 +470,8 @@ def create_blank_account_workbook(
     cycle_title: str = "[Income Cycle — Uninitialized]",
     opening_balance: Optional[Decimal] = None,
 ) -> Path:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = sanitize_sheet_title("Uninitialized Cycle" if "Uninitialized" in cycle_title else cycle_title)
-    _setup_sheet_layout(
-        ws=ws,
+    return _create_blank_workbook(
+        target_path,
         year=year,
         cycle_title=cycle_title,
         account_display=account_display,
@@ -453,8 +479,6 @@ def create_blank_account_workbook(
         opening_balance=opening_balance,
         is_master=False,
     )
-    atomic_save_workbook(wb, target_path)
-    return target_path
 
 
 def create_blank_master_workbook(
@@ -462,19 +486,14 @@ def create_blank_master_workbook(
     year: int = 2026,
     cycle_title: str = "[Income Cycle — Uninitialized]",
 ) -> Path:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = sanitize_sheet_title("Uninitialized Cycle" if "Uninitialized" in cycle_title else cycle_title)
-    _setup_sheet_layout(
-        ws=ws,
+    return _create_blank_workbook(
+        target_path,
         year=year,
         cycle_title=cycle_title,
         account_display="All Accounts",
         currency="",
         is_master=True,
     )
-    atomic_save_workbook(wb, target_path)
-    return target_path
 
 
 def _is_row_empty(ws, row_idx: int) -> bool:
@@ -1809,29 +1828,34 @@ def _parse_proof_labels_to_evidence(
     return items
 
 
+def _wb_has_content_or_formulas(ro_wb: Any) -> bool:
+    """Fast read-only check on an already-open workbook for transaction blocks or formulas/errors."""
+    for sn in ro_wb.sheetnames:
+        rws = ro_wb[sn]
+        iter_pop = getattr(rws, "iter_populated_cells", None)
+        cells_iter = (
+            iter_pop()
+            if callable(iter_pop)
+            else (cell for row in rws.iter_rows(min_row=1, max_col=10) for cell in row)
+        )
+        for cell in cells_iter:
+            if cell.column > 10:
+                continue
+            v = cell.value
+            if cell.column == 2 and isinstance(v, str) and v.strip().startswith("TRANSACTION "):
+                return True
+            if cell.data_type == "f" and isinstance(v, str) and v.startswith("="):
+                return True
+            if isinstance(v, str) and v.strip().startswith("#"):
+                return True
+    return False
+
+
 def workbook_has_content_or_formulas(workbook_path: Path) -> bool:
     """Fast read-only check whether a workbook contains any transaction blocks or formulas/errors."""
     ro_wb = load_fast_canonical_workbook(workbook_path, data_only=False)
     try:
-        for sn in ro_wb.sheetnames:
-            rws = ro_wb[sn]
-            iter_pop = getattr(rws, "iter_populated_cells", None)
-            cells_iter = (
-                iter_pop()
-                if callable(iter_pop)
-                else (cell for row in rws.iter_rows(min_row=1, max_col=10) for cell in row)
-            )
-            for cell in cells_iter:
-                if cell.column > 10:
-                    continue
-                v = cell.value
-                if cell.column == 2 and isinstance(v, str) and v.strip().startswith("TRANSACTION "):
-                    return True
-                if cell.data_type == "f" and isinstance(v, str) and v.startswith("="):
-                    return True
-                if isinstance(v, str) and v.strip().startswith("#"):
-                    return True
-        return False
+        return _wb_has_content_or_formulas(ro_wb)
     finally:
         ro_wb.close()
 
@@ -2248,9 +2272,10 @@ def parse_canonical_workbook(
     """
     owns_wb = _preloaded is None
     if owns_wb:
-        if not workbook_has_content_or_formulas(workbook_path) and out_latest_balances is None:
-            return [], FormulaValidationResult(ok=True, formula_count=0)
         wb = load_fast_canonical_workbook(workbook_path, data_only=False)
+        if out_latest_balances is None and not _wb_has_content_or_formulas(wb):
+            wb.close()
+            return [], FormulaValidationResult(ok=True, formula_count=0)
         evaluator = WorkbookFormulaEvaluator(wb)
         formula_res = evaluator.evaluate_all()
     else:

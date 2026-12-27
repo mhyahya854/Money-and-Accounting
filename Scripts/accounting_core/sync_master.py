@@ -31,6 +31,7 @@ import openpyxl
 
 from .approvals import approval_file_path, mark_approval_consumed, verify_master_overwrite_approval
 from .excel_engine import (
+    _wb_has_content_or_formulas,
     atomic_save_workbook,
     compute_workbook_financial_digest,
     create_blank_master_workbook,
@@ -38,7 +39,6 @@ from .excel_engine import (
     rebuild_sheet_with_transactions,
     tx_record_to_canonical_occurrence,
     verify_workbook_block_formula_semantics,
-    workbook_has_content_or_formulas,
 )
 from .fast_xlsx import accelerate_workbook_styles, load_fast_canonical_workbook
 from .formula_eval import WorkbookFormulaEvaluator, validate_workbook_formulas
@@ -312,17 +312,11 @@ def synchronize_master_workbook(
                     scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
                 continue
 
-            try:
-                has_content = workbook_has_content_or_formulas(wb_path)
-            except Exception as exc:
-                scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
-                continue
-            if not has_content:
-                continue
-
             acc_wb = None
             try:
                 acc_wb = load_fast_canonical_workbook(wb_path, data_only=False)
+                if not _wb_has_content_or_formulas(acc_wb):
+                    continue
                 ev = WorkbookFormulaEvaluator(acc_wb)
                 f_res = ev.evaluate_all()
                 preloaded = (acc_wb, ev, f_res)
