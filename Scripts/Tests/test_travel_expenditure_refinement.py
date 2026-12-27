@@ -189,6 +189,7 @@ def test_f7_01_verified_vs_inferred_periods_aliases_and_invalid_ranges(tmp_path:
     ds = build_dataset_from_records(
         project_root=tmp_path, accounts=[acc_myr, acc_sar], entries=entries,
         config=cfg, travel_timeline=timeline, as_of_date=date(2027, 2, 15),
+        canonical_start_date=date(2026, 12, 21),
     )
 
     # Reversed query range raises InvalidDateRangeError (subclass of ValueError)

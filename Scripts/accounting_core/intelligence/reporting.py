@@ -233,6 +233,9 @@ def generate_full_intelligence_report(
         "ok": len(dataset.scan_errors) == 0,
         "report_type": "money_and_accounting_financial_intelligence",
         "as_of_date": dataset.as_of_date.isoformat(),
+        "canonical_start_date": (
+            dataset.canonical_start_date.isoformat() if dataset.canonical_start_date is not None else None
+        ),
         "canonical_authority": "individual_account_excel_workbooks_read_only",
         "offline_ai_free": True,
         "scan_errors": list(dataset.scan_errors),
@@ -1245,6 +1248,8 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
     # 10. Savings Goals
     sections.append(_render_savings_goals_html_section(feats["10_savings_goals"]))
 
+    cutoff_str = report.get("canonical_start_date")
+    hist_label = f"Historical Excluded (&lt;{html.escape(str(cutoff_str))}):" if cutoff_str else "Historical Excluded:"
     doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1269,7 +1274,7 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
 <div class="meta">
   <strong>As-of Date:</strong> {html.escape(report['as_of_date'])} &nbsp;|&nbsp;
   <strong>Canonical Transactions Analyzed:</strong> {report['canonical_transactions_analyzed']} &nbsp;|&nbsp;
-  <strong>Historical Excluded (&lt;2026-12-21):</strong> {report['historical_transactions_excluded']} &nbsp;|&nbsp;
+  <strong>{hist_label}</strong> {report['historical_transactions_excluded']} &nbsp;|&nbsp;
   <strong>Source:</strong> Read-only canonical Excel workbooks (100% offline, zero AI required)
 </div>
 {''.join(sections)}

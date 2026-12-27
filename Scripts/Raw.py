@@ -21,6 +21,7 @@ import sys
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -37,9 +38,9 @@ if __name__ == "__main__":
     reexec_in_local_venv(__file__)
 
 from accounting_core.constants import (  # noqa: E402
-    CANONICAL_START_DATE,
     EVIDENCE_TYPES,
     SUPPORTED_RAW_EXTENSIONS,
+    is_date_canonical,
 )
 from accounting_core.grouping import (  # noqa: E402
     RawEvidenceCandidate,
@@ -69,13 +70,15 @@ from accounting_core.workflow_engine import collect_existing_evidence_hashes  # 
 
 METADATA_FILENAME = ".raw_metadata.json"
 
-# Default home timezone of known institutions strictly for foreign-timestamp conflict detection
-_INSTITUTION_DEFAULT_TZ = {
-    "maybank": ("Asia/Kuala_Lumpur", "+08:00"),
-    "touch 'n go": ("Asia/Kuala_Lumpur", "+08:00"),
-    "d360": ("Asia/Riyadh", "+03:00"),
-    "stc bank": ("Asia/Riyadh", "+03:00"),
-}
+
+def _format_utc_offset(dt_aware: datetime) -> Optional[str]:
+    off = dt_aware.utcoffset()
+    if off is None:
+        return None
+    total_mins = int(off.total_seconds() // 60)
+    sign = "+" if total_mins >= 0 else "-"
+    total_mins = abs(total_mins)
+    return f"{sign}{total_mins // 60:02d}:{total_mins % 60:02d}"
 
 
 def _load_raw_metadata(raw_dir: Path) -> Dict[str, Any]:
@@ -102,21 +105,19 @@ def _save_raw_metadata(raw_dir: Path, metadata: Dict[str, Any]) -> None:
 
 def _check_foreign_bank_timestamp_conflict(
     paths: ProjectPaths,
-    institution: str,
     parsed: ParsedEvidenceInfo,
+    *,
+    ledger_timezone: Optional[str] = None,
 ) -> Optional[str]:
-    """Return warning reason if a bank-origin evidence timestamp appears to be in a foreign
-    bank timezone different from the owner's physical location (Audit #5).
+    """Return warning reason if a bank-origin evidence timestamp carries an explicit foreign
+    bank timezone/offset different from the owner's verified physical location (or configured
+    ledger timezone when no Travel timeline covers the event).
     """
     if not parsed.is_bank_origin_timestamp or parsed.local_date is None or parsed.local_time is None:
         return None
 
     bank_tz = parsed.detected_timezone
     bank_off = parsed.detected_utc_offset
-    if not bank_tz and not bank_off:
-        default_tz = _INSTITUTION_DEFAULT_TZ.get(institution.strip().lower())
-        if default_tz:
-            bank_tz, bank_off = default_tz
 
     hint = lookup_travel_location_verified(
         paths.journal_travel_timeline,
@@ -125,19 +126,27 @@ def _check_foreign_bank_timestamp_conflict(
         local_timezone=bank_tz,
         utc_offset=bank_off,
     )
-    if hint is None:
-        # If explicit foreign timezone tag differs from unknown physical location, leave pending
+    if hint is not None:
+        if hint.ambiguous:
+            return (
+                f"Bank-origin timestamp falls on travel transition date ({', '.join(hint.candidate_countries)}); "
+                "cannot safely stamp finalized local time without owner confirmation."
+            )
+        if hint.utc_offset and bank_off and hint.utc_offset != bank_off:
+            return (
+                f"Foreign bank timestamp detected ({bank_tz or bank_off}) while Travel timeline places "
+                f"owner in {hint.country} ({hint.utc_offset}). Left pending to avoid stamping unconverted bank time."
+            )
         return None
-    if hint.ambiguous:
-        return (
-            f"Bank-origin timestamp falls on travel transition date ({', '.join(hint.candidate_countries)}); "
-            "cannot safely stamp finalized local time without owner confirmation."
-        )
-    if hint.utc_offset and bank_off and hint.utc_offset != bank_off:
-        return (
-            f"Foreign bank timestamp detected ({bank_tz or bank_off}) while Travel timeline places "
-            f"owner in {hint.country} ({hint.utc_offset}). Left pending to avoid stamping unconverted bank time."
-        )
+
+    if ledger_timezone and bank_off:
+        ledger_dt = datetime.combine(parsed.local_date, parsed.local_time, tzinfo=ZoneInfo(ledger_timezone))
+        ledger_off = _format_utc_offset(ledger_dt)
+        if ledger_off and ledger_off != bank_off:
+            return (
+                f"Foreign bank timestamp detected ({bank_tz or bank_off}) differing from ledger timezone "
+                f"{ledger_timezone} ({ledger_off}). Left pending to avoid stamping unconverted bank date/time."
+            )
     return None
 
 
@@ -151,6 +160,8 @@ def _classify_raw_entry(
     metadata: Dict[str, Any],
     summary: Dict[str, Any],
     *,
+    canonical_start_date: date,
+    ledger_timezone: Optional[str] = None,
     canonical_txs: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[RawEvidenceCandidate]:
     """Triage one file inside an account's `Z-Raw/` into a grouping candidate or pending item."""
@@ -214,6 +225,19 @@ def _classify_raw_entry(
                 parsed.local_time = time(int(t_s[0:2]), int(t_s[2:4]), int(t_s[4:6]))
             if not parsed.evidence_type and pf:
                 parsed.evidence_type = pf["ev_type"]
+            if parsed.local_date is not None and not is_date_canonical(parsed.local_date, canonical_start_date):
+                summary["pending_verification"].append(
+                    {
+                        "account_id": acc.account_id,
+                        "account": acc.display_name,
+                        "filename": fpath.name,
+                        "reason": (
+                            f"Left pending for verification: historical date {parsed.local_date.isoformat()} "
+                            f"precedes canonical start {canonical_start_date.isoformat()} (must not consume canonical ID)"
+                        ),
+                    }
+                )
+                return None
             return RawEvidenceCandidate(
                 file_path=fpath,
                 sha256=f_sha,
@@ -227,6 +251,19 @@ def _classify_raw_entry(
                 ignore_standardized_filename=True,
             )
 
+        if pf and not is_date_canonical(date.fromisoformat(pf["date"]), canonical_start_date):
+            summary["pending_verification"].append(
+                {
+                    "account_id": acc.account_id,
+                    "account": acc.display_name,
+                    "filename": fpath.name,
+                    "reason": (
+                        f"Standardized file dated {pf['date']} precedes canonical start "
+                        f"{canonical_start_date.isoformat()} (must not consume canonical ID)."
+                    ),
+                }
+            )
+            return None
         ok_res, res_reason = (
             registry.validate_attached_reservation(pf["tx_id"], acc.account_id, canonical_txs=canonical_txs)
             if pf
@@ -329,12 +366,14 @@ def _classify_raw_entry(
         pending_reasons.append("transaction date missing from OCR")
     if parsed.local_time is None:
         pending_reasons.append("transaction time missing from OCR")
-    if parsed.local_date is not None and parsed.local_date < CANONICAL_START_DATE:
+    if parsed.local_date is not None and not is_date_canonical(parsed.local_date, canonical_start_date):
         pending_reasons.append(
             f"historical date {parsed.local_date.isoformat()} precedes canonical start "
-            f"{CANONICAL_START_DATE.isoformat()} (must not consume canonical ID)"
+            f"{canonical_start_date.isoformat()} (must not consume canonical ID)"
         )
-    tz_conflict = _check_foreign_bank_timestamp_conflict(paths, acc.institution, parsed)
+    tz_conflict = _check_foreign_bank_timestamp_conflict(
+        paths, parsed, ledger_timezone=ledger_timezone
+    )
     if tz_conflict:
         parsed.timestamp_requires_local_verification = True
         pending_reasons.append(tz_conflict)
@@ -381,6 +420,7 @@ def _rename_group_files(
     summary: Dict[str, Any],
     rename_cp_path: Path,
     *,
+    canonical_start_date: date,
     dry_run: bool,
     simulate_interrupt_during_rename: bool,
     canonical_txs: Optional[List[Dict[str, Any]]] = None,
@@ -415,6 +455,20 @@ def _rename_group_files(
         rep = grp.candidates[0]
         tx_date = rep.effective_date
         tx_time = rep.effective_time
+        if not is_date_canonical(tx_date, canonical_start_date):
+            names = ", ".join(c.file_path.name for c in unrenamed)
+            summary["pending_verification"].append(
+                {
+                    "account_id": acc.account_id,
+                    "account": acc.display_name,
+                    "filename": names,
+                    "reason": (
+                        f"Historical date {tx_date.isoformat()} precedes canonical start "
+                        f"{canonical_start_date.isoformat()} (must not consume canonical ID)."
+                    ),
+                }
+            )
+            return
         group_fp_src = "|".join(sorted(c.sha256 for c in grp.candidates))
         group_fp = hashlib.sha256(f"{acc.account_id}:{group_fp_src}".encode("utf-8")).hexdigest()[:32]
         orig_names = [c.original_filename or c.file_path.name for c in grp.candidates]
@@ -567,6 +621,12 @@ def process_raw_folders(
             assert_no_unresolved_recovery_state(
                 paths, operation="Raw.py evidence triage and transaction number reservation"
             )
+        canonical_start_date = registry.assert_ledger_compatible(
+            operation="Raw.py evidence triage"
+        )
+        ledger_timezone = registry.get_ledger_timezone()
+        summary["canonical_start_date"] = canonical_start_date.isoformat()
+        summary["ledger_timezone"] = ledger_timezone
         canonical_scan = scan_canonical_workbooks(paths, registry, use_derived_cache=True)
         scan_issues = list(canonical_scan.get("errors") or []) + list(
             canonical_scan.get("missing_workbooks") or []
@@ -576,6 +636,11 @@ def process_raw_folders(
                 summary["errors"].append({"account_id": None, "filename": None, "error": issue})
             summary["ok"] = False
             return summary
+        registry.assert_ledger_compatible(
+            operation="Raw.py evidence triage",
+            check_records=True,
+            canonical_txs=canonical_scan["occurrences"],
+        )
         committed_hashes = collect_existing_evidence_hashes(
             paths, registry, _pre_scanned_workbooks=canonical_scan
         )
@@ -600,6 +665,8 @@ def process_raw_folders(
                     committed_hashes,
                     metadata,
                     summary,
+                    canonical_start_date=canonical_start_date,
+                    ledger_timezone=ledger_timezone,
                     canonical_txs=canonical_scan["occurrences"],
                 )
                 if cand is not None:
@@ -630,6 +697,7 @@ def process_raw_folders(
                     metadata,
                     summary,
                     rename_cp_path,
+                    canonical_start_date=canonical_start_date,
                     dry_run=dry_run,
                     simulate_interrupt_during_rename=simulate_interrupt_during_rename,
                     canonical_txs=canonical_scan["occurrences"],

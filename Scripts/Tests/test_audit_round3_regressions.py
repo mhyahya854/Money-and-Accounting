@@ -89,8 +89,8 @@ from accounting_core.recovery import (  # noqa: E402
 from accounting_core.registry import (  # noqa: E402
     AccountRegistry,
     CanonicalIntegrityError,
-    create_account_registry_workbook,
 )
+from test_fixtures import create_seeded_test_registry  # noqa: E402
 from accounting_core.settlements import (  # noqa: E402
     find_all_obligations,
     find_all_obligations_detailed,
@@ -127,8 +127,8 @@ def sandbox(tmp_path: Path) -> Tuple[ProjectPaths, AccountRegistry, CategoryCata
     (root / "Master Records" / "2026").mkdir(parents=True)
 
     paths = ProjectPaths.discover(root)
-    create_account_registry_workbook(
-        paths.account_registry, include_initial_accounts=True, date_added="2026-12-16"
+    create_seeded_test_registry(
+        paths.account_registry, canonical_start_date="2026-12-21", date_added="2026-12-16"
     )
     reg = AccountRegistry(paths)
     for acc in reg.list_accounts(include_closed=True):

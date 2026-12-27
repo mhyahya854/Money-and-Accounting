@@ -1,8 +1,7 @@
 """Feature 3 — Subscription Intelligence (`subscriptions.py`).
 
 Detects and analyzes recurring subscriptions across ALL registered and future accounts
-(including dedicated subscription accounts such as D360 / Online Subscriptions, Wise,
-Maybank, Touch 'n Go, STC Bank, and future accounts) strictly read-only from canonical
+(bank accounts, e-wallets, cards, and multi-currency accounts) strictly read-only from canonical
 Excel workbooks using exact `Decimal` arithmetic.
 
 Adapts Actual Budget recurring-schedule detection primitives (`actual_forecast_primitives.py`,
@@ -525,7 +524,7 @@ def _split_provider_bucket(
                 stage3.append((c_key, c_disp, c_ents))
 
     # Step 3b: Distinguish concurrent multi-account duplicate subscriptions from genuine account migrations!
-    # Non-overlapping account ranges (e.g., Maybank Jan-Feb -> Wise Mar-Apr) stay ONE migrated subscription;
+    # Non-overlapping account ranges (e.g., Bank A Jan-Feb -> Bank B Mar-Apr) stay ONE migrated subscription;
     # overlapping multi-account streams (>= 2 charges each) split so duplicates across accounts are detected!
     stage3b: List[Tuple[str, str, List[TxEntry]]] = []
     for skey, disp, ents in stage3:

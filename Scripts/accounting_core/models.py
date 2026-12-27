@@ -15,7 +15,7 @@ from datetime import date, time
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 
-from .constants import CANONICAL_START_DATE, SCHEMA_VERSION, TRANSACTION_TYPES
+from .constants import SCHEMA_VERSION, TRANSACTION_TYPES
 from .money import ZERO, money_str, quantize_money, to_decimal
 
 VALID_SETTLEMENT_EVENT_TYPES = frozenset({"settlement", "forfeiture", "write_off"})
@@ -686,8 +686,6 @@ class TransactionRecord:
     schema_version: str = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        if self.is_canonical is None and self.local_date is not None:
-            self.is_canonical = self.local_date >= CANONICAL_START_DATE
         if not self.flow_direction:
             meta = TRANSACTION_TYPES.get(self.transaction_type, {})
             self.flow_direction = meta.get("flow", "outgoing")

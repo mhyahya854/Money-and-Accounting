@@ -367,8 +367,11 @@ def _locate_canonical_tx_for_cleanup(
             + "; ".join(missing_errs),
             errors=missing_errs,
         )
+    canonical_start_date = registry.get_canonical_start_date()
     for _, year_num, y_dir, wb_path in discovered_wbs:
-        txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+        txs, _ = parse_canonical_workbook(
+            wb_path, acc, project_root=paths.root, canonical_start_date=canonical_start_date
+        )
         for tx in txs:
             if tx_ids_equivalent(tx.transaction_id, transaction_id):
                 return tx, year_num, wb_path, y_dir / "Transaction Evidence"
@@ -901,6 +904,9 @@ def delete_approved_raw_evidence(
             ignore_checkpoint_paths=ignore_cps or None,
             ignore_cleanup_journal_paths=({j_path} if resuming_existing else None),
         )
+        canonical_start_date = registry.assert_ledger_compatible(
+            operation=f"delete approved raw evidence for Tx {norm_tx}"
+        )
 
         try:
             approval = load_deletion_approval(paths, approval_id, allow_consumed=resuming_existing)
@@ -1044,7 +1050,9 @@ def delete_approved_raw_evidence(
         ]
         completed_iso = datetime.now().isoformat(timespec="seconds")
 
-        txs_after, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+        txs_after, _ = parse_canonical_workbook(
+            wb_path, acc, project_root=paths.root, canonical_start_date=canonical_start_date
+        )
         target_tx = next((t for t in txs_after if tx_ids_equivalent(t.transaction_id, norm_tx)), None)
         if target_tx is None:
             raise RuntimeError(f"Canonical Excel transaction '{norm_tx}' unexpectedly disappeared during cleanup.")

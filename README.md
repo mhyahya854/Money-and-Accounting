@@ -9,42 +9,35 @@ A durable, self-contained, local-first personal accounting system designed to ru
 - **HTML** preserves lossless, immutable, 100% offline transaction proofs with byte-exact file extraction and complete multi-page PDF previews.
 - **AI is optional**: identical verified inputs produce identical accounting results whether operated manually, by a 360M-parameter local model, by a cloud AI, or by Python scripts alone.
 
-> **Current Status — Integrated Verification Complete on Windows (`733b0b9`; `194/194` Tests & Post-Refinement `800,000`-Transaction Rerun Passed; Live Accounting Not Yet Started):**
-> All live local workbooks (`13` development workbooks + `2` blank templates) remain blank/uninitialized and SHA-256 unchanged. Actual opening balances, opening account dates, initial income-cycle dates, cross-year cycle policy, and historical pre-21 December 2026 conventions remain intentionally deferred until authorized by the owner. See `Plan for the Finances.md` (Section `7.15`) for complete verified results on exact code SHA `733b0b962813bea00d0c333f8c08f37214770ea1` (repository-wide Ponytail pass, Stage 3 reliability corrections + independent read-only review, `194/194` full functional gate, and the post-refinement `800,000`-transaction / `30`-year isolated stress rerun).
+> **Multi-User Generic Ledger Setup:** A fresh clone contains **no personal accounts, opening balances, currencies, time zones, or embedded start dates**. Every owner initializes their own local ledger with an explicit ISO `YYYY-MM-DD` Canonical Accounting Start Date (`Transaction.py --command init-ledger --start-date YYYY-MM-DD`), adds their own accounts, and keeps all live financial workbooks strictly local (gitignored and guarded by `.githooks/pre-commit`).
 >
-> **Verification Scope & Platform Boundaries:** All automated checks (`194/194` collected/executed/passed, `0` failed, `0` skipped, `0` unexecuted in `42m 29s` on `733b0b9`), real offline local `PP-OCR` and `PaddleOCR-VL-1.8-0.9B` end-to-end workflows, isolated offline Windows `.venv` reconstruction, formula recalculation & visual rendering via open-source **LibreOffice Calc (`26.8.3.1`)** (tracked synthetic screenshots and visual inspection report in `Scripts/Tests/Audit_Round2_Visual_Report/VISUAL_INSPECTION_REPORT.md`), and the post-refinement `800,000`-transaction / `30`-year isolated stress rerun (`733b0b9`, `exit 0`, `6,826,565` account formulas + `563,896` representative Master formulas at `0` errors, all 10 refined features reconciled in `300.84s`, JSON/HTML/XLSX export in `18.53s`) were verified on **Windows x64 + LibreOffice Calc**. Results from Windows/LibreOffice are evidence for that environment only: Microsoft Excel is not installed on this workstation and has not been natively tested, and while CachyOS wheels (114/114), Arch system package closure (223/223), Python 3.11.9 standalone runtime, SHA-256 manifests, and `setup_cachyos.sh` (`OFFLINE_INSTALL=1`) are preserved and integrity-verified, native CachyOS installation and execution remain untested on a booted CachyOS machine. Software fault-injection tests verify process interruption, checkpoint ordering, rollback, retry, and restart rather than physical power-loss durability (`_fsync_directory` performs `os.fsync(dir_fd)` on POSIX and is a no-op on Windows `nt`).
+> **Verification Scope & Platform Boundaries:** Automated test suites, real offline local `PP-OCR` / `PaddleOCR-VL-1.8-0.9B` end-to-end checks, isolated offline Windows `.venv` reconstruction, formula recalculation & visual rendering via open-source **LibreOffice Calc (`26.8.3.1`)** (synthetic visual inspection report in `Scripts/Tests/Audit_Round2_Visual_Report/VISUAL_INSPECTION_REPORT.md`), and the `800,000`-transaction / `30`-year isolated stress suite have been verified on **Windows x64 + LibreOffice Calc**. Microsoft Excel is not installed on the verification workstation and has not been natively executed, and native CachyOS installation/execution remains untested on a booted CachyOS machine (offline package manifests and `setup_cachyos.sh` are preserved and checksum-verified). Software fault-injection tests verify process interruption, checkpoint ordering, rollback, retry, and restart rather than physical power-loss durability (`_fsync_directory` performs `os.fsync(dir_fd)` on POSIX and is a no-op on Windows `nt`).
 
 ---
 
 ## Folder Structure
 
 ```text
-Money and Accounting-data/
+Money and Accounting/
 ├── .gitignore
+├── .githooks/pre-commit
 ├── README.md
 ├── Money and Accounting - Rules.md
 ├── Money and Accounting - Categories and Subcategories.md
-├── Account Registry.xlsx
+├── Account Registry.xlsx                    # Local only (created by init-ledger; gitignored)
 │
-├── Master Records/
-│   └── 2026/
-│       └── 2026.xlsx
+├── Master Records/                          # Local derived yearly Master workbooks (gitignored)
+│   └── <YYYY>/
+│       └── <YYYY>.xlsx
 │
-├── Accounts/
-│   ├── D360/
-│   │   ├── Daily Purchases/
-│   │   ├── Online Subscriptions/
-│   │   └── Online Purchases/
-│   ├── Wise/
-│   │   ├── MYR/
-│   │   └── PKR/
-│   ├── Maybank/
-│   ├── Touch 'n Go/
-│   ├── STC Bank/
-│   └── Physical Cash/
-│       ├── SAR/
-│       ├── MYR/
-│       └── PKR/
+├── Accounts/                                # Local per-account folders created via Account Management (gitignored)
+│   └── <Institution>/
+│       └── <Account Name>/
+│           ├── <YYYY>/
+│           │   ├── <YYYY>.xlsx
+│           │   ├── Transaction Evidence/
+│           │   └── Bank Statements/
+│           └── Z-Raw/
 │
 └── Scripts/
     ├── Raw.py
@@ -57,10 +50,10 @@ Money and Accounting-data/
     │       ├── PP-OCR/
     │       └── PaddleOCR-VL/
     ├── Templates/
-    │   ├── Account Registry.xlsx
-    │   ├── Transaction.xlsx
-    │   ├── Transaction.json
-    │   └── Transaction Proof.html
+    │   ├── Account Registry.xlsx            # Blank generic template (0 accounts, blank start date)
+    │   ├── Transaction.xlsx                 # Blank generic template ([YYYY], [CURRENCY])
+    │   ├── Transaction.json                 # Blank generic JSON schema template
+    │   └── Transaction Proof.html           # Generic offline HTML proof template
     ├── Tests/
     └── Z-Temporary/
 ```
@@ -69,12 +62,52 @@ Every individual account and currency balance follows the identical universal st
 
 ```text
 <Account>/
-├── 2026/
-│   ├── 2026.xlsx
+├── <YYYY>/
+│   ├── <YYYY>.xlsx
 │   ├── Transaction Evidence/
 │   └── Bank Statements/
 └── Z-Raw/
 ```
+
+---
+
+## Initializing Your Own Ledger
+
+1. Enable the pre-commit privacy guard once on a fresh clone so live local records can never be staged accidentally:
+   ```bash
+   git config core.hooksPath .githooks
+   ```
+2. Initialize a clean local `Account Registry.xlsx` with **zero personal accounts** and your explicit, authoritative **Canonical Accounting Start Date** (required ISO `YYYY-MM-DD`; inclusive on actual local transaction dates) plus an optional IANA default timezone:
+   ```powershell
+   python Scripts\Transaction.py --command init-ledger --start-date 2027-01-01 --timezone UTC
+   ```
+   - `init-ledger` refuses to overwrite an existing `Account Registry.xlsx`.
+   - Every path — Raw intake, ID reservation, transaction preview/posting, Excel readback, validation, Master sync, recovery, and all financial intelligence reports — enforces the exact same inclusive cutoff (`local_date >= Canonical Accounting Start Date`) using the transaction's actual local date. Transactions dated before the cutoff remain historical and consume **no** canonical ID.
+3. Register your own accounts explicitly (each gets a permanent never-reused Account ID `A001`, `A002`, ... and provisions its `<YYYY>/` folders and blank workbook for the opening/start year):
+   ```powershell
+   python Scripts\Transaction.py --command accounts --account-action add-bank --institution "Example Bank" --account-name "Checking" --currency USD --approve
+   python Scripts\Transaction.py --command accounts --account-action add-cash --currency EUR --account-name "Euro" --approve
+   python Scripts\Transaction.py --command accounts --account-action add-currency --institution "Multi-Currency Bank" --currency JPY --approve
+   ```
+4. Verify ledger compatibility and integrity at any time:
+   ```powershell
+   python Scripts\Transaction.py --command status
+   python Scripts\Transaction.py --command verify
+   ```
+
+### Preserving Existing Ledgers & Changing the Start Date
+
+- Existing ledgers with valid saved settings in `Account Registry.xlsx` continue working unchanged after compatibility verification.
+- If a legacy registry has a missing, blank, invalid, or conflicting `Canonical Accounting Start Date` (or records that conflict with the saved cutoff), writes are blocked with a clear discrepancy report and **all existing files are preserved untouched**.
+- Direct silent editing of `Canonical Accounting Start Date` is prohibited. Changing an established cutoff (or explicitly reconciling a legacy registry missing a start date) requires the explicit migration & reconciliation workflow:
+  ```powershell
+  # Step 1: Read-only reconciliation preview across all canonical workbooks and reservations
+  python Scripts\Transaction.py --command migrate-start-date --start-date 2027-02-01
+
+  # Step 2: Execute migration ONLY when zero conflicts exist and explicitly approved
+  python Scripts\Transaction.py --command migrate-start-date --start-date 2027-02-01 --reason "Confirmed ledger start adjustment" --approve
+  ```
+  If moving the cutoff would silently reclassify any existing canonical or historical record or require ID renumbering, migration blocks with a full conflict report and modifies zero files.
 
 ---
 
@@ -131,7 +164,7 @@ python Scripts\Raw.py --json
 python3 Scripts/Raw.py
 ```
 
-`Raw.py` runs lightweight local `PP-OCR`, performs transaction-specific batch evidence grouping (using reserved IDs, receipt/bank references, verified amounts, currency, merchant, and timestamps — never merging unrelated or ambiguous receipts, and never assigning unconverted foreign bank timestamps as finalized local timestamps), reserves global canonical transaction numbers, and renames recognized files **directly in place inside `Z-Raw/`** (for example, `01_2026-12-26_163000_Transaction01_01-Receipt.jpg`). It never edits Excel workbooks, commits transactions, or deletes files, and is safely repeatable.
+`Raw.py` runs lightweight local `PP-OCR`, performs transaction-specific batch evidence grouping (using reserved IDs, receipt/bank references, verified amounts, currency, merchant, and timestamps — never merging unrelated or ambiguous receipts, and never assigning unconverted foreign bank timestamps as finalized local timestamps), reserves global canonical transaction numbers for events on or after the ledger's Canonical Accounting Start Date, and renames recognized files **directly in place inside `Z-Raw/`** (for example, `01_2027-01-15_163000_Transaction01_01-Receipt.jpg`). It never edits Excel workbooks, commits transactions, or deletes files, and is safely repeatable.
 
 ### 2. Full Transaction & Account Manager (`Transaction.py`)
 
@@ -155,6 +188,7 @@ MONEY AND ACCOUNTING
 [7] Review & Clean Up Retained Raw Evidence
 [8] Process Bank Statements
 [9] Financial Intelligence & Charts (Read-Only)
+[10] Ledger Setup / Migrate Canonical Start Date
 [0] Exit
 ```
 
@@ -193,26 +227,26 @@ python Scripts\Transaction.py --command commit --proposal-id <PROPOSAL_ID> --app
 
 # Step 5 (Owner Only — Interactive): Inspect finalized HTML proof and authorize specific raw file deletion
 python Scripts\Transaction.py --command retained-evidence
-python Scripts\Transaction.py --command owner-approve-delete --tx-id 01 --account-id A006 --year 2026
+python Scripts\Transaction.py --command owner-approve-delete --tx-id 01 --account-id A001 --year 2027
 
 # Step 6 (AI or Script): Execute centralized journaled 13-step verified raw-file deletion (verifies external backup copy & rechecks SHA-256 right before unlink)
-python Scripts\Transaction.py --command cleanup-evidence --tx-id 01 --account-id A006 --approval-id <DELETION_APPROVAL_ID> --external-backup-root "E:\Backups\Money and Accounting"
+python Scripts\Transaction.py --command cleanup-evidence --tx-id 01 --account-id A001 --approval-id <DELETION_APPROVAL_ID> --external-backup-root "<BACKUP_ROOT>"
 
 # Resume an interrupted delayed evidence cleanup journal safely and idempotently
-python Scripts\Transaction.py --command resume-cleanup --external-backup-root "E:\Backups\Money and Accounting"
+python Scripts\Transaction.py --command resume-cleanup --external-backup-root "<BACKUP_ROOT>"
 
 # Read-only verification of all canonical Excel records, formulas, JSON consistency, HTML proofs & bank statements
 python Scripts\Transaction.py --command verify
 
 # Inspect a multi-transaction bank statement without moving it
-python Scripts\Transaction.py --command inspect-statement --statement-file "Accounts/Maybank/Z-Raw/statement.pdf" --account-id A006
+python Scripts\Transaction.py --command inspect-statement --statement-file "Accounts/Example Bank/Checking/Z-Raw/statement.pdf" --account-id A001
 
 # One-way transactional Master workbook synchronization & Excel-canonical JSON reconciliation
-python Scripts\Transaction.py --command sync-master --year 2026
+python Scripts\Transaction.py --command sync-master --year 2027
 
 # Authorize overwriting a manually edited Master workbook (Owner Only — Interactive)
-python Scripts\Transaction.py --command owner-approve-master-overwrite --year 2026
-python Scripts\Transaction.py --command sync-master --year 2026 --master-approval-id <MASTER_APPROVAL_ID>
+python Scripts\Transaction.py --command owner-approve-master-overwrite --year 2027
+python Scripts\Transaction.py --command sync-master --year 2027 --master-approval-id <MASTER_APPROVAL_ID>
 
 # Interruption inspection & safe rollback / forward-recovery
 python Scripts\Transaction.py --command recover
@@ -220,22 +254,22 @@ python Scripts\Transaction.py --command recover
 # Read-only Financial Intelligence (all 10 features + optional offline JSON/HTML SVG/XLSX chart export)
 python Scripts\Transaction.py --command intelligence --intel-feature all --export-dir "Scripts/Z-Temporary/IntelReport"
 python Scripts\Transaction.py --command intelligence --intel-feature spending-forecast --forecast-days 30
-python Scripts\Transaction.py --command intelligence --intel-feature subscriptions --as-of-date 2026-12-23
-python Scripts\Transaction.py --command intelligence --intel-feature inflation --country "Malaysia"
+python Scripts\Transaction.py --command intelligence --intel-feature subscriptions --as-of-date 2027-02-15
+python Scripts\Transaction.py --command intelligence --intel-feature inflation --country "United States"
 python Scripts\Transaction.py --command intelligence --intel-feature inflation --baseline-cycle "Cycle 1" --comparison-cycle "Cycle 2" --as-of-date 2027-02-20
 python Scripts\Transaction.py --command intelligence --intel-feature inflation --baseline-year 2027 --comparison-year 2028
-python Scripts\Transaction.py --command intelligence --intel-feature budgets --country "Malaysia" --as-of-date 2027-03-10
+python Scripts\Transaction.py --command intelligence --intel-feature budgets --country "United States" --as-of-date 2027-03-10
 python Scripts\Transaction.py --command intelligence --intel-feature budgets --income-cycle "Cycle 2"
 python Scripts\Transaction.py --command intelligence --intel-feature anomalies --as-of-date 2027-03-10 --anomaly-mode point_in_time --max-alerts 1000
-python Scripts\Transaction.py --command intelligence --intel-feature anomalies --anomaly-mode retrospective --duplicate-window-hours 48 --country "Malaysia"
-python Scripts\Transaction.py --command intelligence --intel-feature travel --as-of-date 2027-03-10 --country "Saudi Arabia"
-python Scripts\Transaction.py --command intelligence --intel-feature travel --trip-id "P-KSA-1" --comparison-currency MYR
+python Scripts\Transaction.py --command intelligence --intel-feature anomalies --anomaly-mode retrospective --duplicate-window-hours 48 --country "United States"
+python Scripts\Transaction.py --command intelligence --intel-feature travel --as-of-date 2027-03-10 --country "Japan"
+python Scripts\Transaction.py --command intelligence --intel-feature travel --trip-id "TRIP-1" --comparison-currency USD
 python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-cycles 6 --delayed-income-days 14
-python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-days 90 --unexpected-expenditure "MYR:250.00" --unexpected-expenditure-date 2027-02-15 --inflation-shock-pct 10 --scenario-country "Malaysia"
+python Scripts\Transaction.py --command intelligence --intel-feature financial-forecast --horizon-days 90 --unexpected-expenditure "USD:250.00" --unexpected-expenditure-date 2027-02-15 --inflation-shock-pct 10 --scenario-country "United States"
 python Scripts\Transaction.py --command intelligence --intel-feature debts --as-of-date 2027-02-15 --max-obligations 200
-python Scripts\Transaction.py --command intelligence --intel-feature debts --currency MYR --counterparty "Ali"
+python Scripts\Transaction.py --command intelligence --intel-feature debts --currency USD --counterparty "Alex"
 python Scripts\Transaction.py --command intelligence --intel-feature savings-goals --as-of-date 2027-02-15 --horizon-cycles 6
-python Scripts\Transaction.py --command intelligence --intel-feature savings-goals --currency MYR --country "Malaysia"
+python Scripts\Transaction.py --command intelligence --intel-feature savings-goals --currency USD --country "United States"
 
 # Prospective Savings Goal configuration (supports updates, verified quote dates, lifecycle transitions, explicit release & atomic same-currency reallocation) & Obligation Due Dates (owner-approved)
 python Scripts\Transaction.py --command set-goal --payload goal.json --effective-date 2027-02-15 --approve
@@ -252,13 +286,13 @@ Use `[6] Account Management` in interactive mode or `--command accounts`:
 
 ```powershell
 python Scripts\Transaction.py --command accounts --account-action list
-python Scripts\Transaction.py --command accounts --account-action closing-position --account-id A008
-python Scripts\Transaction.py --command accounts --account-action add-bank --institution "CIMB" --account-name "Main Account" --currency MYR --approve
-python Scripts\Transaction.py --command accounts --account-action add-cash --currency USD --account-name "US Dollar" --approve
-python Scripts\Transaction.py --command accounts --account-action add-currency --institution "Wise" --currency USD --approve
-python Scripts\Transaction.py --command accounts --account-action close --account-id A008 --closing-date 2027-03-01 --approve
-python Scripts\Transaction.py --command accounts --account-action reactivate --account-id A008 --approve
-python Scripts\Transaction.py --command accounts --account-action rename --account-id A006 --account-name "Main Savings" --display-name "Maybank" --approve
+python Scripts\Transaction.py --command accounts --account-action closing-position --account-id A001
+python Scripts\Transaction.py --command accounts --account-action add-bank --institution "Example Bank" --account-name "Checking" --currency USD --approve
+python Scripts\Transaction.py --command accounts --account-action add-cash --currency EUR --account-name "Euro" --approve
+python Scripts\Transaction.py --command accounts --account-action add-currency --institution "Multi-Currency Bank" --currency JPY --approve
+python Scripts\Transaction.py --command accounts --account-action close --account-id A001 --closing-date 2027-03-01 --approve
+python Scripts\Transaction.py --command accounts --account-action reactivate --account-id A001 --approve
+python Scripts\Transaction.py --command accounts --account-action rename --account-id A001 --account-name "Primary Checking" --display-name "Example Bank - Primary Checking" --approve
 ```
 
 Account IDs (`A001`, `A002`, ...) are permanent and never reused. Closed accounts retain their folders and historical workbooks permanently; replacement accounts opened later at the same institution receive a new Account ID and distinct folder without overwriting historical records. Accounts cannot be closed with a non-zero canonical balance (reconcile via closing transfer, withdrawal, or legitimate charge first), and Physical Cash accounts remain active even at a `0.00` balance.
@@ -270,7 +304,7 @@ Account IDs (`A001`, `A002`, ...) are permanent and never reused. Closed account
 Master workbooks (`Master Records/<YYYY>/<YYYY>.xlsx`) are rebuilt strictly **one-way** by parsing canonical individual account `.xlsx` workbooks directly (never discovering financial transactions from JSON):
 
 ```powershell
-python Scripts\Transaction.py --command sync-master --year 2026
+python Scripts\Transaction.py --command sync-master --year 2027
 ```
 
 - Transactions authored or edited directly in canonical account Excel workbooks (even with missing or corrupted JSON sidecars) are discovered, reflected in the Master workbook, and reconciled back into financial JSON sidecars while preserving intact non-financial metadata (OCR transcripts, evidence hashes, approvals) and marking missing metadata explicitly.
@@ -309,7 +343,7 @@ All tests execute in isolated temporary fixtures and never touch the live uninit
 
 ## GitHub Safety & Personal Data Separation
 
-Live financial records (`Account Registry.xlsx`, `Accounts/**` except `.gitkeep`, and `Master Records/**` except `.gitkeep`) are excluded from Git tracking via `.gitignore` and guarded by `.githooks/pre-commit`. Blank templates remain tracked under `Scripts/Templates/` and folder skeletons stay intact via `.gitkeep`. On any fresh clone, enable the tracked pre-commit guard once:
+Live financial records (`Account Registry.xlsx`, everything under `Accounts/` except `Accounts/.gitkeep`, and everything under `Master Records/` except `Master Records/.gitkeep`) are excluded from Git tracking via `.gitignore` and guarded by `.githooks/pre-commit`. Blank generic templates remain tracked under `Scripts/Templates/`. On any fresh clone, enable the tracked pre-commit guard once:
 
 ```bash
 git config core.hooksPath .githooks
@@ -322,7 +356,7 @@ git config core.hooksPath .githooks
 
 ## Open-Source Upstream Credits & Licenses
 
-- **PaddleOCR** (`v3.8.0`, commit `5cf92330404ea5860077b488557bdce2268e980e`): `https://github.com/PaddlePaddle/PaddleOCR` — Apache-2.0 (complete offline source archived separately on external drive `E:\Source Codes\PaddleOCR\`).
+- **PaddleOCR** (`v3.8.0`, commit `5cf92330404ea5860077b488557bdce2268e980e`): `https://github.com/PaddlePaddle/PaddleOCR` — Apache-2.0.
 - **PaddlePaddle** (`3.4.0` CPU) & **PaddleX** (`3.8.0`): Apache-2.0.
 - **Actual Budget** (`v26.4.0-1266-g9f48aa39b`, commit `9f48aa39b69ba1c28b1b2124dfa689f04613e4df`): `https://github.com/actualbudget/actual` — MIT (`Copyright James Long`; bounded schedule recurrence, pattern discovery, observation-window trimming, settled-occurrence accounting, priority/remainder budgeting, and dated cash-flow projection/lowest-balance/tracking-budget forecasting primitives adapted in `Scripts/accounting_core/intelligence/actual_forecast_primitives.py`, reused across Features 2, 3, 5, 8, and Feature 10 shared savings-goal pool allocation; `goal-template.ts` and `category-template-context.ts` also consulted as references for Feature 10).
 - **Fava** (commit `80e87ed`): `https://github.com/beancount/fava` — MIT (currency-separated inventory, hierarchical category tree, calendar interval, binary-search date-slicing, and cumulative line-chart primitives adapted in `Scripts/accounting_core/intelligence/fava_primitives.py` and reused across Feature 1 Spending Analysis and Feature 7 Travel Expenditure Analysis).

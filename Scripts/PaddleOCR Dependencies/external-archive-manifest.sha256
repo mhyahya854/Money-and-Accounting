@@ -1,5 +1,5 @@
 # SHA-256 manifest for Money and Accounting external offline preservation archives
-# Root: E:\Source Codes\
+# Root: <offline-archive-root>
 5ee42c4eee1e6b4464bb23722f90b45303f79442df63083f05322f1785f5fdde  Python/3.11.9/python-3.11.9-amd64.exe
 ea41b3e1ca752b4ca0e5251fd0252454110f777170ce14aaef72c4b1b81306f0  Python/3.11.9/python-3.11.9-amd64.exe.asc
 9b1e896523fc510691126c864406d9360a3d1e986acbda59cda57b5abda45b87  Python/3.11.9/Python-3.11.9.tar.xz

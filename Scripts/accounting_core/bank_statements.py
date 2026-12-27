@@ -5,7 +5,7 @@ Audit Round 1 fix (Section 9 — Bank Statements):
   PDF/image integrity, duplicate SHA-256 across all years, destination, and explicit owner approval.
 - NEVER assigns an unknown statement year using `date.today().year`! Flags unresolved placement.
 - NEVER silently overwrites an existing finalized bank statement (`FileExistsError`).
-- Supports statements spanning multiple calendar years (e.g. Dec 2026 – Jan 2027) by storing ONE
+- Supports statements spanning multiple calendar years (e.g. Dec YYYY – Jan YYYY+1) by storing ONE
   canonical immutable file in the owner-chosen primary year and indexing cross-year coverage cleanly
   in `.statement_registry.json` without duplicating the PDF.
 - Protects finalized bank statements under the evidence immutability rule (read-only SHA-256 verification).
@@ -315,6 +315,9 @@ def finalize_bank_statement(
     with ExecutionLock(paths.temporary_dir, owner_script="bank_statements.py", wait_timeout=5.0):
         assert_no_unresolved_recovery_state(
             paths, operation=f"finalize bank statement '{fname}' for {acc.account_id}"
+        )
+        registry.assert_ledger_compatible(
+            operation=f"finalize bank statement '{fname}' for {acc.account_id}"
         )
         dest_path = dest_dir / fname
         if dest_path.exists():

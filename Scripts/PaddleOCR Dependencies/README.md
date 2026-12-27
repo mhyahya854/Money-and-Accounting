@@ -35,15 +35,15 @@ PaddleOCR Dependencies/
         └── <model directories>         (local-only weights, shared across OSes)
 ```
 
-## External Offline Archive (`E:\Source Codes\`)
+## External Offline Archive (`<offline-archive-root>`)
 
-Large official installers, source tarballs, and Arch/CachyOS system packages are preserved outside GitHub on external storage with SHA-256 manifests (`E:\Source Codes\OFFLINE-ARCHIVE-MANIFEST.sha256`):
+Large official installers, source tarballs, and Arch/CachyOS system packages can be preserved outside GitHub on external storage with SHA-256 manifests (`<offline-archive-root>/OFFLINE-ARCHIVE-MANIFEST.sha256`):
 
-- `E:\Source Codes\Python\3.11.9\`: `python-3.11.9-amd64.exe`, `Python-3.11.9.tar.xz` (+ `.asc`), and `cpython-3.11.9+20240814-x86_64-unknown-linux-gnu-install_only.tar.gz` (+ `.sha256`) for Arch/CachyOS.
-- `E:\Source Codes\PaddleOCR\PP-OCR\` and `E:\Source Codes\PaddleOCR\PaddleOCR-VL\`: Official `PaddlePaddle/PaddleOCR` `v3.8.0` (`5cf92330404ea5860077b488557bdce2268e980e`).
-- `E:\Source Codes\PaddlePaddle\v3.4.0\Paddle-3.4.0.tar.gz` and `E:\Source Codes\PaddleX\v3.8.0\PaddleX-3.8.0.tar.gz`.
-- `E:\Source Codes\LibreOffice\26.8.3.1\LibreOffice_26.8.3.1_Win_x86-64.msi` and `libreoffice-26.8.3.1.tar.xz` (+ `.asc`).
-- `E:\Source Codes\CachyOS-Packages\cachyos-pacman-closure.tar`: Complete 223-package Arch/CachyOS `x86_64` closure (`libreoffice-fresh 26.8.3-2`, Python toolchain, and OpenCV/PaddlePaddle shared system libraries, NTFS-safe POSIX tar).
+- `<offline-archive-root>/Python/3.11.9/`: `python-3.11.9-amd64.exe`, `Python-3.11.9.tar.xz` (+ `.asc`), and `cpython-3.11.9+20240814-x86_64-unknown-linux-gnu-install_only.tar.gz` (+ `.sha256`) for Arch/CachyOS.
+- `<offline-archive-root>/PaddleOCR/PP-OCR/` and `<offline-archive-root>/PaddleOCR/PaddleOCR-VL/`: Official `PaddlePaddle/PaddleOCR` `v3.8.0` (`5cf92330404ea5860077b488557bdce2268e980e`).
+- `<offline-archive-root>/PaddlePaddle/v3.4.0/Paddle-3.4.0.tar.gz` and `<offline-archive-root>/PaddleX/v3.8.0/PaddleX-3.8.0.tar.gz`.
+- `<offline-archive-root>/LibreOffice/26.8.3.1/LibreOffice_26.8.3.1_Win_x86-64.msi` and `libreoffice-26.8.3.1.tar.xz` (+ `.asc`).
+- `<offline-archive-root>/CachyOS-Packages/cachyos-pacman-closure.tar`: Complete 223-package Arch/CachyOS `x86_64` closure (`libreoffice-fresh 26.8.3-2`, Python toolchain, and OpenCV/PaddlePaddle shared system libraries, NTFS-safe POSIX tar).
 
 ## Upstream Sources & Licenses
 

@@ -177,7 +177,9 @@ def discover_available_years(paths: ProjectPaths, registry: AccountRegistry) -> 
         for child in acc_dir.iterdir():
             if is_year_dir(child):
                 years.add(int(child.name))
-    return sorted(years) if years else [2026]
+    if years:
+        return sorted(years)
+    return [registry.get_canonical_start_date().year]
 
 
 def synchronize_master_workbook(
@@ -203,6 +205,9 @@ def synchronize_master_workbook(
             ignore_checkpoint_paths=(
                 {active_session.checkpoint_path} if active_session is not None else None
             ),
+        )
+        canonical_start_date = registry.assert_ledger_compatible(
+            operation=f"synchronize Master {year}"
         )
         master_path = paths.master_workbook(year)
         stored_hashes = registry.get_master_sync_hashes()
@@ -321,7 +326,11 @@ def synchronize_master_workbook(
                 f_res = ev.evaluate_all()
                 preloaded = (acc_wb, ev, f_res)
                 excel_txs, _ = parse_canonical_workbook(
-                    wb_path, acc, project_root=paths.root, _preloaded=preloaded
+                    wb_path,
+                    acc,
+                    project_root=paths.root,
+                    canonical_start_date=canonical_start_date,
+                    _preloaded=preloaded,
                 )
                 sem_res = verify_workbook_block_formula_semantics(
                     wb_path, is_master=False, _preloaded=preloaded
@@ -346,6 +355,12 @@ def synchronize_master_workbook(
                 + "; ".join(scan_errors),
                 errors=scan_errors,
             )
+
+        registry.assert_ledger_compatible(
+            operation=f"synchronize Master {year}",
+            check_records=True,
+            canonical_txs=all_occurrences,
+        )
 
         global_dup_conflicts = registry.find_canonical_duplicate_id_conflicts(
             occurrences=all_occurrences

@@ -1858,7 +1858,7 @@ def _validate_forecast_inputs(
     if consolidation_currency is not None and str(consolidation_currency).strip():
         cc = str(consolidation_currency).strip().upper()
         if not (cc.isascii() and cc.isalpha() and len(cc) >= 3):
-            raise ValueError(f"Invalid consolidation_currency {consolidation_currency!r}. Expected ISO code (e.g. 'MYR').")
+            raise ValueError(f"Invalid consolidation_currency {consolidation_currency!r}. Expected ISO code (e.g. 'USD').")
         cons_ccy = cc
 
     owner_infl: Dict[str, Tuple[Decimal, Optional[frozenset[str]]]] = {}

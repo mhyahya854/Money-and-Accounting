@@ -17,17 +17,17 @@ while IFS= read -r path; do
             blocked="$blocked
   - $path (live Account Registry — keep local; blank template is in Scripts/Templates/)"
             ;;
-        Accounts/*/.gitkeep|Accounts/*/*/.gitkeep|Accounts/*/*/*/.gitkeep|Accounts/*/*/*/*/.gitkeep)
+        Accounts/.gitkeep)
             ;;
         Accounts/*)
             blocked="$blocked
-  - $path (live account financial record/evidence under Accounts/)"
+  - $path (live account financial record/folder/evidence under Accounts/)"
             ;;
-        "Master Records/"*/.gitkeep|"Master Records/"*/*/.gitkeep)
+        "Master Records/.gitkeep")
             ;;
         "Master Records/"*)
             blocked="$blocked
-  - $path (live Master financial record under Master Records/)"
+  - $path (live Master financial record/folder under Master Records/)"
             ;;
         Scripts/Z-Temporary/.gitkeep)
             ;;

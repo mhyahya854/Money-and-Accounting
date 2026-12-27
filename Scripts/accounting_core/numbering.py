@@ -10,7 +10,7 @@ from .constants import EVIDENCE_TYPES
 from .models import TransactionItem
 
 # Approved universal evidence filename pattern:
-#   01_2026-12-26_163000_Transaction01_01-Receipt.jpg
+#   01_YYYY-MM-DD_HHMMSS_Transaction01_01-Receipt.jpg
 EVIDENCE_FILENAME_RE = re.compile(
     r"^(?P<tx_id>\d{2,})_"
     r"(?P<date>\d{4}-\d{2}-\d{2})_"
@@ -144,7 +144,7 @@ def build_evidence_filename(
 
 def build_transaction_artifact_stem(tx_id: str, local_date: date, local_time: time) -> str:
     """Build stem for paired JSON & HTML proof files:
-    `01_2026-12-26_163000_Transaction01`
+    `01_YYYY-MM-DD_HHMMSS_Transaction01`
     """
     safe_tx = _validate_filename_tx_id(tx_id)
     return f"{safe_tx}_{local_date.strftime('%Y-%m-%d')}_{local_time.strftime('%H%M%S')}_Transaction{safe_tx}"

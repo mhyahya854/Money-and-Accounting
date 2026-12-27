@@ -47,8 +47,8 @@ def parse_country_aliases(
 ) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
     """Validate owner-confirmed country aliases (`alias_lower -> canonical_country`).
 
-    Supports either plain string mappings (`{"KSA": "Saudi Arabia"}`) or dated entries
-    (`{"KSA": {"canonical": "Saudi Arabia", "confirmed_on": "2026-12-21"}}`). Entries
+    Supports either plain string mappings (`{"UK": "United Kingdom"}`) or dated entries
+    (`{"UK": {"canonical": "United Kingdom", "confirmed_on": "2027-01-01"}}`). Entries
     confirmed strictly after `effective_as_of` are excluded for historical isolation.
     """
     aliases: Dict[str, str] = {}

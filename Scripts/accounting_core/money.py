@@ -19,7 +19,12 @@ ZERO = Decimal("0.00")
 _UNAMBIGUOUS_COMMA_NUMBER_RE = re.compile(
     r"^[+-]?(?:\d{1,3}(?:,\d{3})+\.\d+|\d{1,3}(?:,\d{3}){2,})$"
 )
-_CURRENCY_PREFIXES = ("RM", "MYR", "SAR", "PKR", "USD", "EUR", "GBP", "RS.", "RS", "$", "£", "€")
+_CURRENCY_PREFIXES = (
+    "USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "CNY", "HKD", "SGD",
+    "NZD", "INR", "KRW", "AED", "SAR", "MYR", "PKR", "QAR", "KWD", "BHD",
+    "OMR", "THB", "IDR", "TRY", "SEK", "NOK", "DKK", "RM", "RS.", "RS",
+    "$", "€", "£", "¥",
+)
 
 
 def _parse_strict_decimal_text(text: str, original: object) -> Decimal:
@@ -107,7 +112,7 @@ def money_str(amount: Optional[Decimal | str | int | float]) -> Optional[str]:
 def currency_number_format(currency: str) -> str:
     """Return Excel / LibreOffice Calc compatible numeric currency format string."""
     code = (currency or "").strip().upper()
-    if not code:
+    if not code or code.startswith("["):
         return "#,##0.00"
     # Escape any quotes just in case
     safe_code = code.replace('"', "")

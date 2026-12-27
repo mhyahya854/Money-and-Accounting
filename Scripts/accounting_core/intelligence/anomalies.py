@@ -78,8 +78,8 @@ _HETEROGENEOUS_CATEGORIES = frozenset(
 )
 _TRANSIT_SUBCATS = frozenset({"bus", "train", "parking", "public_transport", "metro", "toll", "transit"})
 _TRANSIT_RE = re.compile(
-    r"\b(?:rapidkl|lrt|mrt|ktm|monorail|bus\s*fare|train\s*fare|metro|subway|tram|transit|"
-    r"toll|touch\s*['`]?n\s*go\s*transit|parking|commuter|shuttle)\b",
+    r"\b(?:lrt|mrt|monorail|bus\s*fare|train\s*fare|metro|subway|tram|transit|"
+    r"toll|parking|commuter|shuttle)\b",
     re.IGNORECASE,
 )
 _VENDING_RE = re.compile(r"\b(?:vending|vending\s*machine|kiosk|coin\s*op|laundromat|water\s*dispenser)\b", re.IGNORECASE)
@@ -87,20 +87,28 @@ _VENDING_RE = re.compile(r"\b(?:vending|vending\s*machine|kiosk|coin\s*op|laundr
 _FEE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("conversion_fee", re.compile(r"\b(?:conversion|fx|foreign|currency|cross[- ]?border|exchange\s*fee|markup)\b", re.IGNORECASE)),
     ("withdrawal_fee", re.compile(r"\b(?:atm|withdrawal|cash\s*advance|cash\s*out)\b", re.IGNORECASE)),
-    ("transfer_fee", re.compile(r"\b(?:transfer|wire|remittance|swift|ibg|duitnow|interbank|sepa|ach|instant\s*transfer)\b", re.IGNORECASE)),
+    ("transfer_fee", re.compile(r"\b(?:transfer|wire|remittance|swift|interbank|sepa|ach|instant\s*transfer)\b", re.IGNORECASE)),
     ("account_fee", re.compile(r"\b(?:maintenance|monthly\s*fee|annual\s*fee|account\s*fee|card\s*fee|fall[- ]?below|dormant|overdraft|statement\s*fee|bank\s*fee)\b", re.IGNORECASE)),
     ("payment_service_fee", re.compile(r"\b(?:payment|processing|merchant\s*fee|surcharge|convenience\s*fee|gateway|service\s*charge|service\s*fee|top[- ]?up\s*fee|reload\s*fee|platform\s*fee)\b", re.IGNORECASE)),
 )
 
 _COUNTRY_CURRENCIES: Dict[str, frozenset[str]] = {
-    "malaysia": frozenset({"MYR"}), "saudi arabia": frozenset({"SAR"}), "pakistan": frozenset({"PKR"}),
-    "united arab emirates": frozenset({"AED"}), "uae": frozenset({"AED"}), "singapore": frozenset({"SGD"}),
-    "united states": frozenset({"USD"}), "usa": frozenset({"USD"}), "united kingdom": frozenset({"GBP"}),
-    "uk": frozenset({"GBP"}), "qatar": frozenset({"QAR"}), "kuwait": frozenset({"KWD"}),
-    "bahrain": frozenset({"BHD"}), "oman": frozenset({"OMR"}), "indonesia": frozenset({"IDR"}),
-    "thailand": frozenset({"THB"}), "turkey": frozenset({"TRY"}), "japan": frozenset({"JPY"}),
-    "south korea": frozenset({"KRW"}), "india": frozenset({"INR"}), "australia": frozenset({"AUD"}),
-    "canada": frozenset({"CAD"}),
+    "united states": frozenset({"USD"}), "usa": frozenset({"USD"}),
+    "united kingdom": frozenset({"GBP"}), "uk": frozenset({"GBP"}),
+    "canada": frozenset({"CAD"}), "australia": frozenset({"AUD"}),
+    "new zealand": frozenset({"NZD"}), "switzerland": frozenset({"CHF"}),
+    "germany": frozenset({"EUR"}), "france": frozenset({"EUR"}),
+    "italy": frozenset({"EUR"}), "spain": frozenset({"EUR"}),
+    "netherlands": frozenset({"EUR"}), "ireland": frozenset({"EUR"}),
+    "japan": frozenset({"JPY"}), "south korea": frozenset({"KRW"}),
+    "china": frozenset({"CNY"}), "hong kong": frozenset({"HKD"}),
+    "singapore": frozenset({"SGD"}), "india": frozenset({"INR"}),
+    "malaysia": frozenset({"MYR"}), "saudi arabia": frozenset({"SAR"}),
+    "pakistan": frozenset({"PKR"}), "united arab emirates": frozenset({"AED"}),
+    "uae": frozenset({"AED"}), "qatar": frozenset({"QAR"}),
+    "kuwait": frozenset({"KWD"}), "bahrain": frozenset({"BHD"}),
+    "oman": frozenset({"OMR"}), "indonesia": frozenset({"IDR"}),
+    "thailand": frozenset({"THB"}), "turkey": frozenset({"TRY"}),
 }
 
 _REV_LEGIT = frozenset({"confirmed_legitimate", "legitimate", "expected", "accepted", "resolved_legitimate"})

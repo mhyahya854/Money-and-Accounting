@@ -80,8 +80,8 @@ from accounting_core.recovery import (  # noqa: E402
 from accounting_core.registry import (  # noqa: E402
     AccountRegistry,
     CanonicalIntegrityError,
-    create_account_registry_workbook,
 )
+from test_fixtures import create_seeded_test_registry  # noqa: E402
 from accounting_core.travel import (  # noqa: E402
     lookup_travel_location_verified,
     validate_utc_offset,
@@ -103,7 +103,7 @@ def sandbox(tmp_path: Path):
         root / "Money and Accounting - Categories and Subcategories.md",
     )
     paths = ProjectPaths(root=root)
-    create_account_registry_workbook(paths.account_registry)
+    create_seeded_test_registry(paths.account_registry, canonical_start_date="2026-12-21")
     registry = AccountRegistry(paths)
     for acc in registry.list_accounts(include_closed=True):
         paths.account_raw_dir(acc.relative_folder).mkdir(parents=True, exist_ok=True)
@@ -472,16 +472,18 @@ def test_c1_05_github_safety_gitignore_and_precommit_hook(tmp_path: Path):
     assert _git("config", "user.name", "Test User").returncode == 0
     assert _git("config", "core.hooksPath", ".githooks").returncode == 0
 
-    # 1. Verify .gitignore ignores live financial records but allows templates and .gitkeep
+    # 1. Verify .gitignore ignores live financial records & owner subfolders, allowing top-level skeletons & templates
     assert _git("check-ignore", "Account Registry.xlsx").returncode == 0
     assert _git("check-ignore", "Accounts/Maybank/2026/2026.xlsx").returncode == 0
     assert _git("check-ignore", "Accounts/Maybank/Z-Raw/receipt.jpg").returncode == 0
+    assert _git("check-ignore", "Accounts/Maybank/2026/Bank Statements/.gitkeep").returncode == 0
     assert _git("check-ignore", "Master Records/2026/2026.xlsx").returncode == 0
-    assert _git("check-ignore", "Accounts/Maybank/2026/Bank Statements/.gitkeep").returncode != 0
-    assert _git("check-ignore", "Master Records/2026/.gitkeep").returncode != 0
+    assert _git("check-ignore", "Master Records/2026/.gitkeep").returncode == 0
+    assert _git("check-ignore", "Accounts/.gitkeep").returncode != 0
+    assert _git("check-ignore", "Master Records/.gitkeep").returncode != 0
     assert _git("check-ignore", "Scripts/Templates/Account Registry.xlsx").returncode != 0
 
-    # 2. Verify pre-commit hook blocks force-staged personal financial files
+    # 2. Verify pre-commit hook blocks force-staged personal financial files and owner-specific subfolders
     (repo / "Account Registry.xlsx").write_bytes(b"personal")
     assert _git("add", "-f", "Account Registry.xlsx").returncode == 0
     c_block = _git("commit", "-m", "Should block registry")
@@ -489,12 +491,28 @@ def test_c1_05_github_safety_gitignore_and_precommit_hook(tmp_path: Path):
     assert "blocked" in (c_block.stderr + c_block.stdout).lower()
     _git("reset", "HEAD", "--", "Account Registry.xlsx")
 
-    # 3. Verify pre-commit hook allows templates and .gitkeep
-    (repo / "Scripts" / "Templates").mkdir(parents=True)
-    (repo / "Scripts" / "Templates" / "Account Registry.xlsx").write_bytes(b"blank-template")
     (repo / "Master Records" / "2026").mkdir(parents=True)
     (repo / "Master Records" / "2026" / ".gitkeep").write_text("", encoding="utf-8")
-    assert _git("add", ".gitignore", ".githooks/pre-commit", "Scripts/Templates/Account Registry.xlsx", "Master Records/2026/.gitkeep").returncode == 0
+    assert _git("add", "-f", "Master Records/2026/.gitkeep").returncode == 0
+    c_block_sub = _git("commit", "-m", "Should block owner year subfolder")
+    assert c_block_sub.returncode != 0
+    assert "blocked" in (c_block_sub.stderr + c_block_sub.stdout).lower()
+    _git("reset", "HEAD", "--", "Master Records/2026/.gitkeep")
+
+    # 3. Verify pre-commit hook allows blank templates and top-level generic .gitkeep skeletons
+    (repo / "Scripts" / "Templates").mkdir(parents=True)
+    (repo / "Scripts" / "Templates" / "Account Registry.xlsx").write_bytes(b"blank-template")
+    (repo / "Accounts").mkdir(parents=True, exist_ok=True)
+    (repo / "Accounts" / ".gitkeep").write_text("", encoding="utf-8")
+    (repo / "Master Records" / ".gitkeep").write_text("", encoding="utf-8")
+    assert _git(
+        "add",
+        ".gitignore",
+        ".githooks/pre-commit",
+        "Scripts/Templates/Account Registry.xlsx",
+        "Accounts/.gitkeep",
+        "Master Records/.gitkeep",
+    ).returncode == 0
     c_ok = _git("commit", "-m", "Safe source and skeleton commit")
     assert c_ok.returncode == 0, c_ok.stderr + c_ok.stdout
 

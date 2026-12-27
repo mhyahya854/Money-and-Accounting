@@ -22,7 +22,7 @@ import json
 import os
 import shutil
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import openpyxl
 
 from .approvals import mark_approval_consumed
-from .constants import CLOSED_OBLIGATION_STATUSES, TRANSFER_TRANSACTION_TYPES
+from .constants import CLOSED_OBLIGATION_STATUSES, TRANSFER_TRANSACTION_TYPES, is_date_canonical
 from .excel_engine import (
     _wb_has_content_or_formulas,
     collect_workbook_proof_hyperlinks,
@@ -72,7 +72,7 @@ from .paths import (
     format_unreadable_wb_error,
     is_year_dir,
 )
-from .registry import AccountRegistry, CanonicalIntegrityError
+from .registry import AccountRegistry, CanonicalIntegrityError, LedgerSetupError
 from .transfers import validate_and_consolidate_same_id_legs
 
 
@@ -104,7 +104,7 @@ CHECKPOINT_STAGES = [
 
 
 _DERIVED_CACHE_FILENAME = ".canonical_index_cache.json"
-_DERIVED_CACHE_VERSION = 1
+_DERIVED_CACHE_VERSION = 2
 
 
 def load_derived_index_cache(paths: ProjectPaths) -> Dict[str, Any]:
@@ -603,6 +603,12 @@ def scan_canonical_workbooks(
     cache_dirty = False
     cache_hits = 0
 
+    canonical_start_date: Optional[date] = None
+    try:
+        canonical_start_date = registry.get_canonical_start_date()
+    except LedgerSetupError as exc:
+        unreadable_errors.append(str(exc))
+
     for acc, year_num, y_dir, wb_path in found_wbs:
         ev_dir = y_dir / "Transaction Evidence"
         wb_rel = paths.to_relative_posix(wb_path)
@@ -690,6 +696,7 @@ def scan_canonical_workbooks(
                             wb_path,
                             acc,
                             project_root=paths.root,
+                            canonical_start_date=canonical_start_date,
                             _preloaded=preloaded,
                             out_latest_balances=lb_info,
                         )
@@ -995,6 +1002,7 @@ def _verify_single_account_wb(
     project_root: Optional[Path] = None,
     *,
     parse_txs: bool = False,
+    canonical_start_date: Optional[date] = None,
     skip_libreoffice_shas: Optional[set[Tuple[Path, str]]] = None,
     _open_wb: Optional[Any] = None,
 ) -> Dict[str, Any]:
@@ -1043,7 +1051,11 @@ def _verify_single_account_wb(
         txs: List[TransactionRecord] = []
         if parse_txs and account is not None:
             txs, _ = parse_canonical_workbook(
-                wb_path, account, project_root=project_root, _preloaded=preloaded
+                wb_path,
+                account,
+                project_root=project_root,
+                canonical_start_date=canonical_start_date,
+                _preloaded=preloaded,
             )
     finally:
         if _open_wb is None:
@@ -1122,7 +1134,9 @@ def verify_transaction_integrity(
         accounts_by_id = _preloaded_context["accounts_by_id"]
         wb_verified_map = _preloaded_context["wb_verified"]
         master_verified_map = _preloaded_context["master_verified"]
+        ledger_compat = _preloaded_context.get("ledger_compatibility") or registry.check_ledger_compatibility()
     else:
+        ledger_compat = registry.check_ledger_compatibility()
         scan = scan_canonical_workbooks(
             paths,
             registry,
@@ -1151,6 +1165,16 @@ def verify_transaction_integrity(
                     }
                 )
         master_verified_map = {}
+
+    if not ledger_compat["ok"]:
+        for c_err in ledger_compat["errors"]:
+            if c_err not in errors:
+                errors.append(f"Ledger compatibility error: {c_err}")
+    cutoff_date: Optional[date] = (
+        date.fromisoformat(ledger_compat["canonical_start_date"])
+        if ledger_compat.get("canonical_start_date")
+        else None
+    )
 
     if scan_errors:
         errors.extend([f"Incomplete canonical scan: {e}" for e in scan_errors])
@@ -1231,10 +1255,27 @@ def verify_transaction_integrity(
                     continue
                 errors.append(f"[{acc.display_name}] {sem_err}")
 
-        # 3. Independent transaction math check
+        # 3. Independent transaction math check & authoritative per-ledger cutoff check
         math_rep = verify_transaction_math(tx)
         for m_err in math_rep.errors:
             errors.append(f"Tx {norm_id} ({acc.display_name}) math error: {m_err}")
+
+        if cutoff_date is not None:
+            tx_num = parse_canonical_tx_number(tx.transaction_id)
+            if tx_num is not None and not is_date_canonical(tx.local_date, cutoff_date):
+                errors.append(
+                    f"Tx {norm_id} ({acc.display_name}) carries canonical numeric ID on historical local date "
+                    f"{tx.local_date.isoformat()} (< {cutoff_date.isoformat()})."
+                )
+            elif tx.is_canonical is False and tx_num is not None:
+                errors.append(
+                    f"Tx {norm_id} ({acc.display_name}) is marked historical (non-canonical) but carries a numeric canonical ID."
+                )
+            elif tx.is_canonical is False and is_date_canonical(tx.local_date, cutoff_date):
+                errors.append(
+                    f"Tx {norm_id} ({acc.display_name}) is marked historical (non-canonical) on local date "
+                    f"{tx.local_date.isoformat()} (>= {cutoff_date.isoformat()})."
+                )
 
         # 4. Complete record-level comparison against derived JSON sidecar (read-only!)
         json_tx: Optional[TransactionRecord] = None
@@ -1418,7 +1459,29 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
     from .bank_statements import verify_finalized_bank_statements
     from .html_proof import extract_embedded_files
 
-    accounts = registry.list_accounts(include_closed=True)
+    base_compat = registry.check_ledger_compatibility()
+    canonical_start_date: Optional[date] = (
+        date.fromisoformat(base_compat["canonical_start_date"])
+        if base_compat.get("canonical_start_date")
+        else None
+    )
+    try:
+        accounts = registry.list_accounts(include_closed=True)
+    except Exception as exc:
+        err_list = list(base_compat["errors"]) or [str(exc)]
+        return {
+            "ok": False,
+            "transactions_verified": 0,
+            "ledger_compatibility": base_compat,
+            "workbook_errors": err_list,
+            "reservation_errors": [],
+            "extra_master_transactions": [],
+            "evidence_errors": [],
+            "cross_year_errors": [],
+            "global_duplicate_id_conflicts": [],
+            "results": [],
+            "bank_statements_verification": {"ok": True, "errors": []},
+        }
     accounts_by_id = {a.account_id: a for a in accounts}
     all_txs: Dict[str, List[Dict[str, Any]]] = {}
     ordered_unique_ids: List[str] = []
@@ -1468,7 +1531,12 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
                 continue
 
             wb_info = _verify_single_account_wb(
-                wb_path, account=acc, project_root=paths.root, parse_txs=True, _open_wb=wb_loaded
+                wb_path,
+                account=acc,
+                project_root=paths.root,
+                parse_txs=True,
+                canonical_start_date=canonical_start_date,
+                _open_wb=wb_loaded,
             )
         except Exception as exc:
             err_msg = format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc)
@@ -1728,12 +1796,22 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
         workbook_errors.extend(evidence_errors)
         all_ok = False
 
+    ledger_compat = registry.check_ledger_compatibility(
+        check_records=True, canonical_txs=canonical_occurrences
+    )
+    if not ledger_compat["ok"]:
+        for c_err in ledger_compat["errors"]:
+            if c_err not in workbook_errors:
+                workbook_errors.append(c_err)
+        all_ok = False
+
     preloaded_ctx = {
         "all_txs": all_txs,
         "scan_errors": scan_errors,
         "accounts_by_id": accounts_by_id,
         "wb_verified": wb_verified,
         "master_verified": master_verified,
+        "ledger_compatibility": ledger_compat,
     }
 
     results: List[Dict[str, Any]] = []
@@ -1752,6 +1830,7 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
     return {
         "ok": all_ok,
         "transactions_verified": len(results),
+        "ledger_compatibility": ledger_compat,
         "workbook_errors": workbook_errors,
         "reservation_errors": reservation_errors,
         "extra_master_transactions": extra_master_transactions,

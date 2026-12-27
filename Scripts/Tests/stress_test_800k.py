@@ -35,8 +35,10 @@ import openpyxl
 import psutil
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+for _p in (SCRIPTS_DIR, TESTS_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from accounting_core.excel_engine import (
     atomic_save_workbook,
@@ -85,8 +87,8 @@ from accounting_core.registry import (
     AccountRegistry,
     _append_reservation_row,
     _create_reservation_archive_workbook,
-    create_account_registry_workbook,
 )
+from test_fixtures import create_seeded_test_registry
 from accounting_core.sync_master import synchronize_master_workbook
 
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -250,7 +252,12 @@ def _parse_account_year_workbook_worker(args: Tuple[Any, ...]) -> Dict[str, Any]
         preloaded = (wb, ev, f_res)
         lb: Dict[str, Any] = {}
         txs, _ = parse_canonical_workbook(
-            wb_path, acc, project_root=Path(root_str), _preloaded=preloaded, out_latest_balances=lb
+            wb_path,
+            acc,
+            project_root=Path(root_str),
+            canonical_start_date=date(2026, 12, 21),
+            _preloaded=preloaded,
+            out_latest_balances=lb,
         )
         sem_errors: List[str] = []
         if check_semantics:
@@ -294,7 +301,7 @@ def _init_stress_workspace(workdir: Path) -> Tuple[ProjectPaths, AccountRegistry
             shutil.copy2(src_md, workdir / md_name)
 
     paths = ProjectPaths.discover(workdir)
-    create_account_registry_workbook(paths.account_registry, include_initial_accounts=True, date_added="2026-12-21")
+    create_seeded_test_registry(paths.account_registry, canonical_start_date="2026-12-21", date_added="2026-12-21")
     registry = AccountRegistry(paths)
     accounts = registry.list_accounts(include_closed=True)
     for acc in accounts:
@@ -1339,6 +1346,7 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
         config=load_intelligence_config(paths),
         travel_timeline=gen_travel_tl,
         as_of_date=as_of_date,
+        canonical_start_date=date(2026, 12, 21),
     )
     del entries
     gc.collect()

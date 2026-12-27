@@ -8,15 +8,15 @@ Isolated Windows x64 (`win_amd64`, CPython `3.11.9`) virtual environment for run
 - CPU: Intel Core Ultra 5 125H (14 cores / 18 threads)
 - RAM: 15.5 GB
 - GPU: Intel Arc Integrated Graphics (CPU inference mode)
-- Python: `3.11.9` (64-bit) — offline installer & source archived in `E:\Source Codes\Python\3.11.9\`
-- LibreOffice Calc: `26.8.3.1` (64-bit) — offline MSI & source archived in `E:\Source Codes\LibreOffice\26.8.3.1\`
+- Python: `3.11.9` (64-bit) — offline installer & source archived under `<offline-archive-root>\Python\3.11.9\`
+- LibreOffice Calc: `26.8.3.1` (64-bit) — offline MSI & source archived under `<offline-archive-root>\LibreOffice\26.8.3.1\`
 
 ## Preserved Offline Artifacts
 
 - `requirements-windows.lock.txt`: 111 exact pinned packages (`paddlepaddle==3.4.0`, `paddleocr==3.8.0`, `paddlex==3.8.0`, `openpyxl==3.1.5`, `pillow==13.0.0`, `pymupdf==2.2`, `PyYAML==6.0.2`, `tzdata==2026.6`, `pytest==9.2.0`, `psutil==7.2.2`, etc.).
 - `wheels/`: 114 verified Windows x64 / pure-Python wheels (111 locked packages + `pip==26.3.1`, `setuptools==84.2.1`, `wheel==0.48.0`, zero unused duplicates).
 - `wheels-windows.sha256`: SHA-256 checksum manifest for all 114 wheels.
-- External source & installer archive (`E:\Source Codes\`):
+- External source & installer archive (`<offline-archive-root>\`):
   - `Python\3.11.9\python-3.11.9-amd64.exe` + `Python-3.11.9.tar.xz` (+ GPG `.asc` signatures)
   - `LibreOffice\26.8.3.1\LibreOffice_26.8.3.1_Win_x86-64.msi` + `libreoffice-26.8.3.1.tar.xz` (+ `.asc`)
   - `PaddleOCR\PP-OCR\` and `PaddleOCR\PaddleOCR-VL\` (official `v3.8.0`, commit `5cf92330404ea5860077b488557bdce2268e980e`)
@@ -25,8 +25,8 @@ Isolated Windows x64 (`win_amd64`, CPython `3.11.9`) virtual environment for run
 
 ## 100% Offline Reconstruction (Fresh Windows Machine)
 
-1. Install Python `3.11.9` offline from `E:\Source Codes\Python\3.11.9\python-3.11.9-amd64.exe` (enable PATH / pip).
-2. Install LibreOffice `26.8.3.1` offline from `E:\Source Codes\LibreOffice\26.8.3.1\LibreOffice_26.8.3.1_Win_x86-64.msi`.
+1. Install Python `3.11.9` offline from `<offline-archive-root>\Python\3.11.9\python-3.11.9-amd64.exe` (enable PATH / pip).
+2. Install LibreOffice `26.8.3.1` offline from `<offline-archive-root>\LibreOffice\26.8.3.1\LibreOffice_26.8.3.1_Win_x86-64.msi`.
 3. Reconstruct the isolated Python `.venv` completely offline (verifies all 114 SHA-256 wheel checksums, resolves all dependencies with `--no-index`, and runs `pip check`):
 
 ```powershell

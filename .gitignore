@@ -47,9 +47,7 @@ Scripts/Tests/.tmp/
 
 # Live personal financial records (kept strictly local; blank templates live in Scripts/Templates/)
 /Account Registry.xlsx
-/Accounts/**
-!/Accounts/**/
-!/Accounts/**/.gitkeep
-/Master Records/**
-!/Master Records/**/
-!/Master Records/**/.gitkeep
+/Accounts/*
+!/Accounts/.gitkeep
+/Master Records/*
+!/Master Records/.gitkeep

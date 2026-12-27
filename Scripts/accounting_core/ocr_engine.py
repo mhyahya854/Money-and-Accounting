@@ -518,48 +518,72 @@ TIME_12H_RE = re.compile(r"\b(0?[1-9]|1[0-2]):([0-5]\d)(?::([0-5]\d))?\s*(AM|PM)
 TIME_24H_RE = re.compile(r"(?:(?<![\dA-Za-z+-])|(?<=T))([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?=\b|[+-]|Z)")
 
 TZ_TOKEN_MAP = {
-    "MYT": ("Asia/Kuala_Lumpur", "+08:00"),
-    "SGT": ("Asia/Singapore", "+08:00"),
-    "AST": ("Asia/Riyadh", "+03:00"),
-    "KSA": ("Asia/Riyadh", "+03:00"),
-    "PKT": ("Asia/Karachi", "+05:00"),
     "UTC": ("UTC", "+00:00"),
     "GMT": ("UTC", "+00:00"),
+    "EST": ("America/New_York", "-05:00"),
+    "EDT": ("America/New_York", "-04:00"),
+    "CST": ("America/Chicago", "-06:00"),
+    "CDT": ("America/Chicago", "-05:00"),
+    "MST": ("America/Denver", "-07:00"),
+    "MDT": ("America/Denver", "-06:00"),
+    "PST": ("America/Los_Angeles", "-08:00"),
+    "PDT": ("America/Los_Angeles", "-07:00"),
+    "CET": ("Europe/Berlin", "+01:00"),
+    "CEST": ("Europe/Berlin", "+02:00"),
+    "EET": ("Europe/Athens", "+02:00"),
+    "EEST": ("Europe/Athens", "+03:00"),
+    "AST": ("Asia/Riyadh", "+03:00"),
+    "GST": ("Asia/Dubai", "+04:00"),
+    "PKT": ("Asia/Karachi", "+05:00"),
+    "IST": ("Asia/Kolkata", "+05:30"),
+    "SGT": ("Asia/Singapore", "+08:00"),
+    "MYT": ("Asia/Kuala_Lumpur", "+08:00"),
+    "HKT": ("Asia/Hong_Kong", "+08:00"),
+    "JST": ("Asia/Tokyo", "+09:00"),
+    "KST": ("Asia/Seoul", "+09:00"),
+    "AEST": ("Australia/Sydney", "+10:00"),
+    "AEDT": ("Australia/Sydney", "+11:00"),
+    "NZST": ("Pacific/Auckland", "+12:00"),
 }
 TZ_RE = re.compile(
     r"(?:^|(?<=\s)|(?<=UTC)|(?<=GMT))([+-](?:0\d|1[0-4]):?[0-5]\d)\b"
     r"|(?<=:[0-5]\d)([+-](?:0\d|1[0-4]):[0-5]\d)\b"
-    r"|\b(MYT|SGT|AST|KSA|PKT|UTC|GMT)\b(?![+-]\d)"
+    r"|\b(" + "|".join(TZ_TOKEN_MAP.keys()) + r")\b(?![+-]\d)"
 )
 
-CURRENCY_RE = re.compile(r"\b(MYR|SAR|PKR|USD|EUR|GBP|AED|SGD|RM)\b", re.IGNORECASE)
+_OCR_CCY_CODES = (
+    r"USD|EUR|GBP|JPY|CAD|AUD|CHF|CNY|HKD|SGD|NZD|INR|KRW|AED|SAR|MYR|PKR|"
+    r"QAR|KWD|BHD|OMR|THB|IDR|TRY|SEK|NOK|DKK|RM"
+)
+_OCR_CCY_PREFIX = rf"(?:{_OCR_CCY_CODES}|\$|€|£|¥)"
+CURRENCY_RE = re.compile(rf"\b({_OCR_CCY_CODES})\b", re.IGNORECASE)
 GRAND_TOTAL_RE = re.compile(
-    r"\b(?:grand\s+total|final\s+total|total\s+amount|amount\s+paid|total\s+due|nett?\s+total)\s*[:\-]?\s*(?:RM|MYR|SAR|PKR|USD|EUR|GBP)?\s*([0-9,]+\.\d{2})",
+    rf"\b(?:grand\s+total|final\s+total|total\s+amount|amount\s+paid|total\s+due|nett?\s+total)\s*[:\-]?\s*{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})",
     re.IGNORECASE,
 )
 TOTAL_RE = re.compile(
-    r"\b(?:amount|total)\s*[:\-]?\s*(?:RM|MYR|SAR|PKR|USD|EUR|GBP)?\s*([0-9,]+\.\d{2})",
+    rf"\b(?:amount|total)\s*[:\-]?\s*{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})",
     re.IGNORECASE,
 )
 BANK_ACTION_AMOUNT_RE = re.compile(
-    r"\b(?:spent|debited|charged|paid|deducted|transferred|withdrawn)\s+(?:of\s+)?(?:RM|MYR|SAR|PKR|USD|EUR|GBP)?\s*([0-9,]+\.\d{2})",
+    rf"\b(?:spent|debited|charged|paid|deducted|transferred|withdrawn)\s+(?:of\s+)?{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})",
     re.IGNORECASE,
 )
 SUBTOTAL_LINE_RE = re.compile(r"\bsub\s*-?\s*total\b", re.IGNORECASE)
 SUBTOTAL_RE = re.compile(
-    r"(?:sub\s*-?\s*total|subtotal)\s*[:\-]?\s*(?:RM|MYR|SAR|PKR|USD)?\s*([0-9,]+\.\d{2})",
+    rf"(?:sub\s*-?\s*total|subtotal)\s*[:\-]?\s*{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})",
     re.IGNORECASE,
 )
 TAX_RE = re.compile(
-    r"(?:vat|sst|gst|tax)(?:\s*(\d+(?:\.\d+)?)%)?\s*[:\-]?\s*(?:RM|MYR|SAR|PKR|USD)?\s*([0-9,]+\.\d{2})",
+    rf"(?:vat|sst|gst|tax)(?:\s*(\d+(?:\.\d+)?)%)?\s*[:\-]?\s*{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})",
     re.IGNORECASE,
 )
 DISCOUNT_RE = re.compile(
-    r"(?:discount|disc|savings)\s*[:\-]?\s*-?\s*(?:RM|MYR|SAR|PKR|USD)?\s*([0-9,]+\.\d{2})",
+    rf"(?:discount|disc|savings)\s*[:\-]?\s*-?\s*{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})",
     re.IGNORECASE,
 )
 SERVICE_RE = re.compile(
-    r"(?:service\s+charge|svc\s+chg)\s*[:\-]?\s*(?:RM|MYR|SAR|PKR|USD)?\s*([0-9,]+\.\d{2})",
+    rf"(?:service\s+charge|svc\s+chg)\s*[:\-]?\s*{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})",
     re.IGNORECASE,
 )
 RECEIPT_NO_RE = re.compile(
@@ -570,12 +594,12 @@ BANK_REF_RE = re.compile(
     r"(?:ref(?:erence)?\s*(?:no|#|id)|transaction\s*(?:id|ref)|auth(?:orization)?\s*code)\s*[:\-]?\s*([A-Za-z0-9\-]{5,})",
     re.IGNORECASE,
 )
-# Matches: "2 x Dutch Lady Milk 1L @ 10.00  20.00" or "2x Milk 20.00" or "Faiza Rice 1kg 50.00"
+# Matches: "2 x Milk 1L @ 10.00  20.00" or "2x Milk 20.00" or "Rice 1kg 50.00"
 ITEM_LINE_QTY_UNIT_RE = re.compile(
-    r"^(\d+)\s*[xX]\s+([A-Za-z0-9][A-Za-z0-9\s,.\-'/&()]{2,}?)\s+(?:@\s*(?:RM|MYR|SAR|PKR|USD)?\s*([0-9,]+\.\d{2})\s+)?(?:RM|MYR|SAR|PKR|USD)?\s*([0-9,]+\.\d{2})$"
+    rf"^(\d+)\s*[xX]\s+([A-Za-z0-9][A-Za-z0-9\s,.\-'/&()]{{2,}}?)\s+(?:@\s*{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})\s+)?{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})$"
 )
 ITEM_LINE_SIMPLE_RE = re.compile(
-    r"^([A-Za-z0-9][A-Za-z0-9\s,.\-'/&()]{2,}?)\s+(?:RM|MYR|SAR|PKR|USD)?\s*([0-9,]+\.\d{2})$"
+    rf"^([A-Za-z0-9][A-Za-z0-9\s,.\-'/&()]{{2,}}?)\s+{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})$"
 )
 MD_TABLE_ROW_RE = re.compile(r"^\|(.+)\|$")
 
@@ -614,7 +638,7 @@ def _parse_table_row_cells(cells: List[str]) -> Optional[Dict[str, Any]]:
     nums: List[Tuple[int, Decimal]] = []
     qty = 1
     for idx, c in enumerate(cells[1:], start=1):
-        clean = re.sub(r"^(?:RM|MYR|SAR|PKR|USD)\s*", "", c, flags=re.IGNORECASE).strip()
+        clean = re.sub(rf"^{_OCR_CCY_PREFIX}\s*", "", c, flags=re.IGNORECASE).strip()
         if re.fullmatch(r"\d+", clean) and idx == 1 and len(cells) >= 3:
             qty = max(1, int(clean))
         elif re.fullmatch(r"[0-9,]+\.\d{2}", clean):
@@ -667,15 +691,21 @@ def _extract_items_from_markdown_tables(md_text: str) -> List[Dict[str, Any]]:
     return items
 
 
+_BANK_STATUS_PHRASES = (
+    "transfer successful", "payment successful", "transaction successful",
+    "bank transfer", "wire transfer", "mobile banking", "instant transfer",
+)
+
+
 def _classify_evidence_type(lower: str, info: ParsedEvidenceInfo) -> None:
     if any(k in lower for k in ("statement of account", "account statement", "opening balance", "closing balance", "statement period")):
         info.evidence_type = "BankStatement"
         info.confidence = "high"
-    elif any(k in lower for k in ("sms", "alert:", "rm0.", "your card ending", "debited from your", "spent at", "otp")):
+    elif any(k in lower for k in ("sms", "alert:", "your card ending", "debited from your", "spent at", "otp")):
         info.evidence_type = "SMS"
         info.confidence = "high"
         info.is_bank_origin_timestamp = True
-    elif any(k in lower for k in ("transfer successful", "payment successful", "transaction successful", "maybank2u", "mae", "d360", "stc bank", "touch 'n go", "tng ewallet", "wise", "duitnow")):
+    elif any(k in lower for k in _BANK_STATUS_PHRASES):
         info.evidence_type = "PaymentConfirmation" if ("confirmation" in lower or "order confirmed" in lower) else "BankScreenshot"
         info.confidence = "high"
         info.is_bank_origin_timestamp = True
@@ -799,14 +829,20 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
 
     skip_merchant = (
         "receipt", "tax invoice", "invoice", "date", "time", "sms", "alert",
-        "transfer", "payment", "statement", "maybank2u", "d360", "wise", "stc bank",
+        "transfer", "payment", "statement", "bank transfer", "wire transfer",
         "amount", "total", "subtotal", "sub-total", "tax", "sst", "vat", "gst", "ref",
+    )
+    skip_merchant_phrases = (
+        *_BANK_STATUS_PHRASES,
+        "payment confirmation", "paid successfully", "order confirmed",
+        "statement of account", "account statement",
     )
     for ln in lines[:4]:
         low = ln.lower()
         if (
             len(ln) >= 3
             and not any(low.startswith(s) for s in skip_merchant)
+            and not any(p in low for p in skip_merchant_phrases)
             and not re.fullmatch(r"[\d\s:/\-.,]+(?:am|pm)?", low)
             and not any(pat.search(ln) for pat, _ in DATE_PATTERNS)
             and not TIME_12H_RE.search(ln)

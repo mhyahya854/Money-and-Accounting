@@ -6,7 +6,8 @@ Design guarantees:
 - All monetary arithmetic uses exact `Decimal`; zero binary float drift.
 - Strict currency isolation by default; never sums distinct currencies without explicit
   owner-supplied, dated FX rates.
-- Historical transactions (< 2026-12-21) are kept explicitly separate from canonical analytics.
+- Historical transactions (< each ledger's Canonical Accounting Start Date) are kept
+  explicitly separate from canonical analytics.
 - Prospective owner configurations (savings goals, optional approved budgets, known future
   commitments, owner-supplied quotes, anomaly review statuses) live in
   `Master Records/intelligence_config.json` and NEVER mutate canonical ledgers.
@@ -23,10 +24,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..constants import (
-    CANONICAL_START_DATE,
     CLOSED_OBLIGATION_STATUSES,
     SCHEMA_VERSION,
     TRANSFER_TRANSACTION_TYPES,
+    is_date_canonical,
 )
 from ..excel_engine import parse_canonical_workbook
 from ..models import (
@@ -279,6 +280,7 @@ class IntelligenceDataset:
     scan_errors: List[str] = field(default_factory=list)
     future_excluded_count: int = 0
     canonical_snapshot_date: Optional[date] = None
+    canonical_start_date: Optional[date] = None
     _effect_cache: Dict[int, TxSpendingEffect] = field(default_factory=dict, repr=False, compare=False)
     _effect_cache_as_of: Optional[date] = field(default=None, repr=False, compare=False)
 
@@ -1477,13 +1479,17 @@ def build_dataset_from_records(
     config: Optional[Dict[str, Any]] = None,
     travel_timeline: Optional[Dict[str, Any]] = None,
     as_of_date: Optional[date] = None,
+    canonical_start_date: Optional[date] = None,
     scan_errors: Optional[List[str]] = None,
 ) -> IntelligenceDataset:
     """Construct an `IntelligenceDataset` directly from in-memory canonical records.
 
-    When `as_of_date` is specified, all transactions occurring strictly after `as_of_date`
-    are excluded before indexing canonical records, linked/unlinked refunds, and account
-    balances so later transactions can never silently alter historical reports.
+    When `canonical_start_date` is provided, every entry is classified strictly using
+    `is_date_canonical(tx.local_date, canonical_start_date)` (while preserving any
+    explicit `tx.is_canonical is False` historical flag). When `as_of_date` is specified,
+    all transactions occurring strictly after `as_of_date` are excluded before indexing
+    canonical records, linked/unlinked refunds, and account balances so later transactions
+    can never silently alter historical reports.
     """
     acc_list = list(accounts)
     acc_by_id = {a.account_id: a for a in acc_list}
@@ -1502,18 +1508,23 @@ def build_dataset_from_records(
     max_unfiltered_canon_date: Optional[date] = None
 
     for e in sorted_entries:
-        is_can = e.tx.local_date >= CANONICAL_START_DATE if e.tx.is_canonical is None else bool(e.tx.is_canonical)
-        if is_can and e.tx.local_date >= CANONICAL_START_DATE:
+        if e.tx.is_canonical is False:
+            is_can = False
+        elif canonical_start_date is not None:
+            is_can = is_date_canonical(e.tx.local_date, canonical_start_date)
+        else:
+            is_can = True if e.tx.is_canonical is None else bool(e.tx.is_canonical)
+        if is_can:
             if max_unfiltered_canon_date is None or e.tx.local_date > max_unfiltered_canon_date:
                 max_unfiltered_canon_date = e.tx.local_date
         if as_of_date is not None and e.tx.local_date > as_of_date:
             future_excluded_count += 1
             accounts_with_future_entries.add(e.account.account_id)
-            if is_can and e.tx.local_date >= CANONICAL_START_DATE:
+            if is_can:
                 first_future_canonical_tx.setdefault(e.account.account_id, e)
                 last_future_canonical_bal[e.account.account_id] = q2(e.tx.balance_after)
             continue
-        if is_can and e.tx.local_date >= CANONICAL_START_DATE:
+        if is_can:
             canonical.append(e)
             as_of_canonical_bal[e.account.account_id] = q2(e.tx.balance_after)
         else:
@@ -1591,6 +1602,7 @@ def build_dataset_from_records(
         scan_errors=list(scan_errors or []),
         future_excluded_count=future_excluded_count,
         canonical_snapshot_date=canonical_snapshot_date,
+        canonical_start_date=canonical_start_date,
     )
 
 
@@ -1607,11 +1619,14 @@ def load_intelligence_dataset(
 
     Reads canonical `.xlsx` workbooks directly (never relying on summary-only derived cache
     entries that omit itemized TransactionRecords, and never invoking external LibreOffice
-    subprocesses during read-only analytics). Strictly respects `as_of_date` for both
-    transactions and latest account balances.
+    subprocesses during read-only analytics). Strictly respects this ledger's validated
+    `Canonical Accounting Start Date` and `as_of_date` for both transactions and latest balances.
     """
     _ = use_cache  # Preserved for API compatibility; canonical Excel parsing is always full & exact
     reg = registry or AccountRegistry(paths)
+    canonical_start_date = reg.assert_ledger_compatible(
+        operation="load financial intelligence dataset"
+    )
     accounts = reg.list_accounts(include_closed=True)
     discovered_wbs, missing_errs = discover_account_workbooks(paths, accounts)
     scan_errors: List[str] = list(missing_errs)
@@ -1626,7 +1641,11 @@ def load_intelligence_dataset(
         lb: Dict[str, Any] = {}
         try:
             txs, _ = parse_canonical_workbook(
-                wb_path, acc, project_root=paths.root, out_latest_balances=lb
+                wb_path,
+                acc,
+                project_root=paths.root,
+                canonical_start_date=canonical_start_date,
+                out_latest_balances=lb,
             )
         except Exception as exc:
             scan_errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
@@ -1634,8 +1653,12 @@ def load_intelligence_dataset(
 
         for tx in txs:
             entries.append(TxEntry(tx=tx, account=acc, year=yr, workbook_rel=wb_rel))
-            is_can = tx.local_date >= CANONICAL_START_DATE if tx.is_canonical is None else bool(tx.is_canonical)
-            if not (is_can and tx.local_date >= CANONICAL_START_DATE):
+            is_can = (
+                False
+                if tx.is_canonical is False
+                else is_date_canonical(tx.local_date, canonical_start_date)
+            )
+            if not is_can:
                 continue
             if as_of_date is not None and tx.local_date > as_of_date:
                 continue
@@ -1675,6 +1698,7 @@ def load_intelligence_dataset(
         config=cfg,
         travel_timeline=tl,
         as_of_date=as_of_date,
+        canonical_start_date=canonical_start_date,
         scan_errors=scan_errors,
     )
 

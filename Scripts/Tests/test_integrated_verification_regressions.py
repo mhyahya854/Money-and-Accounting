@@ -66,7 +66,8 @@ from accounting_core.recovery import (
     rollback_from_checkpoint,
     verify_all_canonical_records,
 )
-from accounting_core.registry import AccountRegistry, create_account_registry_workbook
+from accounting_core.registry import AccountRegistry
+from test_fixtures import create_seeded_test_registry
 from accounting_core.settlements import update_obligation_due_date
 from accounting_core.sync_master import synchronize_master_workbook
 from accounting_core.workflow_engine import build_accounting_preview, commit_transaction
@@ -550,7 +551,7 @@ def _init_mini_workspace(root: Path) -> tuple[ProjectPaths, AccountRegistry, Cat
         if src.exists():
             (root / md).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
     paths = ProjectPaths.discover(root)
-    create_account_registry_workbook(paths.account_registry, include_initial_accounts=True, date_added="2026-12-21")
+    create_seeded_test_registry(paths.account_registry, canonical_start_date="2026-12-21", date_added="2026-12-21")
     registry = AccountRegistry(paths)
     for acc in registry.list_accounts(include_closed=True):
         paths.account_raw_dir(acc.relative_folder).mkdir(parents=True, exist_ok=True)

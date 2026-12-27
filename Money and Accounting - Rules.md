@@ -24,11 +24,13 @@ This document records the authoritative, finalized rules of the **Money and Acco
 
 ## 2. Canonical Start Date & Accounting Scope
 
-- **Canonical accounting start date**: **21 December 2026, inclusive** (`2026-12-21`).
-- Transactions occurring **on or after 21 December 2026** (based on the **actual local transaction date**) are **canonical**.
-- Transactions occurring **before 21 December 2026** are **historical (non-canonical)**. They may be preserved, but they must **never** consume canonical global transaction numbers, alter canonical opening balances, or distort canonical expenditure analysis.
+- **Authoritative per-ledger canonical start date**: Stored in `Account Registry.xlsx` (`System State` -> `Canonical Accounting Start Date`, strict ISO `YYYY-MM-DD`) and supplied explicitly by the owner during ledger initialization (`Transaction.py --command init-ledger --start-date YYYY-MM-DD`). No global calendar date or fallback date exists in production code.
+- **Consistent inclusive cutoff**: Every consumer (Raw intake, ID reservation, transaction preview/posting, Excel readback, validation, Master sync, integrity verification/recovery, and all financial intelligence analytics) applies the identical inclusive cutoff `local_date >= Canonical Accounting Start Date` using the transaction's **actual local date** (never UTC date or an unconverted foreign bank date).
+- Transactions occurring **on or after** the ledger's start date are **canonical**.
+- Transactions occurring **before** the ledger's start date are **historical (non-canonical)**. They may be preserved with explicit non-numeric IDs (e.g., `H01`), but they must **never** consume canonical global transaction numbers, alter canonical opening balances, or distort canonical expenditure analysis.
+- **Preserving existing ledgers & cutoff migration**: Before any write, saved registry settings are validated for compatibility. Missing or conflicting legacy settings are reported without mutating files. Changing an established start date requires an explicit, reconciled, owner-approved migration (`Transaction.py --command migrate-start-date --start-date YYYY-MM-DD --approve`); records are never silently reclassified and IDs are never renumbered.
 - **Opening balances are not income.**
-- **Strict currency isolation**: Every monetary balance is tracked strictly by individual account and currency (`SAR`, `MYR`, `PKR`, etc.). Currencies are never summed together directly.
+- **Strict currency isolation**: Every monetary balance is tracked strictly by individual account and ISO currency (`USD`, `EUR`, `GBP`, `JPY`, etc.). Currencies are never summed together directly.
 
 ---
 
@@ -56,7 +58,8 @@ Every individual bank subaccount, e-wallet, multi-currency balance, and physical
 - `Account Registry.xlsx` is the permanent master index of all active and closed accounts.
 - Every account receives a **permanent, never-reused Account ID** (`A001`, `A002`, ...).
 - Scripts discover accounts dynamically from `Account Registry.xlsx`; account names and currencies are never permanently hardcoded into accounting logic.
-- **Physical Cash**: Each currency (`SAR`, `MYR`, `PKR`, and any future currency) is an independent physical cash account. Holding a `0.00` balance does **not** close a cash currency account.
+- **Fresh ledger initialization**: A newly initialized ledger starts with **zero personal accounts** and **zero balances**. The owner adds their own bank, e-wallet, multi-currency, and physical cash accounts explicitly via Account Management.
+- **Physical Cash**: Each currency (`USD`, `EUR`, `JPY`, or any ISO currency added by the owner) is an independent physical cash account. Holding a `0.00` balance does **not** close a cash currency account.
 - **Opening a new account** requires: owner approval -> assign next permanent ID -> update `Account Registry.xlsx` -> create universal folder structure -> create yearly workbook from template -> record opening balance (when authorized) -> synchronize Master workbook.
 - **Closing an account** requires: reconcile remaining balance -> owner approval -> mark status `Closed` and record closing date -> preserve folder and historical workbooks permanently (never delete or overwrite; a replacement bank receives a new Account ID). Reactivation is allowed only for the genuinely same account.
 
@@ -87,9 +90,9 @@ Every individual bank subaccount, e-wallet, multi-currency balance, and physical
 Example:
 
 ```text
-01_2026-12-26_163000_Transaction01_01-Receipt.jpg
-01_2026-12-26_163000_Transaction01_02-BankScreenshot.png
-01_2026-12-26_163000_Transaction01_03-SMS.png
+01_2027-01-15_163000_Transaction01_01-Receipt.jpg
+01_2027-01-15_163000_Transaction01_02-BankScreenshot.png
+01_2027-01-15_163000_Transaction01_03-SMS.png
 ```
 
 ### 5.2 Evidence Ordering & Rules
@@ -163,7 +166,7 @@ Every item and the bottom transaction total occupies **three actual Excel rows**
 
 ### 7.4 Transaction Table Structure & Formatting
 
-- Top of worksheet: Merged Year heading (`2026 TRANSACTIONS`) and merged Income-Cycle heading (`<Start Date> – <End Date>`).
+- Top of worksheet: Merged Year heading (`<YYYY> TRANSACTIONS`) and merged Income-Cycle heading (`<Start Date> – <End Date>`).
 - Each transaction block begins with 3 heading rows (merged label in `B:F`, independent numeric amount cell in `G` or `H`):
   1. `TRANSACTION <ID> — <TITLE>` | Verified Transaction Amount (numeric)
   2. `Balance Before Transaction` | Formula referencing previous transaction's Balance After (or opening balance cell)
@@ -263,8 +266,8 @@ Stored side-by-side inside the account's `<YYYY>/Transaction Evidence/` folder (
 
 ```text
 <Account>/<YYYY>/Transaction Evidence/
-├── 01_2026-12-26_163000_Transaction01.json
-└── 01_2026-12-26_163000_Transaction01_Proof.html
+├── 01_2027-01-15_163000_Transaction01.json
+└── 01_2027-01-15_163000_Transaction01_Proof.html
 ```
 
 ### 12.2 JSON Sidecars
@@ -298,15 +301,15 @@ Stored side-by-side inside the account's `<YYYY>/Transaction Evidence/` folder (
 
 ---
 
-## 14. Decisions Deferred Until Actual Accounting Begins
+## 14. Owner-Supplied Setup Decisions Before Live Accounting Begins
 
-The following items are intentionally **not** finalized during system development and remain open for explicit owner approval before live accounting begins:
+Before recording live transactions in any new ledger, the owner explicitly chooses and confirms:
 
-1. **Actual opening balances** for every active account and currency.
-2. **Actual opening dates** for existing accounts in `Account Registry.xlsx`.
-3. **Initial income cycle** name and exact **start/end dates**.
-4. **Final cross-year income-cycle policy** (whether a cycle crossing Dec–Jan lives wholly in the start year's workbook, wholly in the end year's workbook, or splits with carry-forward links — the current architecture supports cross-workbook references so any policy can be activated cleanly).
-5. **Historical (pre-21 December 2026) transaction numbering convention** (e.g., `H01` or `PRE-001`; historical records are currently isolated from canonical numbering).
-6. **Provisional `Refundable Deposits` category naming** in `Money and Accounting - Categories and Subcategories.md`.
-7. **Authorization to begin actual personal accounting**, ingest real receipts/evidence, and approve real raw-evidence deletion.
-8. **Optional future HTML accounting dashboard** (explicitly excluded from this development phase).
+1. **Authoritative Canonical Accounting Start Date** (`YYYY-MM-DD`, inclusive) and optional **Ledger Default Timezone** (IANA name such as `UTC`, `America/New_York`, or `Asia/Tokyo`) during `init-ledger`.
+2. **Registered accounts & currencies** (added explicitly via Account Management; fresh ledgers start empty).
+3. **Actual opening balances** and **actual opening dates** for each active account and currency.
+4. **Initial income cycle** name and exact **start/end dates**.
+5. **Cross-year income-cycle policy** (whether a cycle crossing Dec–Jan lives wholly in the start year's workbook, wholly in the end year's workbook, or splits with carry-forward links — the architecture supports cross-workbook references for any policy).
+6. **Historical (pre-cutoff) transaction ID convention** (non-numeric IDs such as `H01` or `PRE-001`; historical records stay strictly isolated from canonical numbering).
+7. **Optional category customizations** in `Money and Accounting - Categories and Subcategories.md`.
+8. **External backup root** configured prior to authorizing any irreversible raw-evidence deletion.

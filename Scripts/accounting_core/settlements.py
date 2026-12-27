@@ -66,13 +66,23 @@ def find_all_obligations_detailed(
         wb_entries = _pre_scanned_workbooks.get("workbooks") or []
     else:
         wb_entries = []
+        canonical_start_date = None
+        try:
+            canonical_start_date = registry.get_canonical_start_date()
+        except Exception as exc:
+            errors.append(str(exc))
         accounts = registry.list_accounts(include_closed=True)
         discovered_wbs, missing_errs = discover_account_workbooks(paths, accounts)
         errors.extend(missing_errs)
         for acc, year_num, y_dir, wb_path in discovered_wbs:
             wb_rel = paths.to_relative_posix(wb_path)
             try:
-                txs, _ = parse_canonical_workbook(wb_path, acc, project_root=paths.root)
+                txs, _ = parse_canonical_workbook(
+                    wb_path,
+                    acc,
+                    project_root=paths.root,
+                    canonical_start_date=canonical_start_date,
+                )
             except Exception as exc:
                 errors.append(format_unreadable_wb_error(wb_rel, acc, y_dir.name, exc))
                 continue
@@ -141,6 +151,8 @@ def _reload_cycle_transactions_from_excel(
     account: AccountRecord,
     year: int,
     income_cycle: str,
+    *,
+    canonical_start_date: Optional[Any] = None,
 ) -> Tuple[List[TransactionRecord], Dict[str, Optional[str]]]:
     """Read cycle transactions strictly from canonical Excel (merging non-financial JSON metadata if valid)."""
     wb_path = paths.account_workbook(account.relative_folder, year)
@@ -148,7 +160,9 @@ def _reload_cycle_transactions_from_excel(
     target_cycle = income_cycle.strip()
     target_sheet = sanitize_sheet_title(target_cycle)
 
-    all_txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
+    all_txs, _ = parse_canonical_workbook(
+        wb_path, account, project_root=paths.root, canonical_start_date=canonical_start_date
+    )
     json_idx = index_transaction_jsons_in_dir(ev_dir)
     cycle_txs: List[TransactionRecord] = []
     links: Dict[str, Optional[str]] = {}
@@ -245,8 +259,9 @@ def _locate_obligation_context(
     entry = matches[0]
     orig_acc = registry.get_account(entry["account_id"])
     assert orig_acc is not None
+    canonical_start_date = registry.get_canonical_start_date()
     cycle_txs, links = _reload_cycle_transactions_from_excel(
-        paths, orig_acc, entry["year"], entry["income_cycle"]
+        paths, orig_acc, entry["year"], entry["income_cycle"], canonical_start_date=canonical_start_date
     )
     orig_tx = next((t for t in cycle_txs if tx_ids_equivalent(t.transaction_id, str(original_tx_id))), None)
     if orig_tx is None:
@@ -407,6 +422,7 @@ def update_obligation_due_date(
 
     with ExecutionLock(paths.temporary_dir, owner_script="update_obligation_due_date"):
         assert_no_unresolved_recovery_state(paths, operation="update_obligation_due_date")
+        registry.assert_ledger_compatible(operation="update_obligation_due_date")
 
         entry, orig_acc, cycle_txs, links, orig_tx, target_ob = _locate_obligation_context(
             paths, registry, original_tx_id, obligation_id

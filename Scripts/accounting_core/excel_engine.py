@@ -27,7 +27,6 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from .constants import (
-    CANONICAL_START_DATE,
     CLOSED_OBLIGATION_STATUSES,
     CONNECTOR_BORDER_COLOR,
     COUNTRY_TEXT_COLOR,
@@ -36,6 +35,7 @@ from .constants import (
     SETTLEMENT_COLORS,
     TABLE_THEMES,
     TRANSACTION_TYPES,
+    is_date_canonical,
 )
 from .fast_xlsx import accelerate_workbook_styles, load_fast_canonical_workbook
 from .formula_eval import TOKEN_RE, FormulaValidationResult, WorkbookFormulaEvaluator
@@ -95,8 +95,10 @@ _OB_ADJ_FORF_TAG = "[FORFEITED]"
 _OB_ADJ_WOFF_TAG = "[WRITTEN OFF]"
 
 
-_DETERMINISTIC_XLSX_DT = datetime(2026, 12, 21, 0, 0, 0)
-_DETERMINISTIC_ZIP_DT = (2026, 12, 21, 0, 0, 0)
+# Neutral fixed technical OOXML/ZIP timestamp epoch for deterministic workbook serialization.
+_DETERMINISTIC_XLSX_DT = datetime(2000, 1, 1, 0, 0, 0)
+_DETERMINISTIC_ZIP_DT = (2000, 1, 1, 0, 0, 0)
+_DETERMINISTIC_ISO_TS = "2000-01-01T00:00:00Z"
 
 # Shared immutable cell styles reused across transaction rows (identical formatting, less allocation).
 _F_10_DARK = Font(name="Calibri", size=10, color="102A43")
@@ -237,7 +239,7 @@ def _normalize_xlsx_zip_deterministically(src_xlsx: Path, dst_xlsx: Path) -> Non
                         xml_txt = raw.decode("utf-8")
                         xml_txt = re.sub(
                             r"(<dcterms:(?:created|modified)[^>]*>)[^<]*(</dcterms:(?:created|modified)>)",
-                            r"\g<1>2026-12-21T00:00:00Z\g<2>",
+                            rf"\g<1>{_DETERMINISTIC_ISO_TS}\g<2>",
                             xml_txt,
                         )
                         raw = xml_txt.encode("utf-8")
@@ -367,7 +369,7 @@ def _configure_print_setup(ws) -> None:
 
 def _setup_sheet_layout(
     ws,
-    year: int,
+    year: int | str,
     cycle_title: str,
     account_display: str,
     currency: str,
@@ -436,7 +438,7 @@ def _setup_sheet_layout(
 def _create_blank_workbook(
     target_path: Path,
     *,
-    year: int,
+    year: int | str,
     cycle_title: str,
     account_display: str,
     currency: str,
@@ -464,18 +466,23 @@ def _create_blank_workbook(
 
 def create_blank_account_workbook(
     target_path: Path,
-    year: int = 2026,
-    account_display: str = "[Account Name]",
-    currency: str = "MYR",
+    year: int,
+    account_display: str,
+    currency: str,
     cycle_title: str = "[Income Cycle — Uninitialized]",
     opening_balance: Optional[Decimal] = None,
 ) -> Path:
+    if isinstance(year, bool) or not isinstance(year, int) or year < 1900 or year > 9999:
+        raise ValueError(f"Explicit 4-digit accounting year is required, got {year!r}.")
+    ccy = str(currency or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{3,5}", ccy):
+        raise ValueError(f"Explicit ISO currency code is required for account workbook, got {currency!r}.")
     return _create_blank_workbook(
         target_path,
         year=year,
         cycle_title=cycle_title,
         account_display=account_display,
-        currency=currency,
+        currency=ccy,
         opening_balance=opening_balance,
         is_master=False,
     )
@@ -483,9 +490,11 @@ def create_blank_account_workbook(
 
 def create_blank_master_workbook(
     target_path: Path,
-    year: int = 2026,
+    year: int,
     cycle_title: str = "[Income Cycle — Uninitialized]",
 ) -> Path:
+    if isinstance(year, bool) or not isinstance(year, int) or year < 1900 or year > 9999:
+        raise ValueError(f"Explicit 4-digit accounting year is required for Master workbook, got {year!r}.")
     return _create_blank_workbook(
         target_path,
         year=year,
@@ -493,6 +502,19 @@ def create_blank_master_workbook(
         account_display="All Accounts",
         currency="",
         is_master=True,
+    )
+
+
+def create_template_transaction_workbook(target_path: Path) -> Path:
+    """Create a neutral, owner-free blank transaction workbook template for `Scripts/Templates/`."""
+    return _create_blank_workbook(
+        target_path,
+        year="[YYYY]",
+        cycle_title="[Income Cycle — Uninitialized]",
+        account_display="[Account Name]",
+        currency="[CURRENCY]",
+        opening_balance=None,
+        is_master=False,
     )
 
 
@@ -939,7 +961,7 @@ def _write_tx_heading_rows(
 
     ws.merge_cells(start_row=r_title, start_column=8, end_row=r_title, end_column=10)
     meta_parts: List[str] = []
-    if not tx.is_canonical:
+    if tx.is_canonical is False:
         meta_parts.append("HISTORICAL (NON-CANONICAL)")
     if tx.purchase_currency and tx.purchase_currency.upper() != tx.currency.upper() and tx.purchase_amount is not None:
         rate_txt = f" @ {tx.exchange_rate}" if tx.exchange_rate else ""
@@ -1250,7 +1272,8 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
     ws.cell(mr, 3, f"type:{tx.transaction_type}").alignment = _AL_CENTER
     ws.cell(mr, 4, f"flow:{tx.flow_direction}").alignment = _AL_CENTER
     rel_str = ",".join(tx.related_transaction_ids) if tx.related_transaction_ids else ""
-    ws.cell(mr, 5, f"related:{rel_str}" if rel_str else f"canonical:{'yes' if tx.is_canonical else 'no'}")
+    canon_flag = False if tx.is_canonical is False else True
+    ws.cell(mr, 5, f"related:{rel_str}" if rel_str else f"canonical:{'yes' if canon_flag else 'no'}")
 
     f_meta_parts: List[str] = []
     if tx.merchant:
@@ -1296,6 +1319,8 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
         j_parts.append(f"bank_tz={tx.bank_timezone}")
     if tx.html_proof_sha256:
         j_parts.append(f"proof_sha={tx.html_proof_sha256}")
+    if rel_str and tx.is_canonical is False:
+        j_parts.append("canonical=no")
     if tx.owner_approval and tx.owner_approval.get("commit_approval_id"):
         j_parts.append(f"appr={tx.owner_approval['commit_approval_id']}")
     set_text_cell(ws, mr, 10, " ; ".join(j_parts))
@@ -1954,6 +1979,7 @@ def _parse_meta_row(
         "tx_type": None,
         "flow_direction": None,
         "related_ids": [],
+        "is_canonical": None,
         "merchant": None,
         "receipt_no": None,
         "bank_ref": None,
@@ -1985,6 +2011,12 @@ def _parse_meta_row(
     e_val = str(ws.cell(mr, 5).value or "")
     if e_val.startswith("related:"):
         meta["related_ids"] = [x.strip() for x in e_val[8:].split(",") if x.strip()]
+    elif e_val.startswith("canonical:"):
+        c_tok = e_val[10:].strip().lower()
+        if c_tok == "yes":
+            meta["is_canonical"] = True
+        elif c_tok == "no":
+            meta["is_canonical"] = False
 
     for part in str(ws.cell(mr, 6).value or "").split("|"):
         p = part.strip()
@@ -2044,6 +2076,12 @@ def _parse_meta_row(
             meta["bank_tz"] = p[8:].strip() or None
         elif p.startswith("proof_sha="):
             meta["proof_sha"] = p[10:].strip() or None
+        elif p.startswith("canonical="):
+            c_tok = p[10:].strip().lower()
+            if c_tok == "yes":
+                meta["is_canonical"] = True
+            elif c_tok == "no":
+                meta["is_canonical"] = False
         elif p.startswith("appr="):
             meta["appr_id"] = p[5:].strip() or None
     return meta
@@ -2236,6 +2274,8 @@ def tx_record_to_canonical_occurrence(
         "flow_direction": tx.flow_direction,
         "counterparty_account_id": tx.counterparty_account_id,
         "workbook_rel": workbook_rel,
+        "local_date": tx.local_date.isoformat() if tx.local_date else None,
+        "stored_is_canonical": tx.is_canonical,
     }
 
 
@@ -2262,6 +2302,7 @@ def parse_canonical_workbook(
     account: AccountRecord,
     project_root: Optional[Path] = None,
     *,
+    canonical_start_date: Optional[date] = None,
     _preloaded: Optional[Tuple[openpyxl.Workbook, WorkbookFormulaEvaluator, FormulaValidationResult]] = None,
     out_latest_balances: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[TransactionRecord], FormulaValidationResult]:
@@ -2463,6 +2504,20 @@ def parse_canonical_workbook(
                     )
 
                 meta_appr_id = meta.get("appr_id")
+                stored_historical = (
+                    meta.get("is_canonical") is False
+                    or "HISTORICAL (NON-CANONICAL)" in title_badge.upper()
+                )
+                if canonical_start_date is not None:
+                    resolved_is_canonical: Optional[bool] = (
+                        False if stored_historical else is_date_canonical(local_dt, canonical_start_date)
+                    )
+                elif stored_historical:
+                    resolved_is_canonical = False
+                elif meta.get("is_canonical") is True:
+                    resolved_is_canonical = True
+                else:
+                    resolved_is_canonical = None
                 records.append(
                     TransactionRecord(
                         transaction_id=tx_id,
@@ -2510,7 +2565,7 @@ def parse_canonical_workbook(
                         html_proof_relative_path=proof_rel_from_root,
                         html_proof_sha256=meta.get("proof_sha"),
                         owner_approval=({"commit_approval_id": meta_appr_id} if meta_appr_id else {}),
-                        is_canonical=local_dt >= CANONICAL_START_DATE,
+                        is_canonical=resolved_is_canonical,
                     )
                 )
     finally:

@@ -2,11 +2,73 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
+import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-CANONICAL_START_DATE = date(2026, 12, 21)
 SCHEMA_VERSION = "1.0.0"
 SUPPORTED_SCHEMA_MAJOR = 1
+
+CANONICAL_START_DATE_STATE_KEY = "Canonical Accounting Start Date"
+LEDGER_TIMEZONE_STATE_KEY = "Ledger Default Timezone"
+START_DATE_MIGRATION_HISTORY_KEY = "Start Date Migration History (JSON)"
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_canonical_start_date(raw_value: object, *, context: str = "Canonical Accounting Start Date") -> date:
+    """Strictly parse and validate a per-ledger canonical start date (ISO YYYY-MM-DD).
+
+    Rejects missing/blank values, placeholder tokens, datetimes with time components,
+    booleans, and invalid calendar dates. Never invents a fallback date.
+    """
+    if isinstance(raw_value, bool) or raw_value is None:
+        raise ValueError(f"{context} is required and must be an explicit ISO YYYY-MM-DD date.")
+    if isinstance(raw_value, datetime):
+        raise ValueError(
+            f"{context} must be a calendar date (YYYY-MM-DD) without a time component, got {raw_value!r}."
+        )
+    if isinstance(raw_value, date):
+        return raw_value
+    text = str(raw_value).strip()
+    if not text:
+        raise ValueError(f"{context} is blank/missing; supply an explicit ISO YYYY-MM-DD date.")
+    if not _ISO_DATE_RE.fullmatch(text):
+        raise ValueError(
+            f"Invalid {context} {raw_value!r}: expected strict ISO format YYYY-MM-DD."
+        )
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid calendar date for {context}: {raw_value!r}.") from exc
+
+
+def is_date_canonical(local_date: date, canonical_start_date: date) -> bool:
+    """Authoritative inclusive per-ledger cutoff check on the transaction's actual local date."""
+    if not isinstance(local_date, date) or isinstance(local_date, datetime):
+        raise TypeError(f"local_date must be a datetime.date, got {type(local_date).__name__}.")
+    if not isinstance(canonical_start_date, date) or isinstance(canonical_start_date, datetime):
+        raise TypeError(
+            f"canonical_start_date must be a datetime.date, got {type(canonical_start_date).__name__}."
+        )
+    return local_date >= canonical_start_date
+
+
+def validate_iana_timezone(raw_tz: object, *, context: str = "Ledger Default Timezone") -> str:
+    """Strictly validate an IANA timezone name (e.g. 'UTC', 'America/New_York', 'Asia/Tokyo')."""
+    if raw_tz is None or isinstance(raw_tz, bool):
+        raise ValueError(f"{context} must be a valid IANA timezone string.")
+    text = str(raw_tz).strip()
+    if not text:
+        raise ValueError(f"{context} cannot be blank.")
+    try:
+        ZoneInfo(text)
+    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+        raise ValueError(
+            f"Invalid {context} {raw_tz!r}: expected a valid IANA timezone identifier "
+            "(e.g. 'UTC', 'America/New_York', 'Europe/London', 'Asia/Tokyo')."
+        ) from exc
+    return text
 
 
 def validate_supported_schema_version(raw_version: object, *, context: str = "record") -> str:

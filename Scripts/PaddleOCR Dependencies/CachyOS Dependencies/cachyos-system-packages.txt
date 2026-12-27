@@ -1,6 +1,6 @@
 # Verified Arch Linux / CachyOS x86_64 offline system package closure
 # Root targets: libreoffice-fresh (26.8.3-2), python, python-pip, python-virtualenv, OpenCV/Paddle libs, CPython build toolchain
-# Stored offline in NTFS-safe POSIX tar: E:\Source Codes\CachyOS-Packages\cachyos-pacman-closure.tar
+# Stored offline in NTFS-safe POSIX tar: <offline-archive-root>/CachyOS-Packages/cachyos-pacman-closure.tar
 # Format: repo/name==version  [license]  filename
 core/acl==2.4.0-1  [LGPL-2.1-or-later AND GPL-2.0-or-later]  acl-2.4.0-1-x86_64.pkg.tar.zst
 extra/argon2==20190702-7  [Apache,custom:CC0]  argon2-20190702-7-x86_64.pkg.tar.zst

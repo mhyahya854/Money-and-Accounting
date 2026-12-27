@@ -59,7 +59,8 @@ from accounting_core.models import (  # noqa: E402
 )
 from accounting_core.paths import ProjectPaths  # noqa: E402
 from accounting_core.recovery import inspect_and_recover_interruption, verify_all_canonical_records  # noqa: E402
-from accounting_core.registry import AccountRegistry, create_account_registry_workbook  # noqa: E402
+from accounting_core.registry import AccountRegistry  # noqa: E402
+from test_fixtures import create_seeded_test_registry  # noqa: E402
 from accounting_core.settlements import apply_settlement_to_obligation, update_obligation_due_date  # noqa: E402
 from accounting_core.sync_master import synchronize_master_workbook  # noqa: E402
 from accounting_core.workflow_engine import commit_transaction  # noqa: E402
@@ -81,7 +82,7 @@ def _init_workspace(tmp_path: Path):
             shutil.copy2(src, root / "Scripts" / "Templates" / fn)
 
     paths = ProjectPaths(root=root)
-    create_account_registry_workbook(paths.account_registry)
+    create_seeded_test_registry(paths.account_registry, canonical_start_date="2026-12-21")
     reg = AccountRegistry(paths)
     for acc in reg.list_accounts(include_closed=True):
         for yr in (2026, 2027):

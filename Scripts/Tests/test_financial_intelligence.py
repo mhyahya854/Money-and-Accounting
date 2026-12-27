@@ -62,7 +62,8 @@ from accounting_core.intelligence import (  # noqa: E402
     upsert_savings_goal,
 )
 from accounting_core.paths import ProjectPaths  # noqa: E402
-from accounting_core.registry import AccountRegistry, create_account_registry_workbook  # noqa: E402
+from accounting_core.registry import AccountRegistry  # noqa: E402
+from test_fixtures import create_seeded_test_registry  # noqa: E402
 from accounting_core.settlements import update_obligation_due_date  # noqa: E402
 from accounting_core.workflow_engine import commit_transaction  # noqa: E402
 
@@ -82,7 +83,7 @@ def _init_isolated_workspace(tmp_path: Path) -> Tuple[ProjectPaths, AccountRegis
             shutil.copy2(src, root / "Scripts" / "Templates" / fn)
 
     paths = ProjectPaths(root=root)
-    create_account_registry_workbook(paths.account_registry)
+    create_seeded_test_registry(paths.account_registry, canonical_start_date="2026-12-21")
     reg = AccountRegistry(paths)
     for acc in reg.list_accounts(include_closed=True):
         for yr in (2026, 2027):
@@ -1344,6 +1345,7 @@ def test_review_pass1_regressions_held_funds_shared_inflation_units_and_bounds(t
             ]
         },
         as_of_date=date(2027, 2, 20),
+        canonical_start_date=date(2026, 12, 21),
     )
     # 5G must NOT parse as 5 grams
     assert parse_verified_size_text("Samsung S24 5G Case") is None

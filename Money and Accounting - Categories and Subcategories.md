@@ -6,7 +6,7 @@ This document is the single authoritative classification list for the Money and 
 
 ## Product Description Rules
 
-- Record the **actual product name, brand, and size/volume/weight** whenever visible on the receipt or evidence (for example: `Faiza Basmati Rice, 1 kg` or `Dutch Lady Milk, 1 L`).
+- Record the **actual product name, brand, and size/volume/weight** whenever visible on the receipt or evidence (for example: `Brand A Basmati Rice, 1 kg` or `Brand B Whole Milk, 1 L`).
 - **Never invent** brands, sizes, quantities, or product descriptions when the evidence does not state them.
 - Each individual physical item receives its own three-row record in Excel (`01.01`, `01.02.01`, `01.02.02`, etc.).
 
@@ -204,7 +204,7 @@ Principal lent or borrowed (neither ordinary income nor ordinary expenditure).
 Movements of the owner's own funds between owned accounts or currencies (neither income nor expenditure).
 
 - **Internal Transfer**: Direct transfer between two owned accounts in the same currency (shares the same global Transaction ID across both accounts).
-- **Currency Exchange**: Conversion between two owned currency balances (for example, SAR to MYR or Wise MYR to PKR), preserving verified exchange rate and exact debited/credited amounts.
+- **Currency Exchange**: Conversion between two owned currency balances (for example, USD to EUR or EUR to JPY), preserving verified exchange rate and exact debited/credited amounts.
 - **Cash Withdrawal**: ATM or teller withdrawal moving money from a bank account to a Physical Cash currency balance.
 - **Cash Deposit**: Depositing Physical Cash into an owned bank account.
 

@@ -7,9 +7,6 @@ Upstream provenance:
 - Commit: 9f48aa39b69ba1c28b1b2124dfa689f04613e4df (2026-12-18)
 - Tag/Describe: v26.4.0-1266-g9f48aa39b
 - License: MIT
-- Local archive: C:\\Users\\mhyah\\Desktop\\Finance Scripts Test\\Actual Budget
-  (preserved under owner-authorized local path because external drive E: was not
-  mounted during Feature 2 implementation; reused untouched in Features 3, 5, and 8)
 - Adapted source files:
   - packages/loot-core/src/server/schedules/occurrences.ts (`getScheduleDates`)
   - packages/loot-core/src/shared/schedules.ts (`recurConfigToRSchedule` short-month
@@ -67,7 +64,7 @@ Adaptations for Money and Accounting:
   (`bisect`, `collections`, `dataclasses`, `datetime`, `decimal`, `typing`) instead of
   `date-fns`, `@rschedule/core`, or Actual Budget's SQLite/AQL runtime.
 - Preserves exact `Decimal` monetary arithmetic and strict per-currency isolation
-  (SAR, MYR, PKR never blended).
+  (distinct ISO currencies are never blended).
 - Extends Actual Budget `find-schedules.ts` discovery beyond single-payee/single-account
   buckets (supports quarterly, semiannual, and annual cadences; preserves distinct
   subscriptions from the same merchant; tolerates missed, delayed, or duplicate

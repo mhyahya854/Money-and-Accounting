@@ -78,6 +78,7 @@ from accounting_core.constants import (  # noqa: E402
     SUPPORTED_RAW_EXTENSIONS,
     TRANSACTION_TYPES,
     TRANSFER_TRANSACTION_TYPES,
+    is_date_canonical,
 )
 from accounting_core.evidence_cleanup import (  # noqa: E402
     delete_approved_raw_evidence,
@@ -124,6 +125,7 @@ from accounting_core.numbering import (  # noqa: E402
     build_evidence_filename,
     is_standardized_evidence_filename,
     normalize_tx_id,
+    parse_canonical_tx_number,
 )
 from accounting_core.ocr_engine import (  # noqa: E402
     LocalOCREngine,
@@ -139,7 +141,11 @@ from accounting_core.recovery import (  # noqa: E402
     verify_all_canonical_records,
     verify_transaction_integrity,
 )
-from accounting_core.registry import AccountRegistry, CanonicalIntegrityError  # noqa: E402
+from accounting_core.registry import (  # noqa: E402
+    AccountRegistry,
+    CanonicalIntegrityError,
+    initialize_ledger,
+)
 from accounting_core.settlements import (  # noqa: E402
     find_all_obligations,
     find_all_obligations_detailed,
@@ -219,7 +225,7 @@ def _prompt_date_required(text: str, extracted_default: Optional[date] = None) -
         try:
             return date.fromisoformat(val)
         except ValueError:
-            print("Invalid date format. Use YYYY-MM-DD (e.g. 2026-12-26).")
+            print("Invalid date format. Use YYYY-MM-DD (e.g. 2027-01-15).")
 
 
 def _prompt_time_required(text: str, extracted_default: Optional[time] = None) -> time:
@@ -585,6 +591,7 @@ def _build_counterparty_tx_from_payload(
         counterparty_currency=acc.currency,
         counterparty_amount=tx.verified_total,
         canonical_evidence_account_id=acc.account_id,
+        is_canonical=tx.is_canonical,
     )
     assign_item_ids(cp_tx.transaction_id, cp_tx.items)
     return cp_tx, cp_opening
@@ -615,6 +622,8 @@ def build_transaction_from_payload(
         raise ValueError("Missing required 'local_time' (unknown times are never defaulted to 00:00 or noon).")
     local_dt = date.fromisoformat(str(payload["local_date"]))
     local_tm = time.fromisoformat(str(payload["local_time"]))
+    canonical_start_date = registry.get_canonical_start_date()
+    is_can = is_date_canonical(local_dt, canonical_start_date)
 
     if not str(payload.get("country") or "").strip():
         raise ValueError("Missing required 'country' (physical location is never guessed).")
@@ -625,6 +634,12 @@ def build_transaction_from_payload(
 
     tx_id = str(payload.get("transaction_id") or "").strip()
     if not tx_id:
+        if not is_can:
+            raise ValueError(
+                f"Historical transaction dated {local_dt.isoformat()} precedes Canonical Accounting Start Date "
+                f"{canonical_start_date.isoformat()} and must not consume a canonical numeric ID. "
+                "Supply an explicit non-numeric historical transaction_id (e.g. 'H01')."
+            )
         tx_id = registry.peek_next_transaction_id(canonical_txs=canonical_txs)
     else:
         tx_id = normalize_tx_id(tx_id)
@@ -934,6 +949,7 @@ def build_transaction_from_payload(
         obligations=obligations,
         evidence=[ev for ev, _ in evidence_pairs],
         ocr_verification=dict(payload.get("ocr_verification") or {}),
+        is_canonical=is_can,
     )
     assign_item_ids(tx.transaction_id, tx.items)
     evidence_pairs = reconcile_evidence_filenames(tx, evidence_pairs)
@@ -1174,6 +1190,8 @@ def _prompt_open_obligations_settlement_interactive(
 def _prompt_select_original_purchase_for_refund(
     paths: ProjectPaths,
     account: AccountRecord,
+    *,
+    canonical_start_date: Optional[date] = None,
 ) -> Tuple[Optional[TransactionRecord], List[TransactionItem]]:
     """Present prior canonical purchases on `account` in a numbered menu, then let user select
     individual item(s) where relevant for full or partial refunds.
@@ -1188,7 +1206,9 @@ def _prompt_select_original_purchase_for_refund(
     for _, _, _, wb_path in discovered_wbs:
         wb_rel = paths.to_relative_posix(wb_path)
         try:
-            txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
+            txs, _ = parse_canonical_workbook(
+                wb_path, account, project_root=paths.root, canonical_start_date=canonical_start_date
+            )
         except Exception as exc:
             raise CanonicalIntegrityError(
                 f"Cannot load prior purchases for refund on {account.display_name}: "
@@ -1368,9 +1388,9 @@ def _interactive_corrections_stage7(
         tx.merchant = _prompt("Merchant", tx.merchant or "") or None
         tx.local_date = _prompt_date_required("Local Date (YYYY-MM-DD)", tx.local_date)
         tx.local_time = _prompt_time_required("Local Time (HH:MM:SS)", tx.local_time)
-        tx.local_timezone = _prompt("Local Timezone (e.g. Asia/Kuala_Lumpur)", tx.local_timezone or "") or None
+        tx.local_timezone = _prompt("Local Timezone (e.g. UTC, America/New_York)", tx.local_timezone or "") or None
         auto_off = _derive_utc_offset_from_tz(tx.local_timezone, tx.local_date, tx.local_time) or tx.utc_offset
-        tx.utc_offset = _prompt_utc_offset("Local UTC Offset (e.g. +08:00)", auto_off or "")
+        tx.utc_offset = _prompt_utc_offset("Local UTC Offset (e.g. +00:00, -05:00)", auto_off or "")
         tx.bank_timestamp = _prompt("Original Bank Timestamp (optional)", tx.bank_timestamp or "") or None
         tx.bank_timezone = _prompt("Original Bank Timezone (optional)", tx.bank_timezone or "") or None
         tx.country = _prompt("Physical Country", tx.country, required=True)
@@ -2102,9 +2122,16 @@ def _collect_shared_subscription_interactive(
 
 
 def _collect_refund_branch_interactive(
-    paths: ProjectPaths, acc: AccountRecord, tx_type: str, summary_desc: str
+    paths: ProjectPaths,
+    acc: AccountRecord,
+    tx_type: str,
+    summary_desc: str,
+    *,
+    canonical_start_date: Optional[date] = None,
 ) -> Dict[str, Any]:
-    orig_purchase, refunded_items = _prompt_select_original_purchase_for_refund(paths, acc)
+    orig_purchase, refunded_items = _prompt_select_original_purchase_for_refund(
+        paths, acc, canonical_start_date=canonical_start_date
+    )
     related_tx_ids = [orig_purchase.transaction_id] if orig_purchase is not None else []
     subcat = "Full Refund" if tx_type == "refund_full" else "Partial Refund"
     items_payload: List[Dict[str, Any]] = []
@@ -2164,7 +2191,7 @@ def _collect_purchase_branch_interactive(
     item_currency = acc.currency
     if is_fx:
         purchase_currency = _prompt(
-            "Original Receipt / Purchase Currency (e.g. USD, SAR, EUR)",
+            "Original Receipt / Purchase Currency (e.g. USD, EUR, JPY)",
             default=ocr_rec_ccy or None,
             required=True,
         ).upper()
@@ -2451,14 +2478,19 @@ def _interactive_record_transaction(
     else:
         country_default, tz_default, off_default = None, ocr_tz, ocr_off
 
+    canonical_start_date = registry.get_canonical_start_date()
+    ledger_default_tz = registry.get_ledger_timezone()
     country = _prompt("Physical Country at Transaction Time", default=country_default, required=True)
-    local_tz = _prompt("Local Timezone (e.g. Asia/Kuala_Lumpur, leave blank if unknown)", default=tz_default or "") or None
+    local_tz = _prompt(
+        "Local Timezone (e.g. UTC, America/New_York — leave blank if unknown)",
+        default=(tz_default or ledger_default_tz or ""),
+    ) or None
     derived_off = _derive_utc_offset_from_tz(local_tz, local_dt, local_tm) or off_default
-    utc_off = _prompt_utc_offset("Local UTC Offset (e.g. +08:00, leave blank if unknown)", default=derived_off or "")
+    utc_off = _prompt_utc_offset("Local UTC Offset (e.g. +00:00, -05:00 — leave blank if unknown)", default=derived_off or "")
     bank_ts = _prompt("Original Bank Timestamp (leave blank if N/A)", default=ocr_bank_ts or "") or None
     bank_tz = _prompt("Original Bank Timezone (leave blank if N/A)", default=ocr_bank_tz or "") or None
-    gps_coords = _prompt("GPS Coordinates (e.g. 3.1390, 101.6869 — leave blank if N/A)", "") or None
-    loc_name = _prompt("Location Name (e.g. Suria KLCC — leave blank if N/A)", "") or None
+    gps_coords = _prompt("GPS Coordinates (e.g. 40.7128, -74.0060 — leave blank if N/A)", "") or None
+    loc_name = _prompt("Location Name (e.g. Main Street Market — leave blank if N/A)", "") or None
 
     title_default = (
         f"{ocr_proposal['merchant']} Purchase"
@@ -2566,7 +2598,9 @@ def _interactive_record_transaction(
         related_tx_ids = sub_res["related_tx_ids"]
         verified_total = sub_res["verified_total"]
     elif tx_type in ("refund_full", "refund_partial"):
-        ref_res = _collect_refund_branch_interactive(paths, acc, tx_type, summary_desc)
+        ref_res = _collect_refund_branch_interactive(
+            paths, acc, tx_type, summary_desc, canonical_start_date=canonical_start_date
+        )
         items_payload = ref_res["items_payload"]
         related_tx_ids = ref_res["related_tx_ids"]
         verified_total = ref_res["verified_total"]
@@ -2584,7 +2618,21 @@ def _interactive_record_transaction(
         bank_ded = p_res["bank_ded"]
         verified_total = p_res["verified_total"]
 
-    tx_id = normalize_tx_id(prefill_tx_id) if prefill_tx_id else registry.peek_next_transaction_id()
+    if prefill_tx_id:
+        tx_id = normalize_tx_id(prefill_tx_id)
+    elif is_date_canonical(local_dt, canonical_start_date):
+        tx_id = registry.peek_next_transaction_id()
+    else:
+        print(
+            f"\nNOTE: Local date {local_dt.isoformat()} precedes this ledger's Canonical Accounting Start Date "
+            f"({canonical_start_date.isoformat()}). Historical records must NOT consume a canonical numeric ID."
+        )
+        while True:
+            hist_id = _prompt("Historical Non-Numeric Transaction ID (e.g. H01)", required=True)
+            if parse_canonical_tx_number(hist_id) is None:
+                tx_id = normalize_tx_id(hist_id)
+                break
+            print("Historical Transaction ID must be non-numeric (e.g. H01, PRE-01).")
     draft_payload: Dict[str, Any] = {
         "account_id": acc.account_id,
         "transaction_id": tx_id,
@@ -3055,20 +3103,20 @@ def _interactive_account_management(
             elif choice == 2:
                 inst = _prompt("Institution Name", required=True)
                 acc_name = _prompt("Account Name", "Main Account")
-                ccy = _prompt("Currency Code (e.g. SAR, MYR, PKR)", required=True).upper()
+                ccy = _prompt("Currency Code (e.g. USD, EUR, JPY)", required=True).upper()
                 acc_type = _prompt("Account Type (Bank / E-Wallet)", "Bank")
                 if _prompt_yes_no(f"Approve creating {inst} - {acc_name} ({ccy})?"):
                     rec = registry.add_account(inst, acc_name, ccy, account_type=acc_type, approved=True)
                     print(f"Created {rec.account_id}: {rec.display_name} -> {rec.relative_folder}")
             elif choice == 3:
-                ccy = _prompt("Currency Code (e.g. USD, GBP, AED)", required=True).upper()
+                ccy = _prompt("Currency Code (e.g. USD, EUR, GBP)", required=True).upper()
                 full = _prompt("Currency Full Name", ccy)
                 if _prompt_yes_no(f"Approve adding Physical Cash ({ccy})?"):
                     rec = registry.add_physical_cash_currency(ccy, full, approved=True)
                     print(f"Created {rec.account_id}: {rec.display_name} -> {rec.relative_folder}")
             elif choice == 4:
-                inst = _prompt("Existing Institution Name (e.g. Wise)", required=True)
-                ccy = _prompt("New Currency Code (e.g. USD)", required=True).upper()
+                inst = _prompt("Existing Institution Name (e.g. Multi-Currency Bank)", required=True)
+                ccy = _prompt("New Currency Code (e.g. EUR)", required=True).upper()
                 if _prompt_yes_no(f"Approve adding {ccy} balance to {inst}?"):
                     rec = registry.add_currency_to_existing_institution(inst, ccy, approved=True)
                     print(f"Created {rec.account_id}: {rec.display_name} -> {rec.relative_folder}")
@@ -3165,9 +3213,10 @@ def run_interactive_menu(
             "[7] Review & Clean Up Retained Raw Evidence\n"
             "[8] Process Bank Statements\n"
             "[9] Financial Intelligence & Charts (Read-Only)\n"
+            "[10] Ledger Setup / Migrate Canonical Start Date\n"
             "[0] Exit"
         )
-        choice = _prompt_menu_choice(9)
+        choice = _prompt_menu_choice(10)
         if choice == 0:
             print("Goodbye.")
             return 0
@@ -3250,6 +3299,36 @@ def run_interactive_menu(
                     print(json.dumps(bundle, indent=2, ensure_ascii=False))
                 else:
                     print(json.dumps(rep, indent=2, ensure_ascii=False))
+            elif choice == 10:
+                if not paths.account_registry.exists():
+                    print("\n--- INITIALIZE NEW LEDGER ---")
+                    start_dt = _prompt_date_required("Canonical Accounting Start Date (YYYY-MM-DD)")
+                    tz_in = _prompt("Optional Ledger Default Timezone (e.g. UTC, America/New_York — blank to skip)", "") or None
+                    if _prompt_yes_no(
+                        f"Initialize empty ledger starting {start_dt.isoformat()} (timezone={tz_in or 'unset'})?",
+                        default=True,
+                    ):
+                        init_res = initialize_ledger(
+                            paths, canonical_start_date=start_dt, default_timezone=tz_in
+                        )
+                        print(json.dumps(init_res, indent=2, ensure_ascii=False))
+                else:
+                    print("\n--- MIGRATE / RECONCILE CANONICAL ACCOUNTING START DATE ---")
+                    compat = registry.check_ledger_compatibility()
+                    print(json.dumps(compat, indent=2, ensure_ascii=False))
+                    target_dt = _prompt_date_required("Target Canonical Accounting Start Date (YYYY-MM-DD)")
+                    preview = registry.preview_start_date_migration(target_dt)
+                    print("\nReconciliation Preview:")
+                    print(json.dumps(preview, indent=2, ensure_ascii=False))
+                    if preview["ok"] and _prompt_yes_no(
+                        f"Approve migrating Canonical Accounting Start Date to {target_dt.isoformat()}?",
+                        default=False,
+                    ):
+                        reason = _prompt("Reason for migration (audit log)", "")
+                        mig_res = registry.migrate_canonical_start_date(
+                            target_dt, approved=True, reason=reason
+                        )
+                        print(json.dumps(mig_res, indent=2, ensure_ascii=False))
         except Exception as exc:
             print(f"\nERROR: {exc}")
 
@@ -3279,6 +3358,7 @@ def prepare_commit_proposal_from_payload(
     """
     with ExecutionLock(paths.temporary_dir, owner_script="Transaction.py", wait_timeout=5.0):
         assert_no_unresolved_recovery_state(paths, operation="prepare commit proposal")
+        registry.assert_ledger_compatible(operation="prepare commit proposal")
         working_payload = json.loads(json.dumps(payload))
         explicit_id = bool(str(working_payload.get("transaction_id") or "").strip())
 
@@ -3290,6 +3370,11 @@ def prepare_commit_proposal_from_payload(
                 + "; ".join(scan_issues),
                 errors=scan_issues,
             )
+        registry.assert_ledger_compatible(
+            operation="prepare commit proposal",
+            check_records=True,
+            canonical_txs=scan["occurrences"],
+        )
 
         tx, ev_pairs, cp_tx, settlements, opts = build_transaction_from_payload(
             paths,
@@ -3368,18 +3453,58 @@ def prepare_commit_proposal_from_payload(
 
 def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
     paths = ProjectPaths.discover(args.root)
-    registry = AccountRegistry(paths)
-    catalog = CategoryCatalog.load(paths.categories_md)
     cmd = args.command
 
+    if cmd == "init-ledger":
+        if not args.start_date:
+            raise ValueError("Initializing a ledger requires '--start-date YYYY-MM-DD'.")
+        return initialize_ledger(
+            paths,
+            canonical_start_date=args.start_date,
+            default_timezone=args.timezone,
+        )
+
+    registry = AccountRegistry(paths)
+    if cmd == "migrate-start-date":
+        if not args.start_date:
+            raise ValueError("Migrating canonical start date requires '--start-date YYYY-MM-DD'.")
+        if not args.approve:
+            return registry.preview_start_date_migration(args.start_date)
+        return registry.migrate_canonical_start_date(
+            args.start_date,
+            approved=True,
+            reason=args.reason or "",
+        )
+
+    catalog = CategoryCatalog.load(paths.categories_md)
+
     if cmd == "status":
+        compat = registry.check_ledger_compatibility()
+        if not compat["ok"] and not paths.account_registry.exists():
+            return {
+                "ok": False,
+                "os": detect_os_family(),
+                "project_root": str(paths.root),
+                "canonical_start_date": None,
+                "ledger_timezone": None,
+                "ledger_compatibility": compat,
+                "accounts": [],
+                "open_obligations": [],
+                "pending_checkpoints": list_pending_checkpoints(paths),
+                "pending_cleanup_journals": list_pending_cleanup_journals(paths),
+                "retained_committed_raw_evidence": [],
+                "integrity_errors": list(compat["errors"]),
+            }
         open_obs, ob_errors = find_all_obligations_detailed(paths, registry, only_open=True)
         retained_ev, ret_errors = discover_retained_raw_evidence_detailed(paths, registry)
-        integrity_errors = list(dict.fromkeys([*ob_errors, *ret_errors]))
+        integrity_errors = list(dict.fromkeys([*compat["errors"], *ob_errors, *ret_errors]))
         return {
             "ok": len(integrity_errors) == 0,
             "os": detect_os_family(),
             "project_root": str(paths.root),
+            "canonical_start_date": compat["canonical_start_date"],
+            "ledger_timezone": compat["ledger_timezone"],
+            "ledger_compatibility": compat,
             "accounts": [a.to_dict() for a in registry.list_accounts(include_closed=True)],
             "open_obligations": [
                 {
@@ -3628,6 +3753,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 account_name=args.account_name or "Main Account",
                 currency=args.currency,
                 account_type=args.account_type or "Bank",
+                year=args.year,
                 approved=bool(args.approve),
             )
             return {"ok": True, "account": rec.to_dict()}
@@ -3635,6 +3761,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             rec = registry.add_physical_cash_currency(
                 currency=args.currency,
                 currency_full_name=args.account_name or args.currency,
+                year=args.year,
                 approved=bool(args.approve),
             )
             return {"ok": True, "account": rec.to_dict()}
@@ -3642,6 +3769,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             rec = registry.add_currency_to_existing_institution(
                 institution=args.institution,
                 currency=args.currency,
+                year=args.year,
                 approved=bool(args.approve),
             )
             return {"ok": True, "account": rec.to_dict()}
@@ -3942,6 +4070,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--command",
         choices=[
+            "init-ledger",
+            "migrate-start-date",
             "status",
             "categories",
             "raw-scan",
@@ -3966,6 +4096,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ],
         default=None,
     )
+    p.add_argument("--start-date", default=None, help="Owner-supplied ISO YYYY-MM-DD Canonical Accounting Start Date for init-ledger or migrate-start-date.")
+    p.add_argument("--timezone", default=None, help="Optional IANA Ledger Default Timezone (e.g. UTC, America/New_York, Asia/Tokyo) for init-ledger.")
+    p.add_argument("--reason", default=None, help="Optional audit note for migrate-start-date.")
     p.add_argument("--payload", default=None, help="JSON payload file for preview/prepare/commit.")
     p.add_argument("--proposal-id", default=None, help="Persisted proposal ID from prepare.")
     p.add_argument("--approval-id", default=None, help="Persisted owner approval ID.")
@@ -4039,7 +4172,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--horizon-cycles", type=int, default=6, help="Projection horizon in income cycles.")
     p.add_argument("--horizon-days", type=int, default=None, help="Optional explicit projection horizon cap in days.")
     p.add_argument("--delayed-income-days", type=int, default=0, help="What-if delayed income days for runway stress test.")
-    p.add_argument("--unexpected-expenditure", default=None, help="Optional comma-separated CCY:AMOUNT shock map (e.g. MYR:250.00).")
+    p.add_argument("--unexpected-expenditure", default=None, help="Optional comma-separated CCY:AMOUNT shock map (e.g. USD:250.00).")
     p.add_argument("--unexpected-expenditure-date", default=None, help="Optional ISO YYYY-MM-DD date for unexpected expenditure scenario.")
     p.add_argument("--inflation-shock-pct", default=None, help="Optional annual inflation stress-test percentage (e.g. 10).")
     p.add_argument("--scenario-country", default=None, help="Optional explicit country scenario using Feature 7 verified living-cost patterns.")

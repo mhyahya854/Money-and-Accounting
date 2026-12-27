@@ -305,6 +305,6 @@
     "upstream_repo": "https://github.com/PaddlePaddle/PaddleOCR",
     "paddleocr_version": "3.8.0",
     "upstream_commit": "5cf92330404ea5860077b488557bdce2268e980e",
-    "external_source_archive": "E:\\Source Codes\\PaddleOCR\\PaddleOCR-VL"
+    "external_source_archive": "<offline-archive-root>/PaddleOCR/PaddleOCR-VL"
   }
 }

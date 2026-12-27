@@ -22,7 +22,6 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from ..constants import CANONICAL_START_DATE
 from ..money import money_str, to_decimal
 from ..travel import (
     _extract_period_date,
@@ -446,10 +445,11 @@ def _extract_periods_and_overlaps(
             dep_partial = bool(e_has_time and e_time and e_time < time(23, 59, 0))
             p_status = "transit" if is_transit else "confirmed_completed"
 
-        if eff_end < CANONICAL_START_DATE:
+        cutoff_d = dataset.canonical_start_date
+        if cutoff_d is not None and eff_end < cutoff_d:
             historical_excluded += 1
             return
-        canon_s, canon_e = max(s_date, CANONICAL_START_DATE), eff_end
+        canon_s, canon_e = (max(s_date, cutoff_d) if cutoff_d is not None else s_date), eff_end
         if canon_e < canon_s:
             historical_excluded += 1
             return
@@ -463,7 +463,7 @@ def _extract_periods_and_overlaps(
             raw_start_date=s_date, raw_end_date=vis_end, canon_start=canon_s, canon_end=canon_e,
             win_start=q_s if in_win else canon_s, win_end=q_e if in_win else canon_e,
             in_query_window=in_win, start_utc=s_utc, end_utc=eff_e_utc, end_date_open=end_open,
-            clipped_by_canonical_start=s_date < CANONICAL_START_DATE,
+            clipped_by_canonical_start=bool(cutoff_d is not None and s_date < cutoff_d),
             clipped_by_query_window=in_win and (q_s > canon_s or q_e < canon_e),
             arrival_day_partial=arr_partial, departure_day_partial=dep_partial,
             used_utc_date_fallback=s_utc_fb or e_utc_fb, timezone=tz_name, utc_offset=utc_offset,
@@ -1365,7 +1365,7 @@ def _compute_period_duration_details(
     if p.end_date_open:
         lims.append("Open-ended / ongoing stay as of report date; final stay duration is incomplete.")
     if p.clipped_by_canonical_start:
-        lims.append(f"Stay started on {p.raw_start_date.isoformat()} before canonical start date {CANONICAL_START_DATE.isoformat()}; clipped to canonical window.")
+        lims.append(f"Stay started on {p.raw_start_date.isoformat()} before canonical start date {p.canon_start.isoformat()}; clipped to canonical window.")
     if p.clipped_by_query_window:
         lims.append("Stay clipped to requested query date range; full stay extends outside filter window.")
     if arr_partial:
@@ -1997,7 +1997,7 @@ def analyze_travel_expenditure(
     if comparison_currency is not None and str(comparison_currency).strip():
         cc_clean = str(comparison_currency).strip().upper()
         if not (cc_clean.isascii() and cc_clean.isalpha() and len(cc_clean) >= 3):
-            raise ValueError(f"Invalid comparison_currency {comparison_currency!r}. Expected ISO currency code (e.g. 'MYR').")
+            raise ValueError(f"Invalid comparison_currency {comparison_currency!r}. Expected ISO currency code (e.g. 'USD').")
         comp_ccy = cc_clean
 
     warnings: List[str] = []
@@ -2009,7 +2009,15 @@ def analyze_travel_expenditure(
         effective_as_of = as_of_date if as_of_date is not None else dataset.as_of_date
 
     effective_ds = _slice_dataset_as_of(dataset, effective_as_of) if effective_as_of < dataset.as_of_date else dataset
-    win_start = max(CANONICAL_START_DATE, start_date) if start_date is not None else CANONICAL_START_DATE
+    cutoff_d = effective_ds.canonical_start_date
+    if start_date is not None and cutoff_d is not None:
+        win_start = max(cutoff_d, start_date)
+    elif start_date is not None:
+        win_start = start_date
+    elif cutoff_d is not None:
+        win_start = cutoff_d
+    else:
+        win_start = date.min
     win_end = min(effective_as_of, end_date) if end_date is not None else effective_as_of
     if year is not None:
         win_start, win_end = max(win_start, date(year, 1, 1)), min(win_end, date(year, 12, 31))
@@ -2154,7 +2162,7 @@ def analyze_travel_expenditure(
         "feature": "travel_expenditure_analysis",
         "status": "ok",
         "as_of_date": effective_as_of.isoformat(),
-        "canonical_start_date": CANONICAL_START_DATE.isoformat(),
+        "canonical_start_date": cutoff_d.isoformat() if cutoff_d is not None else None,
         "filters_applied": {
             "country": country, "currency": ccy_filter, "account_id": account_id,
             "income_cycle": income_cycle, "year": year,

@@ -25,7 +25,7 @@ _SAFE_ID_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def is_year_dir(path: Path) -> bool:
-    """Return True iff `path` is a directory named with exactly 4 ASCII digits (e.g. `2026`)."""
+    """Return True iff `path` is a directory named with exactly 4 ASCII digits (e.g. `2025`, `2027`)."""
     return path.is_dir() and len(path.name) == 4 and path.name.isascii() and path.name.isdigit()
 
 

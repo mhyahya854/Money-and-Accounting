@@ -5,7 +5,6 @@ Upstream provenance:
 - Repository: https://github.com/beancount/fava
 - Commit: 80e87ed98eb4e0491a061c9f35fc936a4fc0c55f (2026-12-13)
 - License: MIT
-- Local archive: E:\\Source Codes\\Fava
 - Adapted source files:
   - src/fava/core/inventory.py (`SimpleCounterInventory`, `CounterInventory.add_inventory`)
   - src/fava/beans/account.py (`parent`, `account_tester`)
@@ -45,8 +44,8 @@ SOFTWARE.
 Adaptations for Money and Accounting:
 - Zero third-party dependencies: replaced `msgspec.Struct`, Flask, and Beancount
   imports with Python 3.11 stdlib (`dataclasses`, `bisect`, `decimal`, `datetime`).
-- Preserves strict currency isolation (`Decimal` per ISO currency key; never blends
-  SAR, MYR, PKR, or other currencies).
+- Preserves strict currency isolation (`Decimal` per ISO currency key; distinct
+  currencies are never blended).
 """
 
 from __future__ import annotations

@@ -1,26 +1,26 @@
 {
   "schema_version": "1.0.0",
-  "transaction_id": "01",
-  "account_id": "A006",
-  "account_display_name": "Maybank",
+  "transaction_id": "[Transaction ID]",
+  "account_id": "[Account ID]",
+  "account_display_name": "[Account Display Name]",
   "transaction_type": "purchase",
   "flow_direction": "outgoing",
   "is_canonical": true,
   "income_cycle": "[Confirmed Income Cycle]",
   "title": "[Transaction Title]",
   "summary_description": "[Transaction Summary Description]",
-  "primary_category": "Basic Needs",
-  "primary_subcategory": "Groceries",
+  "primary_category": "[Category]",
+  "primary_subcategory": "[Subcategory]",
   "timestamps": {
-    "local_date": "2026-12-26",
-    "local_time": "16:30:00",
+    "local_date": "[YYYY-MM-DD]",
+    "local_time": "[HH:MM:SS]",
     "local_timezone": null,
     "utc_offset": null,
     "bank_timestamp": null,
     "bank_timezone": null
   },
   "location": {
-    "country": "Malaysia",
+    "country": "[Physical Country]",
     "gps_coordinates": null,
     "location_name": null
   },
@@ -29,7 +29,7 @@
     "receipt_number": null,
     "bank_reference": null
   },
-  "currency": "MYR",
+  "currency": "[CURRENCY]",
   "foreign_currency": {
     "purchase_currency": null,
     "purchase_amount": null,
@@ -58,12 +58,12 @@
   },
   "items": [
     {
-      "item_id": "01.01",
+      "item_id": "[Transaction ID].01",
       "description": "[Product Name, Brand, Size]",
       "brand": null,
       "size": null,
-      "category": "Basic Needs",
-      "subcategory": "Groceries",
+      "category": "[Category]",
+      "subcategory": "[Subcategory]",
       "pre_tax_price": "0.00",
       "tax_amount": null,
       "tax_rate_percent": null,

@@ -22,11 +22,18 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from .constants import (
+    CANONICAL_START_DATE_STATE_KEY,
+    LEDGER_TIMEZONE_STATE_KEY,
     SAME_CURRENCY_TRANSFER_TYPES,
+    START_DATE_MIGRATION_HISTORY_KEY,
     TRANSFER_TRANSACTION_TYPES,
+    is_date_canonical,
+    parse_canonical_start_date,
+    validate_iana_timezone,
     validate_supported_schema_version,
 )
 from .excel_engine import (
+    _coerce_excel_date,
     _infer_flow_from_formula,
     atomic_save_workbook,
     get_latest_account_balance,
@@ -57,6 +64,14 @@ class CanonicalIntegrityError(RuntimeError):
     def __init__(self, message: str, errors: Optional[List[str]] = None):
         super().__init__(message)
         self.errors: List[str] = list(errors) if errors else [message]
+
+
+class LedgerSetupError(CanonicalIntegrityError):
+    """Raised when required per-ledger setup settings are missing, blank, or invalid."""
+
+
+class LedgerCompatibilityError(LedgerSetupError):
+    """Raised when existing ledger settings or legacy records conflict with compatibility rules."""
 
 
 _WINDOWS_RESERVED_NAMES = frozenset(
@@ -124,108 +139,6 @@ def _validate_account_relative_folder(paths: ProjectPaths, relative_folder: str)
     return "/".join(["Accounts", *rel_inside.parts])
 
 
-INITIAL_ACCOUNTS: List[Dict[str, str]] = [
-    {
-        "account_id": "A001",
-        "institution": "D360",
-        "account_name": "Daily Purchases",
-        "display_name": "D360 - Daily Purchases",
-        "currency": "SAR",
-        "account_type": "Bank",
-        "relative_folder": "Accounts/D360/Daily Purchases",
-    },
-    {
-        "account_id": "A002",
-        "institution": "D360",
-        "account_name": "Online Subscriptions",
-        "display_name": "D360 - Online Subscriptions",
-        "currency": "SAR",
-        "account_type": "Bank",
-        "relative_folder": "Accounts/D360/Online Subscriptions",
-    },
-    {
-        "account_id": "A003",
-        "institution": "D360",
-        "account_name": "Online Purchases",
-        "display_name": "D360 - Online Purchases",
-        "currency": "SAR",
-        "account_type": "Bank",
-        "relative_folder": "Accounts/D360/Online Purchases",
-    },
-    {
-        "account_id": "A004",
-        "institution": "Wise",
-        "account_name": "MYR Balance",
-        "display_name": "Wise (MYR)",
-        "currency": "MYR",
-        "account_type": "Bank",
-        "relative_folder": "Accounts/Wise/MYR",
-    },
-    {
-        "account_id": "A005",
-        "institution": "Wise",
-        "account_name": "PKR Balance",
-        "display_name": "Wise (PKR)",
-        "currency": "PKR",
-        "account_type": "Bank",
-        "relative_folder": "Accounts/Wise/PKR",
-    },
-    {
-        "account_id": "A006",
-        "institution": "Maybank",
-        "account_name": "Main Account",
-        "display_name": "Maybank",
-        "currency": "MYR",
-        "account_type": "Bank",
-        "relative_folder": "Accounts/Maybank",
-    },
-    {
-        "account_id": "A007",
-        "institution": "Touch 'n Go",
-        "account_name": "E-Wallet",
-        "display_name": "Touch 'n Go",
-        "currency": "MYR",
-        "account_type": "E-Wallet",
-        "relative_folder": "Accounts/Touch 'n Go",
-    },
-    {
-        "account_id": "A008",
-        "institution": "STC Bank",
-        "account_name": "Main Account",
-        "display_name": "STC Bank",
-        "currency": "SAR",
-        "account_type": "Bank",
-        "relative_folder": "Accounts/STC Bank",
-    },
-    {
-        "account_id": "A009",
-        "institution": "Physical Cash",
-        "account_name": "Saudi Riyal",
-        "display_name": "Physical Cash (SAR)",
-        "currency": "SAR",
-        "account_type": "Physical Cash",
-        "relative_folder": "Accounts/Physical Cash/SAR",
-    },
-    {
-        "account_id": "A010",
-        "institution": "Physical Cash",
-        "account_name": "Malaysian Ringgit",
-        "display_name": "Physical Cash (MYR)",
-        "currency": "MYR",
-        "account_type": "Physical Cash",
-        "relative_folder": "Accounts/Physical Cash/MYR",
-    },
-    {
-        "account_id": "A011",
-        "institution": "Physical Cash",
-        "account_name": "Pakistani Rupee",
-        "display_name": "Physical Cash (PKR)",
-        "currency": "PKR",
-        "account_type": "Physical Cash",
-        "relative_folder": "Accounts/Physical Cash/PKR",
-    },
-]
-
 ACCOUNT_HEADERS = [
     "Account ID",
     "Institution",
@@ -255,13 +168,35 @@ RESERVATION_HEADERS = [
 DEFAULT_MAX_ACTIVE_RESERVATION_ROWS = 50_000
 MAX_YEARLY_ARCHIVE_ROWS = 500_000  # shortcut: 500k rows per yearly reservation archive part before splitting into _partN, revisit if single-year volume approaches 500k transactions
 
+_REQUIRED_REGISTRY_SHEETS = ("Accounts", "System State", "Number Reservations")
+_UNIQUE_STATE_KEYS = (
+    "Last Assigned Canonical Transaction Number",
+    CANONICAL_START_DATE_STATE_KEY,
+    LEDGER_TIMEZONE_STATE_KEY,
+    "Registry Schema Version",
+)
+
 STATE_KEYS_DEFAULTS = [
     ("Last Assigned Canonical Transaction Number", "0", "Global monotonic counter; never resets or reuses IDs."),
-    ("Canonical Accounting Start Date", "2026-12-21", "Transactions on or after this local date are canonical."),
-    ("Current Active Income Cycle", "", "Deferred until owner authorizes live accounting."),
+    (
+        CANONICAL_START_DATE_STATE_KEY,
+        "",
+        "Required owner-supplied ISO YYYY-MM-DD local date; transactions on or after this date are canonical.",
+    ),
+    (
+        LEDGER_TIMEZONE_STATE_KEY,
+        "",
+        "Optional owner-supplied IANA timezone (e.g. UTC, America/New_York); never overrides verified transaction local time.",
+    ),
+    ("Current Active Income Cycle", "", "Current active income cycle name; set when confirmed by the owner."),
     ("Master Sync SHA256 (JSON)", "{}", "SHA-256 fingerprints of last generated Master workbooks by year."),
     ("Bank Statement Registry SHA256 (JSON)", "{}", "SHA-256 fingerprints of finalized bank statement registries by account."),
     ("Reservation Archive Index (JSON)", "{}", "Yearly archived reservation workbooks preserving 100+ year bounded capacity."),
+    (
+        START_DATE_MIGRATION_HISTORY_KEY,
+        "[]",
+        "Audit log of explicit, reconciled, owner-approved Canonical Accounting Start Date migrations.",
+    ),
     ("External Backup Root", "", "Optional external backup root verified prior to irreversible raw evidence deletion."),
     ("Registry Schema Version", "1.0.0", "Account Registry workbook format version."),
 ]
@@ -307,96 +242,153 @@ def _style_data_row(ws, row_idx: int, col_count: int, zebra: bool = False, close
 
 def create_account_registry_workbook(
     target_path: Path,
-    include_initial_accounts: bool = True,
-    date_added: Optional[str] = None,
+    *,
+    canonical_start_date: Optional[str | date] = None,
+    default_timezone: Optional[str] = None,
+    allow_uninitialized_template: bool = False,
 ) -> Path:
-    """Create a formatted Account Registry workbook (live or template)."""
+    """Create a clean Account Registry workbook with ZERO personal accounts or balances.
+
+    For live ledger initialization (`allow_uninitialized_template=False`, the default),
+    the owner MUST supply a valid ISO `YYYY-MM-DD` `canonical_start_date`.
+    Only blank template generation (`allow_uninitialized_template=True`) may leave
+    `Canonical Accounting Start Date` blank.
+    """
+    start_date_str = ""
+    if canonical_start_date is not None and str(canonical_start_date).strip() != "":
+        start_date_str = parse_canonical_start_date(canonical_start_date).isoformat()
+    elif not allow_uninitialized_template:
+        raise LedgerSetupError(
+            "Initializing a ledger requires an explicit owner-supplied 'canonical_start_date' "
+            "(strict ISO YYYY-MM-DD). No default calendar date is assumed."
+        )
+
+    tz_str = ""
+    if default_timezone is not None and str(default_timezone).strip() != "":
+        tz_str = validate_iana_timezone(default_timezone)
+
     wb = accelerate_workbook_styles(openpyxl.Workbook())
-    ws_acc = wb.active
-    ws_acc.title = "Accounts"
+    try:
+        ws_acc = wb.active
+        ws_acc.title = "Accounts"
 
-    ws_acc.merge_cells("A1:L1")
-    title_cell = ws_acc["A1"]
-    title_cell.value = "MONEY AND ACCOUNTING — PERMANENT ACCOUNT REGISTRY"
-    title_cell.font = Font(name="Calibri", size=14, bold=True, color="102A43")
-    title_cell.alignment = Alignment(horizontal="center", vertical="center")
-    title_cell.fill = PatternFill("solid", fgColor="D9E2EC")
-    ws_acc.row_dimensions[1].height = 28
+        ws_acc.merge_cells("A1:L1")
+        title_cell = ws_acc["A1"]
+        title_cell.value = "MONEY AND ACCOUNTING — PERMANENT ACCOUNT REGISTRY"
+        title_cell.font = Font(name="Calibri", size=14, bold=True, color="102A43")
+        title_cell.alignment = Alignment(horizontal="center", vertical="center")
+        title_cell.fill = PatternFill("solid", fgColor="D9E2EC")
+        ws_acc.row_dimensions[1].height = 28
 
-    for idx, heading in enumerate(ACCOUNT_HEADERS, start=1):
-        ws_acc.cell(row=2, column=idx, value=heading)
-    _style_header_row(ws_acc, 2, len(ACCOUNT_HEADERS))
+        for idx, heading in enumerate(ACCOUNT_HEADERS, start=1):
+            ws_acc.cell(row=2, column=idx, value=heading)
+        _style_header_row(ws_acc, 2, len(ACCOUNT_HEADERS))
 
-    added_str = date_added or date.today().isoformat()
-    if include_initial_accounts:
-        for i, item in enumerate(INITIAL_ACCOUNTS, start=3):
-            vals = [
-                item["account_id"],
-                item["institution"],
-                item["account_name"],
-                item["display_name"],
-                item["currency"],
-                item["account_type"],
-                "Active",
-                added_str,
-                None,
-                None,
-                item["relative_folder"],
-                "Uninitialized — awaiting owner opening balance & opening date",
-            ]
-            for c_idx, val in enumerate(vals, start=1):
-                ws_acc.cell(row=i, column=c_idx, value=val)
-            _style_data_row(ws_acc, i, len(ACCOUNT_HEADERS), zebra=(i % 2 == 0))
+        col_widths = [12, 18, 22, 26, 10, 15, 11, 13, 19, 13, 34, 48]
+        for idx, width in enumerate(col_widths, start=1):
+            ws_acc.column_dimensions[get_column_letter(idx)].width = width
+        ws_acc.freeze_panes = "A3"
 
-    col_widths = [12, 18, 22, 26, 10, 15, 11, 13, 19, 13, 34, 48]
-    for idx, width in enumerate(col_widths, start=1):
-        ws_acc.column_dimensions[get_column_letter(idx)].width = width
-    ws_acc.freeze_panes = "A3"
+        # Sheet 2: System State
+        ws_state = wb.create_sheet("System State")
+        ws_state.merge_cells("A1:C1")
+        ws_state["A1"] = "SYSTEM STATE & GLOBAL NUMBERING CONTROL"
+        ws_state["A1"].font = Font(name="Calibri", size=13, bold=True, color="102A43")
+        ws_state["A1"].alignment = Alignment(horizontal="center", vertical="center")
+        ws_state["A1"].fill = PatternFill("solid", fgColor="D9E2EC")
+        ws_state.row_dimensions[1].height = 26
 
-    # Sheet 2: System State
-    ws_state = wb.create_sheet("System State")
-    ws_state.merge_cells("A1:C1")
-    ws_state["A1"] = "SYSTEM STATE & GLOBAL NUMBERING CONTROL"
-    ws_state["A1"].font = Font(name="Calibri", size=13, bold=True, color="102A43")
-    ws_state["A1"].alignment = Alignment(horizontal="center", vertical="center")
-    ws_state["A1"].fill = PatternFill("solid", fgColor="D9E2EC")
-    ws_state.row_dimensions[1].height = 26
+        for idx, h in enumerate(["Key", "Value", "Description"], start=1):
+            ws_state.cell(row=2, column=idx, value=h)
+        _style_header_row(ws_state, 2, 3)
 
-    for idx, h in enumerate(["Key", "Value", "Description"], start=1):
-        ws_state.cell(row=2, column=idx, value=h)
-    _style_header_row(ws_state, 2, 3)
+        state_overrides = {
+            CANONICAL_START_DATE_STATE_KEY: start_date_str,
+            LEDGER_TIMEZONE_STATE_KEY: tz_str,
+        }
+        for i, (k, v, desc) in enumerate(STATE_KEYS_DEFAULTS, start=3):
+            set_text_cell(ws_state, i, 1, k)
+            set_text_cell(ws_state, i, 2, state_overrides.get(k, v))
+            set_text_cell(ws_state, i, 3, desc)
+            _style_data_row(ws_state, i, 3, zebra=(i % 2 == 0))
 
-    for i, (k, v, desc) in enumerate(STATE_KEYS_DEFAULTS, start=3):
-        ws_state.cell(row=i, column=1, value=k)
-        ws_state.cell(row=i, column=2, value=v)
-        ws_state.cell(row=i, column=3, value=desc)
-        _style_data_row(ws_state, i, 3, zebra=(i % 2 == 0))
+        ws_state.column_dimensions["A"].width = 42
+        ws_state.column_dimensions["B"].width = 48
+        ws_state.column_dimensions["C"].width = 58
+        ws_state.freeze_panes = "A3"
 
-    ws_state.column_dimensions["A"].width = 42
-    ws_state.column_dimensions["B"].width = 48
-    ws_state.column_dimensions["C"].width = 58
-    ws_state.freeze_panes = "A3"
+        # Sheet 3: Number Reservations
+        ws_res = wb.create_sheet("Number Reservations")
+        ws_res.merge_cells("A1:H1")
+        ws_res["A1"] = "GLOBAL TRANSACTION NUMBER RESERVATIONS"
+        ws_res["A1"].font = Font(name="Calibri", size=13, bold=True, color="102A43")
+        ws_res["A1"].alignment = Alignment(horizontal="center", vertical="center")
+        ws_res["A1"].fill = PatternFill("solid", fgColor="D9E2EC")
+        ws_res.row_dimensions[1].height = 26
 
-    # Sheet 3: Number Reservations
-    ws_res = wb.create_sheet("Number Reservations")
-    ws_res.merge_cells("A1:H1")
-    ws_res["A1"] = "GLOBAL TRANSACTION NUMBER RESERVATIONS"
-    ws_res["A1"].font = Font(name="Calibri", size=13, bold=True, color="102A43")
-    ws_res["A1"].alignment = Alignment(horizontal="center", vertical="center")
-    ws_res["A1"].fill = PatternFill("solid", fgColor="D9E2EC")
-    ws_res.row_dimensions[1].height = 26
+        for idx, h in enumerate(RESERVATION_HEADERS, start=1):
+            ws_res.cell(row=2, column=idx, value=h)
+        _style_header_row(ws_res, 2, len(RESERVATION_HEADERS))
 
-    for idx, h in enumerate(RESERVATION_HEADERS, start=1):
-        ws_res.cell(row=2, column=idx, value=h)
-    _style_header_row(ws_res, 2, len(RESERVATION_HEADERS))
+        res_widths = [16, 12, 14, 24, 14, 12, 36, 48]
+        for idx, width in enumerate(res_widths, start=1):
+            ws_res.column_dimensions[get_column_letter(idx)].width = width
+        ws_res.freeze_panes = "A3"
 
-    res_widths = [16, 12, 14, 24, 14, 12, 36, 48]
-    for idx, width in enumerate(res_widths, start=1):
-        ws_res.column_dimensions[get_column_letter(idx)].width = width
-    ws_res.freeze_panes = "A3"
-
-    atomic_save_workbook(wb, target_path)
+        atomic_save_workbook(wb, target_path)
+    finally:
+        wb.close()
     return target_path
+
+
+def initialize_ledger(
+    paths: ProjectPaths,
+    *,
+    canonical_start_date: str | date,
+    default_timezone: Optional[str] = None,
+    create_directories: bool = True,
+) -> Dict[str, Any]:
+    """Initialize a brand-new empty ledger with an explicit owner-supplied canonical start date.
+
+    - Starts with ZERO accounts and ZERO balances.
+    - Refuses to overwrite an existing `Account Registry.xlsx` so existing ledgers are preserved.
+    """
+    start_d = parse_canonical_start_date(canonical_start_date)
+    tz_clean = (
+        validate_iana_timezone(default_timezone)
+        if default_timezone is not None and str(default_timezone).strip() != ""
+        else None
+    )
+    if paths.account_registry.exists():
+        raise FileExistsError(
+            f"Account Registry already exists at '{paths.account_registry}'. "
+            "Refusing to overwrite an existing ledger. Inspect it with '--command verify' or "
+            "use '--command migrate-start-date' to perform an explicit reconciled cutoff migration."
+        )
+    if create_directories:
+        paths.accounts_dir.mkdir(parents=True, exist_ok=True)
+        paths.master_records_dir.mkdir(parents=True, exist_ok=True)
+        paths.temporary_dir.mkdir(parents=True, exist_ok=True)
+
+    with ExecutionLock(paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
+        if paths.account_registry.exists():
+            raise FileExistsError(
+                f"Account Registry already exists at '{paths.account_registry}'. "
+                "Refusing to overwrite an existing ledger."
+            )
+        create_account_registry_workbook(
+            paths.account_registry,
+            canonical_start_date=start_d,
+            default_timezone=tz_clean,
+            allow_uninitialized_template=False,
+        )
+    return {
+        "ok": True,
+        "registry_path": paths.to_relative_posix(paths.account_registry),
+        "canonical_start_date": start_d.isoformat(),
+        "ledger_timezone": tz_clean,
+        "account_count": 0,
+    }
 
 
 def _parse_counter_value(raw_val: Any) -> int:
@@ -493,12 +485,35 @@ class AccountRegistry:
         self._snap_sha: Optional[str] = None
         self._snap_accounts: List[AccountRecord] = []
         self._snap_state: Dict[str, str] = {}
+        self._snap_state_rows: Dict[str, List[str]] = {}
         self._snap_res_raw: List[Tuple[int, Tuple[Any, ...]]] = []
         self._snap_res_parsed: Optional[List[Dict[str, Any]]] = None
 
+    @staticmethod
+    def _extract_state_rows(wb: openpyxl.Workbook) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
+        ws_state = wb["System State"]
+        state: Dict[str, str] = {}
+        rows_by_key: Dict[str, List[str]] = {}
+        for row_idx in range(3, ws_state.max_row + 1):
+            k = str(ws_state.cell(row=row_idx, column=1).value or "").strip()
+            if k:
+                val = ws_state.cell(row=row_idx, column=2).value
+                if isinstance(val, datetime):
+                    sval = val.date().isoformat()
+                elif isinstance(val, date):
+                    sval = val.isoformat()
+                else:
+                    sval = "" if val is None else str(val).strip()
+                state[k] = sval
+                rows_by_key.setdefault(k, []).append(sval)
+        return state, rows_by_key
+
     def _load_wb(self) -> openpyxl.Workbook:
         if not self.registry_path.exists():
-            raise FileNotFoundError(f"Account Registry not found: {self.registry_path}")
+            raise FileNotFoundError(
+                f"Account Registry not found: {self.registry_path}. "
+                "Initialize a new ledger via 'Transaction.py --command init-ledger --start-date YYYY-MM-DD'."
+            )
         try:
             return openpyxl.load_workbook(self.registry_path)
         except PermissionError as exc:
@@ -514,7 +529,10 @@ class AccountRegistry:
     def _read_snapshot(self) -> None:
         """Refresh in-memory read snapshot only when `Account Registry.xlsx` bytes change."""
         if not self.registry_path.exists():
-            raise FileNotFoundError(f"Account Registry not found: {self.registry_path}")
+            raise FileNotFoundError(
+                f"Account Registry not found: {self.registry_path}. "
+                "Initialize a new ledger via 'Transaction.py --command init-ledger --start-date YYYY-MM-DD'."
+            )
         try:
             raw_bytes = self.registry_path.read_bytes()
         except PermissionError as exc:
@@ -531,14 +549,14 @@ class AccountRegistry:
                 f"Account Registry is locked or open in another application: {self.registry_path}"
             ) from exc
         try:
+            missing_sheets = [s for s in _REQUIRED_REGISTRY_SHEETS if s not in wb.sheetnames]
+            if missing_sheets:
+                raise LedgerCompatibilityError(
+                    f"Account Registry '{self.registry_path.name}' is missing required sheet(s): "
+                    f"{missing_sheets}. Existing files preserved untouched."
+                )
             self._snap_accounts = self._accounts_from_wb(wb, include_closed=True)
-            ws_state = wb["System State"]
-            state: Dict[str, str] = {}
-            for row_idx in range(3, ws_state.max_row + 1):
-                k = str(ws_state.cell(row=row_idx, column=1).value or "").strip()
-                if k:
-                    val = ws_state.cell(row=row_idx, column=2).value
-                    state[k] = "" if val is None else str(val)
+            state, state_rows = self._extract_state_rows(wb)
             try:
                 validate_supported_schema_version(
                     state.get("Registry Schema Version"),
@@ -547,6 +565,7 @@ class AccountRegistry:
             except ValueError as exc:
                 raise CanonicalIntegrityError(str(exc)) from exc
             self._snap_state = state
+            self._snap_state_rows = state_rows
             ws_res = wb["Number Reservations"]
             raw_res: List[Tuple[int, Tuple[Any, ...]]] = []
             for row_idx in range(3, ws_res.max_row + 1):
@@ -614,7 +633,7 @@ class AccountRegistry:
         return None
 
     def next_account_id(self, wb: Optional[openpyxl.Workbook] = None) -> str:
-        """Compute next permanent never-reused Account ID (`A012`, `A013`, ...)."""
+        """Compute next permanent never-reused Account ID (`A001`, `A002`, ...)."""
         max_num = 0
         accounts = self._accounts_from_wb(wb, include_closed=True) if wb is not None else self.list_accounts(include_closed=True)
         for acc in accounts:
@@ -623,6 +642,594 @@ class AccountRegistry:
                 max_num = max(max_num, int(m.group(1)))
         return f"A{max_num + 1:03d}"
 
+    # --- Authoritative Per-Ledger Start Date, Compatibility & Explicit Cutoff Migration ---
+
+    def _get_state_and_rows(
+        self, wb: Optional[openpyxl.Workbook] = None
+    ) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
+        if wb is None:
+            self._read_snapshot()
+            return self._snap_state, self._snap_state_rows
+        missing_sheets = [s for s in _REQUIRED_REGISTRY_SHEETS if s not in wb.sheetnames]
+        if missing_sheets:
+            raise LedgerCompatibilityError(
+                f"Account Registry '{self.registry_path.name}' is missing required sheet(s): "
+                f"{missing_sheets}. Existing files preserved untouched."
+            )
+        return self._extract_state_rows(wb)
+
+    def get_canonical_start_date(self, wb: Optional[openpyxl.Workbook] = None) -> date:
+        """Return this ledger's validated authoritative Canonical Accounting Start Date.
+
+        Never falls back to a global constant or today's date; raises `LedgerSetupError`
+        or `LedgerCompatibilityError` when missing, blank, invalid, or conflicting.
+        """
+        _, state_rows = self._get_state_and_rows(wb)
+        vals = state_rows.get(CANONICAL_START_DATE_STATE_KEY) or []
+        if not vals:
+            raise LedgerSetupError(
+                f"Account Registry '{self.registry_path.name}' is missing required System State key "
+                f"'{CANONICAL_START_DATE_STATE_KEY}'. Existing files preserved untouched. "
+                "Initialize a fresh ledger with '--command init-ledger --start-date YYYY-MM-DD' or "
+                "reconcile a legacy registry with '--command migrate-start-date --start-date YYYY-MM-DD'."
+            )
+        unique_non_empty = list(dict.fromkeys(v.strip() for v in vals if v.strip()))
+        if len(vals) > 1 and len(unique_non_empty) != 1:
+            raise LedgerCompatibilityError(
+                f"Conflicting duplicate '{CANONICAL_START_DATE_STATE_KEY}' rows in Account Registry: "
+                f"{vals!r}. Existing files preserved untouched; resolve via explicit migration/reconciliation."
+            )
+        raw_val = unique_non_empty[0] if unique_non_empty else ""
+        if not raw_val:
+            raise LedgerSetupError(
+                f"'{CANONICAL_START_DATE_STATE_KEY}' in '{self.registry_path.name}' is blank/uninitialized. "
+                "Supply an explicit ISO YYYY-MM-DD start date during initialization or explicit migration."
+            )
+        try:
+            return parse_canonical_start_date(raw_val, context=CANONICAL_START_DATE_STATE_KEY)
+        except ValueError as exc:
+            raise LedgerSetupError(f"{exc} Existing files preserved untouched.") from exc
+
+    def get_ledger_timezone(self, wb: Optional[openpyxl.Workbook] = None) -> Optional[str]:
+        """Return this ledger's optional validated IANA default timezone (or None if unset)."""
+        _, state_rows = self._get_state_and_rows(wb)
+        vals = state_rows.get(LEDGER_TIMEZONE_STATE_KEY) or []
+        if not vals:
+            return None
+        non_empty = [v.strip() for v in vals if v.strip()]
+        if not non_empty:
+            return None
+        unique = list(dict.fromkeys(non_empty))
+        if len(unique) > 1:
+            raise LedgerCompatibilityError(
+                f"Conflicting duplicate '{LEDGER_TIMEZONE_STATE_KEY}' rows in Account Registry: {vals!r}. "
+                "Existing files preserved untouched."
+            )
+        try:
+            return validate_iana_timezone(unique[0], context=LEDGER_TIMEZONE_STATE_KEY)
+        except ValueError as exc:
+            raise LedgerSetupError(f"{exc} Existing files preserved untouched.") from exc
+
+    def check_ledger_compatibility(
+        self,
+        *,
+        wb: Optional[openpyxl.Workbook] = None,
+        check_records: bool = False,
+        canonical_txs: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Read-only verification of saved ledger settings and legacy/cutoff compatibility.
+
+        Never mutates any file; reports every discrepancy cleanly so callers can block writes
+        while preserving existing files untouched.
+        """
+        errors: List[str] = []
+        warnings: List[str] = []
+        start_d: Optional[date] = None
+        ledger_tz: Optional[str] = None
+        schema_ver: Optional[str] = None
+
+        if wb is None and not self.registry_path.exists():
+            errors.append(
+                f"Account Registry not found at '{self.registry_path}'. "
+                "Initialize a ledger with '--command init-ledger --start-date YYYY-MM-DD'."
+            )
+            return {
+                "ok": False,
+                "canonical_start_date": None,
+                "ledger_timezone": None,
+                "schema_version": None,
+                "errors": errors,
+                "warnings": warnings,
+            }
+
+        try:
+            state, state_rows = self._get_state_and_rows(wb)
+        except Exception as exc:
+            errors.append(str(exc))
+            return {
+                "ok": False,
+                "canonical_start_date": None,
+                "ledger_timezone": None,
+                "schema_version": None,
+                "errors": errors,
+                "warnings": warnings,
+            }
+
+        # Check duplicate/conflicting critical System State keys
+        for ukey in _UNIQUE_STATE_KEYS:
+            vals = state_rows.get(ukey) or []
+            if len(vals) > 1:
+                unique_vals = list(dict.fromkeys(v.strip() for v in vals))
+                if len(unique_vals) > 1:
+                    errors.append(
+                        f"Conflicting duplicate System State key '{ukey}' in Account Registry: {vals!r}."
+                    )
+                else:
+                    warnings.append(
+                        f"Duplicate identical System State row for '{ukey}' in Account Registry."
+                    )
+
+        # Validate schema version & counter
+        try:
+            schema_ver = validate_supported_schema_version(
+                state.get("Registry Schema Version"),
+                context=f"Account Registry '{self.registry_path.name}'",
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+
+        try:
+            _parse_counter_value(state.get("Last Assigned Canonical Transaction Number"))
+        except CanonicalIntegrityError as exc:
+            errors.append(str(exc))
+
+        # Validate authoritative Canonical Accounting Start Date
+        try:
+            start_d = self.get_canonical_start_date(wb=wb)
+        except LedgerSetupError as exc:
+            errors.append(str(exc))
+
+        # Validate optional Ledger Default Timezone
+        try:
+            ledger_tz = self.get_ledger_timezone(wb=wb)
+        except LedgerSetupError as exc:
+            errors.append(str(exc))
+
+        # Validate registered account metadata
+        try:
+            accounts = (
+                self._accounts_from_wb(wb, include_closed=True)
+                if wb is not None
+                else self.list_accounts(include_closed=True)
+            )
+            seen_ids: set[str] = set()
+            for acc in accounts:
+                aid_up = acc.account_id.strip().upper()
+                if not aid_up:
+                    errors.append("Account Registry contains an account row with a blank Account ID.")
+                elif aid_up in seen_ids:
+                    errors.append(f"Duplicate Account ID '{acc.account_id}' in Account Registry.")
+                seen_ids.add(aid_up)
+                if not re.fullmatch(r"[A-Z]{3,5}", (acc.currency or "").strip().upper()):
+                    errors.append(
+                        f"Account '{acc.account_id}' ({acc.display_name}) has invalid currency {acc.currency!r}."
+                    )
+                try:
+                    _validate_account_relative_folder(self.paths, acc.relative_folder)
+                except ValueError as exc:
+                    errors.append(f"Account '{acc.account_id}': {exc}")
+        except Exception as exc:
+            errors.append(f"Failed to validate Account Registry accounts: {exc}")
+
+        if check_records and start_d is not None:
+            # Verify reservations against cutoff
+            try:
+                has_archives = bool(self.get_reservation_archive_index(wb))
+                reservations = self.list_reservations(wb, include_archives=has_archives)
+                for res in reservations:
+                    st_up = res["status"].upper()
+                    if st_up in ("RESERVED", "COMMITTED") and res["tx_num"] is not None:
+                        ld_raw = str(res.get("local_date") or "").strip()
+                        if ld_raw:
+                            try:
+                                res_d = parse_canonical_start_date(ld_raw, context=f"Reservation {res['tx_id']} local_date")
+                            except ValueError:
+                                errors.append(
+                                    f"Reservation '{res['tx_id']}' ({st_up}) has invalid local date {ld_raw!r}."
+                                )
+                            else:
+                                if not is_date_canonical(res_d, start_d):
+                                    errors.append(
+                                        f"CUTOFF CONFLICT: {st_up} canonical reservation '{res['tx_id']}' "
+                                        f"(account {res['account_id']}) has local date {res_d.isoformat()} "
+                                        f"before Canonical Accounting Start Date {start_d.isoformat()}. "
+                                        "Never silently reclassify or renumber; reconcile explicitly."
+                                    )
+            except Exception as exc:
+                errors.append(f"Failed to verify reservations against canonical start date: {exc}")
+
+            # Verify canonical Excel occurrences against cutoff
+            occ_list = canonical_txs
+            if occ_list is None:
+                occ_list, scan_errs = self.scan_all_canonical_transactions_detailed(wb)
+                errors.extend(scan_errs)
+            for occ in occ_list:
+                ld_raw = occ.get("local_date")
+                tx_id = occ.get("tx_id") or occ.get("normalized_tx_id") or "?"
+                tx_num = occ.get("tx_num")
+                stored_can = occ.get("stored_is_canonical")
+                if stored_can is False and tx_num is not None:
+                    errors.append(
+                        f"CUTOFF CONFLICT: Historical (non-canonical) transaction '{tx_id}' in "
+                        f"'{occ.get('workbook_rel')}' illegally carries a canonical numeric Transaction ID."
+                    )
+                if ld_raw:
+                    try:
+                        occ_d = parse_canonical_start_date(ld_raw, context=f"Tx {tx_id} local_date")
+                    except ValueError:
+                        errors.append(
+                            f"Transaction '{tx_id}' in '{occ.get('workbook_rel')}' has invalid local date {ld_raw!r}."
+                        )
+                        continue
+                    if tx_num is not None and not is_date_canonical(occ_d, start_d):
+                        errors.append(
+                            f"CUTOFF CONFLICT: Canonical numeric transaction '{tx_id}' "
+                            f"({occ.get('account_id')}, {occ.get('workbook_rel')}) has local date "
+                            f"{occ_d.isoformat()} before Canonical Accounting Start Date {start_d.isoformat()}. "
+                            "Existing records preserved; reconcile explicitly rather than reclassifying or renumbering."
+                        )
+                    elif stored_can is False and is_date_canonical(occ_d, start_d):
+                        errors.append(
+                            f"CUTOFF CONFLICT: Historical (non-canonical) transaction '{tx_id}' "
+                            f"({occ.get('account_id')}, {occ.get('workbook_rel')}) has local date "
+                            f"{occ_d.isoformat()} on or after Canonical Accounting Start Date {start_d.isoformat()}. "
+                            "Existing records preserved; never silently reclassify historical records."
+                        )
+
+        return {
+            "ok": len(errors) == 0,
+            "canonical_start_date": start_d.isoformat() if start_d is not None else None,
+            "ledger_timezone": ledger_tz,
+            "schema_version": schema_ver,
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    def assert_ledger_compatible(
+        self,
+        *,
+        operation: str = "",
+        wb: Optional[openpyxl.Workbook] = None,
+        check_records: bool = False,
+        canonical_txs: Optional[List[Dict[str, Any]]] = None,
+    ) -> date:
+        """Verify saved ledger settings and compatibility before allowing writes; return start date."""
+        rep = self.check_ledger_compatibility(
+            wb=wb, check_records=check_records, canonical_txs=canonical_txs
+        )
+        if not rep["ok"]:
+            prefix = f"Cannot {operation}: " if operation else ""
+            raise LedgerCompatibilityError(
+                f"{prefix}ledger compatibility check failed ({len(rep['errors'])} discrepancy(ies)): "
+                + "; ".join(rep["errors"]),
+                errors=rep["errors"],
+            )
+        assert rep["canonical_start_date"] is not None
+        return date.fromisoformat(rep["canonical_start_date"])
+
+    def preview_start_date_migration(
+        self,
+        new_start_date: str | date,
+        *,
+        wb: Optional[openpyxl.Workbook] = None,
+    ) -> Dict[str, Any]:
+        """Read-only reconciliation report for changing or initializing `Canonical Accounting Start Date`.
+
+        Inspects every canonical workbook and every reservation (active + archived).
+        Blocks whenever any existing canonical or historical record would be silently
+        reclassified or require ID renumbering.
+        """
+        target_d = parse_canonical_start_date(new_start_date, context="target Canonical Accounting Start Date")
+        conflicts: List[str] = []
+        affected_canonical: List[Dict[str, Any]] = []
+        affected_historical: List[Dict[str, Any]] = []
+        affected_reservations: List[Dict[str, Any]] = []
+        unaffected_canonical = 0
+        unaffected_historical = 0
+
+        if wb is None and not self.registry_path.exists():
+            return {
+                "ok": False,
+                "current_start_date": None,
+                "current_start_date_error": f"Account Registry not found: {self.registry_path}",
+                "target_start_date": target_d.isoformat(),
+                "direction": "missing_registry",
+                "conflicts": [f"Account Registry not found: {self.registry_path}"],
+                "affected_canonical_records": [],
+                "affected_historical_records": [],
+                "affected_reservations": [],
+                "unaffected_canonical_count": 0,
+                "unaffected_historical_count": 0,
+                "requires_explicit_approval": True,
+            }
+
+        try:
+            state_map, _ = self._get_state_and_rows(wb)
+            validate_supported_schema_version(
+                state_map.get("Registry Schema Version"),
+                context=f"Account Registry '{self.registry_path.name}'",
+            )
+        except Exception as exc:
+            conflicts.append(str(exc))
+
+        current_start: Optional[date] = None
+        current_err: Optional[str] = None
+        try:
+            current_start = self.get_canonical_start_date(wb=wb)
+        except LedgerSetupError as exc:
+            current_err = str(exc)
+
+        if current_start is None:
+            direction = "initialize_missing_or_repair"
+        elif target_d == current_start:
+            direction = "unchanged"
+        elif target_d > current_start:
+            direction = "later"
+        else:
+            direction = "earlier"
+
+        occs, scan_errs = self.scan_all_canonical_transactions_detailed(wb)
+        for se in scan_errs:
+            conflicts.append(f"Incomplete workbook scan prevents safe cutoff migration: {se}")
+
+        try:
+            has_archives = bool(self.get_reservation_archive_index(wb))
+            reservations = self.list_reservations(wb, include_archives=has_archives)
+        except Exception as exc:
+            reservations = []
+            conflicts.append(f"Incomplete reservation scan prevents safe cutoff migration: {exc}")
+
+        for occ in occs:
+            tid = occ["tx_id"]
+            tx_num = occ["tx_num"]
+            stored_can = occ.get("stored_is_canonical")
+            ld_raw = occ.get("local_date")
+            if not ld_raw:
+                conflicts.append(
+                    f"Transaction '{tid}' in '{occ['workbook_rel']}' has no verifiable local date."
+                )
+                continue
+            try:
+                occ_d = parse_canonical_start_date(ld_raw, context=f"Tx {tid} local_date")
+            except ValueError as exc:
+                conflicts.append(f"Transaction '{tid}' in '{occ['workbook_rel']}': {exc}")
+                continue
+
+            is_existing_historical = (stored_can is False) or (tx_num is None and stored_can is not True)
+            if is_existing_historical:
+                if is_date_canonical(occ_d, target_d):
+                    item = {
+                        "tx_id": tid,
+                        "account_id": occ["account_id"],
+                        "local_date": occ_d.isoformat(),
+                        "workbook_rel": occ["workbook_rel"],
+                        "reason": "existing historical record falls on/after target cutoff",
+                    }
+                    affected_historical.append(item)
+                    conflicts.append(
+                        f"CONFLICT: Historical transaction '{tid}' ({occ['account_id']}, {occ_d.isoformat()}) "
+                        f"would fall inside the canonical window (>= {target_d.isoformat()}). "
+                        "Refusing silent reclassification or ID assignment."
+                    )
+                else:
+                    unaffected_historical += 1
+            else:
+                if not is_date_canonical(occ_d, target_d):
+                    item = {
+                        "tx_id": tid,
+                        "account_id": occ["account_id"],
+                        "local_date": occ_d.isoformat(),
+                        "workbook_rel": occ["workbook_rel"],
+                        "reason": "existing canonical record falls before target cutoff",
+                    }
+                    affected_canonical.append(item)
+                    conflicts.append(
+                        f"CONFLICT: Canonical transaction '{tid}' ({occ['account_id']}, {occ_d.isoformat()}) "
+                        f"precedes target cutoff {target_d.isoformat()}. "
+                        "Refusing silent reclassification to historical or ID renumbering."
+                    )
+                else:
+                    unaffected_canonical += 1
+
+        for res in reservations:
+            st_up = res["status"].upper()
+            if st_up in ("RESERVED", "COMMITTED") and res["tx_num"] is not None:
+                ld_raw = str(res.get("local_date") or "").strip()
+                if ld_raw:
+                    try:
+                        res_d = parse_canonical_start_date(ld_raw, context=f"Reservation {res['tx_id']} local_date")
+                    except ValueError:
+                        conflicts.append(
+                            f"CONFLICT: {st_up} reservation '{res['tx_id']}' has invalid local date {ld_raw!r}."
+                        )
+                    else:
+                        if not is_date_canonical(res_d, target_d):
+                            affected_reservations.append(
+                                {
+                                    "tx_id": res["tx_id"],
+                                    "account_id": res["account_id"],
+                                    "status": st_up,
+                                    "local_date": res_d.isoformat(),
+                                }
+                            )
+                            conflicts.append(
+                                f"CONFLICT: {st_up} canonical reservation '{res['tx_id']}' "
+                                f"({res['account_id']}, {res_d.isoformat()}) precedes target cutoff {target_d.isoformat()}."
+                            )
+
+        return {
+            "ok": len(conflicts) == 0,
+            "current_start_date": current_start.isoformat() if current_start is not None else None,
+            "current_start_date_error": current_err,
+            "target_start_date": target_d.isoformat(),
+            "direction": direction,
+            "conflicts": conflicts,
+            "affected_canonical_records": affected_canonical,
+            "affected_historical_records": affected_historical,
+            "affected_reservations": affected_reservations,
+            "unaffected_canonical_count": unaffected_canonical,
+            "unaffected_historical_count": unaffected_historical,
+            "requires_explicit_approval": True,
+        }
+
+    def migrate_canonical_start_date(
+        self,
+        new_start_date: str | date,
+        *,
+        approved: bool = False,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Explicitly migrate (or reconcile a missing/broken) `Canonical Accounting Start Date`.
+
+        - Requires explicit owner approval (`approved=True`).
+        - Runs full reconciliation INSIDE `ExecutionLock` before any mutation.
+        - Never silently reclassifies existing records or renumbers transaction IDs:
+          any conflicting canonical/historical record or reservation blocks the migration
+          with zero file modifications.
+        - Atomically records an immutable audit trail entry in `Start Date Migration History (JSON)`.
+        """
+        if not approved:
+            raise PermissionError(
+                "Changing or migrating 'Canonical Accounting Start Date' requires explicit owner "
+                "approval (`approved=True` / `--approve`) after reviewing the reconciliation preview."
+            )
+
+        target_d = parse_canonical_start_date(new_start_date, context="target Canonical Accounting Start Date")
+        from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
+
+        with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
+            assert_no_unresolved_recovery_state(
+                self.paths, operation=f"migrate Canonical Accounting Start Date to {target_d.isoformat()}"
+            )
+            wb = self._load_wb()
+            try:
+                recon = self.preview_start_date_migration(target_d, wb=wb)
+                if not recon["ok"]:
+                    raise LedgerCompatibilityError(
+                        f"Cannot migrate Canonical Accounting Start Date to {target_d.isoformat()} "
+                        f"({len(recon['conflicts'])} conflict(s)): " + "; ".join(recon["conflicts"]),
+                        errors=recon["conflicts"],
+                    )
+                _, state_rows = self._extract_state_rows(wb)
+                dup_start_rows = len(state_rows.get(CANONICAL_START_DATE_STATE_KEY) or []) > 1
+                if recon["current_start_date"] == target_d.isoformat() and not dup_start_rows:
+                    return {
+                        "ok": True,
+                        "changed": False,
+                        "previous_start_date": recon["current_start_date"],
+                        "canonical_start_date": target_d.isoformat(),
+                        "reconciliation": recon,
+                    }
+
+                session = TemporaryRollbackSession(
+                    self.paths,
+                    tx_id=f"MIGRATE_START_{target_d.isoformat()}",
+                    account_id="SYSTEM",
+                    checkpoint_filename=f"checkpoint_account_migrate_start_{target_d.isoformat()}.json",
+                    session_prefix=f"migrate_start_{target_d.isoformat()}",
+                )
+                session.operation_type = "account_management"
+                session.start(
+                    extra_meta={
+                        "account_action": "migrate_start_date",
+                        "previous_start_date": recon["current_start_date"],
+                        "target_start_date": target_d.isoformat(),
+                    }
+                )
+                try:
+                    session.snapshot_existing_file(self.registry_path)
+                    session.update_stage("STAGED")
+
+                    ws_state = wb["System State"]
+                    matching_rows = [
+                        r_idx
+                        for r_idx in range(3, ws_state.max_row + 1)
+                        if str(ws_state.cell(row=r_idx, column=1).value or "").strip() == CANONICAL_START_DATE_STATE_KEY
+                    ]
+                    if matching_rows:
+                        set_text_cell(ws_state, matching_rows[0], 2, target_d.isoformat())
+                        for dup_r in reversed(matching_rows[1:]):
+                            ws_state.delete_rows(dup_r, 1)
+                    else:
+                        nr = ws_state.max_row + 1
+                        set_text_cell(ws_state, nr, 1, CANONICAL_START_DATE_STATE_KEY)
+                        set_text_cell(ws_state, nr, 2, target_d.isoformat())
+                        set_text_cell(
+                            ws_state,
+                            nr,
+                            3,
+                            "Required owner-supplied ISO YYYY-MM-DD local date; transactions on or after this date are canonical.",
+                        )
+                        _style_data_row(ws_state, nr, 3, zebra=(nr % 2 == 0))
+
+                    # Append audit record to Start Date Migration History (JSON)
+                    hist_row: Optional[int] = None
+                    hist_list: List[Dict[str, Any]] = []
+                    for r_idx in range(3, ws_state.max_row + 1):
+                        if str(ws_state.cell(row=r_idx, column=1).value or "").strip() == START_DATE_MIGRATION_HISTORY_KEY:
+                            hist_row = r_idx
+                            raw_h = str(ws_state.cell(row=r_idx, column=2).value or "[]").strip() or "[]"
+                            try:
+                                parsed_h = json.loads(raw_h)
+                                if isinstance(parsed_h, list):
+                                    hist_list = parsed_h
+                            except json.JSONDecodeError:
+                                hist_list = []
+                            break
+                    hist_list.append(
+                        {
+                            "migrated_at": datetime.now().isoformat(timespec="seconds"),
+                            "previous_start_date": recon["current_start_date"],
+                            "new_start_date": target_d.isoformat(),
+                            "direction": recon["direction"],
+                            "reason": reason.strip(),
+                            "verified_canonical_count": recon["unaffected_canonical_count"],
+                            "verified_historical_count": recon["unaffected_historical_count"],
+                        }
+                    )
+                    hist_json = json.dumps(hist_list, ensure_ascii=False)
+                    if hist_row is not None:
+                        set_text_cell(ws_state, hist_row, 2, hist_json)
+                    else:
+                        nr = ws_state.max_row + 1
+                        set_text_cell(ws_state, nr, 1, START_DATE_MIGRATION_HISTORY_KEY)
+                        set_text_cell(ws_state, nr, 2, hist_json)
+                        set_text_cell(
+                            ws_state,
+                            nr,
+                            3,
+                            "Audit log of explicit, reconciled, owner-approved Canonical Accounting Start Date migrations.",
+                        )
+                        _style_data_row(ws_state, nr, 3, zebra=(nr % 2 == 0))
+
+                    self._save_wb(wb)
+                    session.update_stage("COMPLETED")
+                    session.cleanup()
+                    return {
+                        "ok": True,
+                        "changed": True,
+                        "previous_start_date": recon["current_start_date"],
+                        "canonical_start_date": target_d.isoformat(),
+                        "reconciliation": recon,
+                    }
+                except InterruptedError:
+                    raise
+                except Exception:
+                    session.rollback()
+                    raise
+            finally:
+                wb.close()
+
     # --- System State helpers ---
 
     def get_state(self, key: str, default: str = "") -> str:
@@ -630,17 +1237,27 @@ class AccountRegistry:
         return self._snap_state.get(key, default)
 
     def set_state(self, key: str, value: str, description: str = "") -> None:
+        clean_key = str(key).strip()
+        if clean_key == CANONICAL_START_DATE_STATE_KEY:
+            raise LedgerCompatibilityError(
+                f"Direct mutation of '{CANONICAL_START_DATE_STATE_KEY}' via set_state() is prohibited. "
+                "Changing an established cutoff requires explicit migration and reconciliation via "
+                "migrate_canonical_start_date()."
+            )
+        if clean_key == LEDGER_TIMEZONE_STATE_KEY and str(value or "").strip():
+            value = validate_iana_timezone(value)
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
             wb = self._load_wb()
             try:
+                self.assert_ledger_compatible(operation=f"update System State '{clean_key}'", wb=wb)
                 ws = wb["System State"]
                 for row_idx in range(3, ws.max_row + 1):
-                    if str(ws.cell(row=row_idx, column=1).value or "").strip() == key:
+                    if str(ws.cell(row=row_idx, column=1).value or "").strip() == clean_key:
                         set_text_cell(ws, row_idx, 2, value)
                         self._save_wb(wb)
                         return
                 next_row = ws.max_row + 1
-                set_text_cell(ws, next_row, 1, key)
+                set_text_cell(ws, next_row, 1, clean_key)
                 set_text_cell(ws, next_row, 2, value)
                 set_text_cell(ws, next_row, 3, description)
                 _style_data_row(ws, next_row, 3, zebra=(next_row % 2 == 0))
@@ -746,6 +1363,10 @@ class AccountRegistry:
                             if current is not None:
                                 discovered.append(current)
                             tid = m.group(1).strip()
+                            title_badge = str(row_vals[6] or "") if len(row_vals) > 6 else ""
+                            stored_can: Optional[bool] = (
+                                False if "HISTORICAL (NON-CANONICAL)" in title_badge.upper() else None
+                            )
                             current = {
                                 "tx_id": tid,
                                 "normalized_tx_id": normalize_tx_id(tid),
@@ -759,6 +1380,8 @@ class AccountRegistry:
                                 "flow_direction": "outgoing",
                                 "counterparty_account_id": None,
                                 "workbook_rel": wb_rel,
+                                "local_date": None,
+                                "stored_is_canonical": stored_can,
                                 "_start_row": row_idx,
                             }
                             continue
@@ -767,6 +1390,10 @@ class AccountRegistry:
                     if row_idx == current["_start_row"] + 2:
                         h_val = row_vals[6] if len(row_vals) > 6 else None
                         current["flow_direction"] = _infer_flow_from_formula(h_val)
+                    elif row_idx == current["_start_row"] + 4 and current["local_date"] is None:
+                        c_dt = _coerce_excel_date(row_vals[1] if len(row_vals) > 1 else None)
+                        if c_dt is not None:
+                            current["local_date"] = c_dt.isoformat()
                     elif b_str == "META":
                         c_val = str(row_vals[1] or "") if len(row_vals) > 1 else ""
                         if c_val.startswith("type:"):
@@ -774,6 +1401,13 @@ class AccountRegistry:
                         d_val = str(row_vals[2] or "") if len(row_vals) > 2 else ""
                         if d_val.startswith("flow:"):
                             current["flow_direction"] = d_val[5:].strip()
+                        e_val = str(row_vals[3] or "") if len(row_vals) > 3 else ""
+                        if e_val.startswith("canonical:"):
+                            c_tok = e_val[10:].strip().lower()
+                            if c_tok == "no":
+                                current["stored_is_canonical"] = False
+                            elif c_tok == "yes" and current["stored_is_canonical"] is None:
+                                current["stored_is_canonical"] = True
                         j_val = str(row_vals[8] or "") if len(row_vals) > 8 else ""
                         for seg in j_val.split(";"):
                             s = seg.strip()
@@ -781,6 +1415,12 @@ class AccountRegistry:
                                 parts = s[3:].split("|")
                                 if parts and parts[0]:
                                     current["counterparty_account_id"] = parts[0].strip()
+                            elif s.startswith("canonical="):
+                                c_tok = s[10:].strip().lower()
+                                if c_tok == "no":
+                                    current["stored_is_canonical"] = False
+                                elif c_tok == "yes" and current["stored_is_canonical"] is None:
+                                    current["stored_is_canonical"] = True
                 if current is not None:
                     discovered.append(current)
         finally:
@@ -1031,6 +1671,7 @@ class AccountRegistry:
             assert_no_unresolved_recovery_state(self.paths, operation="archive finalized reservations")
             wb = self._load_wb()
             try:
+                self.assert_ledger_compatible(operation="archive finalized reservations", wb=wb)
                 active_rows = self.list_reservations(wb, include_archives=False)
                 finalized = [
                     r
@@ -1329,6 +1970,7 @@ class AccountRegistry:
         self, *, canonical_txs: Optional[List[Dict[str, Any]]] = None
     ) -> str:
         """Read-only preview of the next global canonical transaction ID without reserving it."""
+        self.get_canonical_start_date()
         return format_canonical_tx_id(
             self._highest_observed_tx_number(None, canonical_txs=canonical_txs) + 1
         )
@@ -1376,6 +2018,7 @@ class AccountRegistry:
         counterparty_account_id: Optional[str] = None,
         source_fingerprint: str = "",
         evidence_original_filenames: Optional[List[str]] = None,
+        local_date: Optional[date] = None,
         wb: Optional[openpyxl.Workbook] = None,
         canonical_txs: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
@@ -1386,9 +2029,21 @@ class AccountRegistry:
         """
         norm_id = normalize_tx_id(tx_id)
         acc_up = account_id.strip().upper()
+        tx_list = canonical_txs if canonical_txs is not None else self.scan_all_canonical_transactions(wb)
+        start_d = self.assert_ledger_compatible(
+            operation=f"validate Transaction ID '{norm_id}'",
+            wb=wb,
+            check_records=True,
+            canonical_txs=tx_list,
+        )
+        if local_date is not None and not is_date_canonical(local_date, start_d):
+            if parse_canonical_tx_number(norm_id) is not None:
+                raise ValueError(
+                    f"Historical transaction dated {local_date.isoformat()} (< {start_d.isoformat()}) "
+                    f"must NOT consume canonical transaction number '{norm_id}'."
+                )
 
         # 1. Must NOT collide with any existing canonical Excel transaction across ALL accounts/years/sheets!
-        tx_list = canonical_txs if canonical_txs is not None else self.scan_all_canonical_transactions(wb)
         for occ in tx_list:
             if tx_ids_equivalent(occ["tx_id"], tx_id):
                 raise ValueError(
@@ -1476,6 +2131,20 @@ class AccountRegistry:
             )
             wb = self._load_wb()
             try:
+                tx_list = canonical_txs if canonical_txs is not None else self.scan_all_canonical_transactions(wb)
+                start_d = self.assert_ledger_compatible(
+                    operation=f"reserve transaction number for {account_id}",
+                    wb=wb,
+                    check_records=True,
+                    canonical_txs=tx_list,
+                )
+                if local_date_str and str(local_date_str).strip():
+                    res_d = parse_canonical_start_date(local_date_str, context="reservation local_date")
+                    if not is_date_canonical(res_d, start_d):
+                        raise ValueError(
+                            f"Historical date {res_d.isoformat()} precedes Canonical Accounting Start Date "
+                            f"{start_d.isoformat()}; must not consume a canonical transaction ID."
+                        )
                 acc = next(
                     (a for a in self._accounts_from_wb(wb, include_closed=True) if a.account_id.upper() == account_id.strip().upper()),
                     None,
@@ -1483,7 +2152,6 @@ class AccountRegistry:
                 if acc is None:
                     raise ValueError(f"Unknown account_id for reservation: {account_id!r}")
 
-                tx_list = canonical_txs if canonical_txs is not None else self.scan_all_canonical_transactions(wb)
                 canonical_nums = {o["tx_num"] for o in tx_list if o["tx_num"] is not None}
                 has_archives = bool(self.get_reservation_archive_index(wb))
                 reservations = self.list_reservations(wb, include_archives=bool(source_fingerprint and has_archives))
@@ -1613,9 +2281,19 @@ class AccountRegistry:
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
             wb = self._load_wb()
             try:
+                start_d = self.assert_ledger_compatible(
+                    operation=f"register Transaction ID '{norm_id}'", wb=wb
+                )
+                num = parse_canonical_tx_number(norm_id)
+                if local_date_str and str(local_date_str).strip() and num is not None:
+                    reg_d = parse_canonical_start_date(local_date_str, context=f"Tx {norm_id} local_date")
+                    if not is_date_canonical(reg_d, start_d):
+                        raise ValueError(
+                            f"Historical transaction '{norm_id}' dated {reg_d.isoformat()} "
+                            f"(< {start_d.isoformat()}) must NOT consume a canonical transaction ID."
+                        )
                 ws_res = wb["Number Reservations"]
                 highest = self._highest_observed_tx_number(wb, canonical_txs=canonical_txs)
-                num = parse_canonical_tx_number(norm_id)
                 if num is not None:
                     self._set_counter_monotonic(wb, max(highest, num))
 
@@ -1685,8 +2363,25 @@ class AccountRegistry:
 
     # --- Section 30 & Audit Round 2/3: Account Management, Closing Reconciliation & Crash Recovery ---
 
+    def _resolve_provisioning_year(
+        self,
+        year: Optional[int],
+        actual_opening_date: Optional[str],
+        *,
+        canonical_start_date: date,
+    ) -> int:
+        if year is not None:
+            if isinstance(year, bool) or not isinstance(year, int) or year < 1900 or year > 9999:
+                raise ValueError(f"Invalid accounting year for account provisioning: {year!r}.")
+            return year
+        if actual_opening_date and str(actual_opening_date).strip():
+            return parse_canonical_start_date(
+                actual_opening_date, context="account actual_opening_date"
+            ).year
+        return canonical_start_date.year
+
     def _plan_account_provisioning(
-        self, account: AccountRecord, year: int = 2026
+        self, account: AccountRecord, year: int
     ) -> Tuple[List[Path], Optional[Path]]:
         """Determine every new directory and workbook file that provisioning will create BEFORE mutating disk."""
         ev_dir = self.paths.account_evidence_dir(account.relative_folder, year)
@@ -1709,7 +2404,7 @@ class AccountRegistry:
         return planned_dirs, planned_wb
 
     def _provision_account_folders_and_workbook(
-        self, account: AccountRecord, year: int = 2026
+        self, account: AccountRecord, year: int
     ) -> Tuple[Path, Path]:
         """Create universal account folder structure & blank yearly workbook."""
         from .excel_engine import create_blank_account_workbook
@@ -1742,7 +2437,7 @@ class AccountRegistry:
         relative_folder: Optional[str] = None,
         actual_opening_date: Optional[str] = None,
         notes: str = "",
-        year: int = 2026,
+        year: Optional[int] = None,
         approved: bool = False,
         allow_replacement_for_closed: bool = True,
         simulate_failure_stage: Optional[str] = None,
@@ -1755,13 +2450,19 @@ class AccountRegistry:
         acc_name = _validate_safe_path_segment("Account name", account_name)
         ccy = currency.strip().upper()
         if not re.fullmatch(r"[A-Z]{3,5}", ccy):
-            raise ValueError("Valid 3-5 letter currency code (e.g. SAR, MYR, PKR) is required.")
+            raise ValueError("Valid 3-5 letter ISO currency code (e.g. USD, EUR, JPY) is required.")
 
         from .recovery import TemporaryRollbackSession, assert_no_unresolved_recovery_state
 
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
             assert_no_unresolved_recovery_state(
                 self.paths, operation=f"add account {inst} - {acc_name} ({ccy})"
+            )
+            start_d = self.assert_ledger_compatible(
+                operation=f"add account {inst} - {acc_name} ({ccy})"
+            )
+            target_year = self._resolve_provisioning_year(
+                year, actual_opening_date, canonical_start_date=start_d
             )
             existing = self.list_accounts(include_closed=True)
             new_id = self.next_account_id()
@@ -1811,7 +2512,7 @@ class AccountRegistry:
             acc_dir_check = self.paths.account_folder(rel_folder)
             if acc_dir_check.exists() and any(acc_dir_check.iterdir()):
                 # Only reject if another account already lives inside the exact same year/raw layout
-                if (acc_dir_check / "Z-Raw").exists() or (acc_dir_check / str(year)).exists():
+                if (acc_dir_check / "Z-Raw").exists() or (acc_dir_check / str(target_year)).exists():
                     raise ValueError(
                         f"Directory '{rel_folder}' already contains account records on disk; "
                         "choose a distinct account name or folder."
@@ -1840,7 +2541,7 @@ class AccountRegistry:
                 notes=notes or "Added via Account Management",
             )
 
-            planned_dirs, planned_wb = self._plan_account_provisioning(record, year=year)
+            planned_dirs, planned_wb = self._plan_account_provisioning(record, year=target_year)
             session = TemporaryRollbackSession(
                 self.paths,
                 tx_id=f"ACC_ADD_{new_id}",
@@ -1863,7 +2564,7 @@ class AccountRegistry:
                 if simulate_interrupt_stage == "BEFORE_PROVISION":
                     raise InterruptedError("Simulated interruption before folder provisioning.")
 
-                self._provision_account_folders_and_workbook(record, year=year)
+                self._provision_account_folders_and_workbook(record, year=target_year)
 
                 if simulate_failure_stage == "AFTER_PROVISION_BEFORE_REGISTRY":
                     raise RuntimeError("Simulated failure after folder provisioning before registry update.")
@@ -1914,7 +2615,7 @@ class AccountRegistry:
         currency: str,
         currency_full_name: str,
         actual_opening_date: Optional[str] = None,
-        year: int = 2026,
+        year: Optional[int] = None,
         approved: bool = False,
     ) -> AccountRecord:
         ccy = currency.strip().upper()
@@ -1937,7 +2638,7 @@ class AccountRegistry:
         currency: str,
         account_type: str = "Bank",
         actual_opening_date: Optional[str] = None,
-        year: int = 2026,
+        year: Optional[int] = None,
         approved: bool = False,
     ) -> AccountRecord:
         ccy = currency.strip().upper()
@@ -2197,6 +2898,7 @@ class AccountRegistry:
 
         with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
             assert_no_unresolved_recovery_state(self.paths, operation=f"{action} account {account_id}")
+            self.assert_ledger_compatible(operation=f"{action} account {account_id}")
             acc_up = account_id.strip().upper()
             session = TemporaryRollbackSession(
                 self.paths,

@@ -39,9 +39,9 @@ from .approvals import (
 )
 from .categories import CategoryCatalog
 from .constants import (
-    CANONICAL_START_DATE,
     CLOSED_OBLIGATION_STATUSES,
     TRANSFER_TRANSACTION_TYPES,
+    is_date_canonical,
 )
 from .evidence_cleanup import delete_approved_raw_evidence
 from .excel_engine import (
@@ -402,6 +402,7 @@ def check_chronological_order_for_account(
     account: AccountRecord,
     tx: TransactionRecord,
     *,
+    canonical_start_date: Optional[date] = None,
     _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Detect whether `tx` is an out-of-order / late-discovered transaction whose timestamp
@@ -446,7 +447,9 @@ def check_chronological_order_for_account(
         for _, _, _, wb_path in found_wbs:
             wb_rel = paths.to_relative_posix(wb_path)
             try:
-                existing_txs, _ = parse_canonical_workbook(wb_path, account, project_root=paths.root)
+                existing_txs, _ = parse_canonical_workbook(
+                    wb_path, account, project_root=paths.root, canonical_start_date=canonical_start_date
+                )
             except Exception as exc:
                 raise CanonicalIntegrityError(
                     f"Cannot verify chronological order for {account.display_name} ({account.account_id}): "
@@ -559,6 +562,7 @@ def _validate_leg_preview(
     report: ValidationReport,
     *,
     is_counterparty: bool = False,
+    canonical_start_date: Optional[date] = None,
     _canonical_scan: Optional[Dict[str, Any]] = None,
 ) -> Tuple[ValidationReport, Optional[Dict[str, Any]]]:
     """Validate classification, balance continuity, chronological order, and math for one tx leg."""
@@ -627,7 +631,11 @@ def _validate_leg_preview(
     ooo_conflict: Optional[Dict[str, Any]] = None
     try:
         ooo_conflict = check_chronological_order_for_account(
-            paths, acc, leg_tx, _pre_scanned_workbooks=_canonical_scan
+            paths,
+            acc,
+            leg_tx,
+            canonical_start_date=canonical_start_date,
+            _pre_scanned_workbooks=_canonical_scan,
         )
         if ooo_conflict is not None:
             report.add_error(ooo_conflict["reason"])
@@ -708,16 +716,37 @@ def build_accounting_preview(
         except ValueError as exc:
             report.add_error(f"Counterparty {exc}")
 
-    if tx.local_date is not None:
-        if tx.local_date < CANONICAL_START_DATE:
+    # Single canonical scan shared across ID validation, chronology, duplicate evidence, and obligations
+    scan = (
+        _canonical_scan
+        if _canonical_scan is not None
+        else scan_canonical_workbooks(paths, registry, use_derived_cache=True, active_year=tx.year)
+    )
+
+    compat = registry.check_ledger_compatibility(
+        check_records=True, canonical_txs=scan["occurrences"]
+    )
+    canonical_start_date: Optional[date] = None
+    if not compat["ok"]:
+        for c_err in compat["errors"]:
+            report.add_error(c_err)
+    if compat["canonical_start_date"] is not None:
+        canonical_start_date = date.fromisoformat(compat["canonical_start_date"])
+
+    if tx.local_date is not None and canonical_start_date is not None:
+        if not is_date_canonical(tx.local_date, canonical_start_date):
             tx.is_canonical = False
+            if counterparty_tx is not None:
+                counterparty_tx.is_canonical = False
             if parse_canonical_tx_number(tx.transaction_id) is not None:
                 report.add_error(
-                    f"Historical transaction dated {tx.local_date} (< {CANONICAL_START_DATE}) "
+                    f"Historical transaction dated {tx.local_date} (< {canonical_start_date}) "
                     f"must NOT consume canonical transaction number '{tx.transaction_id}'."
                 )
         else:
             tx.is_canonical = True
+            if counterparty_tx is not None:
+                counterparty_tx.is_canonical = True
 
     if start_new_income_cycle:
         if tx.transaction_type != "income_regular_allowance":
@@ -729,13 +758,6 @@ def build_accounting_preview(
             report.add_error(
                 f"New income cycle name '{tx.income_cycle}' must differ from previous active cycle '{prev_c}'."
             )
-
-    # Single canonical scan shared across ID validation, chronology, duplicate evidence, and obligations
-    scan = (
-        _canonical_scan
-        if _canonical_scan is not None
-        else scan_canonical_workbooks(paths, registry, use_derived_cache=True, active_year=tx.year)
-    )
 
     if tx.is_canonical:
         if scan["errors"]:
@@ -754,6 +776,7 @@ def build_accounting_preview(
                     ),
                     source_fingerprint=ev_fp,
                     evidence_original_filenames=ev_orig_names,
+                    local_date=tx.local_date,
                     canonical_txs=scan["occurrences"],
                 )
             except CanonicalIntegrityError as exc:
@@ -777,14 +800,14 @@ def build_accounting_preview(
 
     math_report, pending_resolution = _validate_leg_preview(
         paths, catalog, acc, tx, opening_balance_if_uninitialized, report,
-        is_counterparty=False, _canonical_scan=scan,
+        is_counterparty=False, canonical_start_date=canonical_start_date, _canonical_scan=scan,
     )
 
     cp_preview_summary: Optional[Dict[str, Any]] = None
     if counterparty_tx is not None and cp_acc is not None:
         _, cp_ooo = _validate_leg_preview(
             paths, catalog, cp_acc, counterparty_tx, counterparty_opening_balance, report,
-            is_counterparty=True, _canonical_scan=scan,
+            is_counterparty=True, canonical_start_date=canonical_start_date, _canonical_scan=scan,
         )
         if cp_ooo is not None and pending_resolution is None:
             pending_resolution = cp_ooo
@@ -1385,6 +1408,7 @@ def commit_transaction(
     with ExecutionLock(paths.temporary_dir, owner_script="Transaction.py", wait_timeout=5.0):
         # CRITICAL (Audit Round 3 Section 2): Re-verify zero unresolved recovery state INSIDE ExecutionLock!
         assert_no_unresolved_recovery_state(paths, operation=f"commit Transaction {tx.transaction_id}")
+        registry.assert_ledger_compatible(operation=f"commit Transaction {tx.transaction_id}")
 
         # Single locked canonical scan shared across approval replay, state freshness, preview,
         # settlements, registration, Master sync (unchanged workbooks), and final verification!
@@ -1401,6 +1425,11 @@ def commit_transaction(
                 + "; ".join(pre_scan["errors"]),
                 errors=pre_scan["errors"],
             )
+        registry.assert_ledger_compatible(
+            operation=f"commit Transaction {tx.transaction_id}",
+            check_records=True,
+            canonical_txs=pre_scan["occurrences"],
+        )
 
         # CRITICAL (Audit Round 2 Section 1 & 3): Re-verify EVERYTHING inside ExecutionLock immediately
         # before performing ANY mutation (approval binding, evidence hashes, canonical state freshness,
