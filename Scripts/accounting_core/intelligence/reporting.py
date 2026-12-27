@@ -69,6 +69,21 @@ def generate_full_intelligence_report(
     forecast_days_override: Optional[int] = None,
     trip_id: Optional[str] = None,
     comparison_currency: Optional[str] = None,
+    baseline_cycle: Optional[str] = None,
+    comparison_cycle: Optional[str] = None,
+    baseline_start: Optional[date] = None,
+    baseline_end: Optional[date] = None,
+    comparison_start: Optional[date] = None,
+    comparison_end: Optional[date] = None,
+    baseline_year: Optional[int] = None,
+    comparison_year: Optional[int] = None,
+    anomaly_mode: str = "point_in_time",
+    duplicate_window_hours: int = 48,
+    max_alerts: Optional[int] = 10_000,
+    counterparty: Optional[str] = None,
+    approaching_days: int = 7,
+    include_closed: bool = True,
+    max_obligations: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run all 10 financial intelligence features once on a shared read-only canonical snapshot."""
     spending = analyze_spending(
@@ -95,19 +110,59 @@ def generate_full_intelligence_report(
         target_cycle=income_cycle,
         forecast_days_override=forecast_days_override,
     )
+    has_custom_infl_period = any(
+        x is not None
+        for x in (
+            baseline_cycle,
+            comparison_cycle,
+            baseline_start,
+            baseline_end,
+            comparison_start,
+            comparison_end,
+            baseline_year,
+            comparison_year,
+        )
+    )
     inflation = analyze_personal_inflation(
         dataset,
         country=country,
         currency=currency,
-        subscription_report=subs_for_currency_models,
+        baseline_cycle=baseline_cycle,
+        comparison_cycle=comparison_cycle,
+        baseline_start=baseline_start,
+        baseline_end=baseline_end,
+        comparison_start=comparison_start,
+        comparison_end=comparison_end,
+        baseline_year=baseline_year,
+        comparison_year=comparison_year,
+        subscription_report=None if has_custom_infl_period else subs_for_currency_models,
         max_detail_items=max_drilldown_refs,
     )
-    debts = analyze_debts(dataset, currency=currency, max_obligations=max_drilldown_refs)
+    inflation_for_downstream = (
+        analyze_personal_inflation(
+            dataset,
+            country=country,
+            currency=currency,
+            subscription_report=subs_for_currency_models,
+            max_detail_items=max_drilldown_refs,
+        )
+        if has_custom_infl_period
+        else inflation
+    )
+    eff_max_obs = max_obligations if max_obligations is not None else max_drilldown_refs
+    debts = analyze_debts(
+        dataset,
+        currency=currency,
+        counterparty=counterparty,
+        approaching_days=approaching_days,
+        include_closed=include_closed,
+        max_obligations=eff_max_obs,
+    )
     budgets = recommend_budgets(
         dataset,
         subscription_report=subs_for_currency_models,
-        inflation_report=inflation,
-        debt_report=debts,
+        inflation_report=inflation_for_downstream,
+        debt_report=None if (counterparty is not None or not include_closed) else debts,
         currency=currency,
         country=country,
         target_cycle=income_cycle,
@@ -115,10 +170,13 @@ def generate_full_intelligence_report(
     anomalies = detect_anomalies(
         dataset,
         subscription_report=subscriptions,
-        inflation_report=inflation,
+        inflation_report=inflation_for_downstream,
         currency=currency,
         account_id=account_id,
         country=country,
+        evaluation_mode=anomaly_mode,
+        duplicate_window_hours=duplicate_window_hours,
+        max_alerts=max_alerts,
     )
     travel = analyze_travel_expenditure(
         dataset,
@@ -132,15 +190,23 @@ def generate_full_intelligence_report(
         trip_id=trip_id,
         comparison_currency=comparison_currency,
         max_drilldown_refs=max_drilldown_refs,
-        inflation_report=inflation,
+        inflation_report=inflation_for_downstream,
+    )
+    sf_for_fin = (
+        None if (income_cycle is not None or forecast_days_override is not None) else spending_forecast
+    )
+    tr_for_fin = (
+        None
+        if any(x is not None for x in (account_id, country, income_cycle, year, start_date, end_date, trip_id))
+        else travel
     )
     fin_forecast = forecast_financial_position(
         dataset,
-        spending_forecast_report=spending_forecast,
+        spending_forecast_report=sf_for_fin,
         subscription_report=subs_for_currency_models,
-        inflation_report=inflation,
-        debt_report=debts,
-        travel_report=travel,
+        inflation_report=inflation_for_downstream,
+        debt_report=None if (counterparty is not None or not include_closed) else debts,
+        travel_report=tr_for_fin,
         currency=currency,
         country=country,
         horizon_cycles=horizon_cycles,
@@ -154,8 +220,8 @@ def generate_full_intelligence_report(
     )
     goals = analyze_savings_goals(
         dataset,
-        inflation_report=inflation,
-        budget_report=None if income_cycle else budgets,
+        inflation_report=inflation_for_downstream,
+        budget_report=None if income_cycle is not None else budgets,
         financial_forecast_report=fin_forecast,
         currency=currency,
         country=country,
@@ -1121,8 +1187,22 @@ def export_intelligence_html_report(report: Dict[str, Any], output_path: Path) -
         )
     if an_sum.get("alerts_truncated"):
         an_html.append(
-            f"<p><strong>Report truncation:</strong> Showing {an_sum.get('alerts_returned', 0)} of "
+            f"<p><strong>Report display cap:</strong> Showing {an_sum.get('alerts_returned', 0)} of "
             f"{an_sum.get('total_alerts', 0)} total unique alerts (exact summary counts preserved).</p>"
+        )
+    an_cov = an_sum.get("detection_coverage") or {}
+    if an_cov:
+        ex_cov = an_cov.get("exact_evidence_detection") or {}
+        mw_cov = an_cov.get("merchant_window_heuristic") or {}
+        an_html.append(
+            f"<p><strong>Detection coverage:</strong> Exact evidence = "
+            f"{'unbounded' if not ex_cov.get('bounded') else 'bounded'} "
+            f"({html.escape(str(ex_cov.get('unique_bank_references_tracked', 0)))} bank refs, "
+            f"{html.escape(str(ex_cov.get('unique_receipt_numbers_tracked', 0)))} receipts, "
+            f"{html.escape(str(ex_cov.get('unique_evidence_hashes_tracked', 0)))} hashes) &nbsp;|&nbsp; "
+            f"Merchant baseline heuristic = bounded {html.escape(str(mw_cov.get('max_active_windows_per_scope', 4096)))}/scope "
+            f"(evictions: {html.escape(str(mw_cov.get('evicted_merchant_windows', 0)))}, "
+            f"returning evicted txs: {html.escape(str(mw_cov.get('evicted_merchant_returns', 0)))})</p>"
         )
     if an.get("alerts"):
         an_alerts = an["alerts"]
@@ -3098,6 +3178,18 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
     r_an += 1
     _write_table_header(ws_an, r_an, ["Metric", "Value"])
     r_an += 1
+    an_cov = an_sum.get("detection_coverage") or {}
+    ex_cov = an_cov.get("exact_evidence_detection") or {}
+    mw_cov = an_cov.get("merchant_window_heuristic") or {}
+    cov_str = (
+        f"Exact evidence: {'unbounded' if not ex_cov.get('bounded') else 'bounded'} "
+        f"(bank_refs={ex_cov.get('unique_bank_references_tracked', 0)}, "
+        f"receipts={ex_cov.get('unique_receipt_numbers_tracked', 0)}, "
+        f"hashes={ex_cov.get('unique_evidence_hashes_tracked', 0)}); "
+        f"Merchant LRU: max={mw_cov.get('max_active_windows_per_scope', 4096)}/scope, "
+        f"evictions={mw_cov.get('evicted_merchant_windows', 0)}, "
+        f"returning_txs={mw_cov.get('evicted_merchant_returns', 0)}"
+    ) if an_cov else "Not reported"
     summary_rows = [
         ("As-Of Date", str(an_rep.get("as_of_date") or "")),
         ("Evaluation Mode", str(an_rep.get("evaluation_mode") or "point_in_time")),
@@ -3107,10 +3199,11 @@ def export_intelligence_excel_report(report: Dict[str, Any], output_path: Path) 
         ("False Positive / Dismissed", str(an_rev.get("false_positive", 0))),
         ("Owner-Confirmed Issues", str(an_rev.get("confirmed_issue", 0))),
         ("Alerts Returned", str(an_sum.get("alerts_returned", 0))),
-        ("Alerts Truncated", str(bool(an_sum.get("alerts_truncated", False)))),
+        ("Alerts Truncated (Display Cap)", str(bool(an_sum.get("alerts_truncated", False)))),
+        ("Detection Coverage", _clip_excel_text(cov_str)),
         ("Severity Breakdown", ", ".join(f"{k}: {v}" for k, v in sorted(an_sev.items())) or "none"),
         ("Rule Breakdown", ", ".join(f"{k}: {v}" for k, v in sorted(an_rule.items())) or "none"),
-        ("Warnings & Limitations", " | ".join(list(an_rep.get("warnings") or []) + list(an_rep.get("limitations") or [])) or "None"),
+        ("Warnings & Limitations", _clip_excel_text(" | ".join(list(an_rep.get("warnings") or []) + list(an_rep.get("limitations") or [])) or "None")),
     ]
     for k_lbl, v_txt in summary_rows:
         set_text_cell(ws_an, r_an, 1, k_lbl)

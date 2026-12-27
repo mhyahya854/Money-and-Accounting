@@ -1029,6 +1029,8 @@ def _build_subscription_tx_overrides(
         return {}
 
     sub_rep = subscription_report
+    if sub_rep is not None and sub_rep.get("as_of_date") != effective_as_of.isoformat():
+        sub_rep = None
     if sub_rep is None:
         from .subscriptions import analyze_subscriptions
 

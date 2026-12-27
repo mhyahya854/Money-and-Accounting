@@ -3683,6 +3683,11 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 k_ccy, v_amt = part.split(":", 1)
                 shock_map[k_ccy.strip().upper()] = v_amt.strip()
 
+        b_start_d = date.fromisoformat(args.baseline_start) if args.baseline_start else None
+        b_end_d = date.fromisoformat(args.baseline_end) if args.baseline_end else None
+        c_start_d = date.fromisoformat(args.comparison_start) if args.comparison_start else None
+        c_end_d = date.fromisoformat(args.comparison_end) if args.comparison_end else None
+
         if feat == "all":
             rep = generate_full_intelligence_report(
                 ds,
@@ -3704,6 +3709,21 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 forecast_days_override=args.forecast_days,
                 trip_id=args.trip_id,
                 comparison_currency=args.comparison_currency,
+                baseline_cycle=args.baseline_cycle,
+                comparison_cycle=args.comparison_cycle,
+                baseline_start=b_start_d,
+                baseline_end=b_end_d,
+                comparison_start=c_start_d,
+                comparison_end=c_end_d,
+                baseline_year=args.baseline_year,
+                comparison_year=args.comparison_year,
+                anomaly_mode=args.anomaly_mode,
+                duplicate_window_hours=args.duplicate_window_hours,
+                max_alerts=args.max_alerts,
+                counterparty=args.counterparty,
+                approaching_days=args.approaching_days,
+                include_closed=not bool(args.open_only),
+                max_obligations=args.max_obligations,
             )
             if args.export_dir:
                 out_dir = paths.resolve_relative(args.export_dir)
@@ -3738,10 +3758,6 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 **analyze_subscriptions(ds, currency=args.currency, account_id=args.account_id, as_of_date=as_of_d),
             }
         if feat == "inflation":
-            b_start_d = date.fromisoformat(args.baseline_start) if args.baseline_start else None
-            b_end_d = date.fromisoformat(args.baseline_end) if args.baseline_end else None
-            c_start_d = date.fromisoformat(args.comparison_start) if args.comparison_start else None
-            c_end_d = date.fromisoformat(args.comparison_end) if args.comparison_end else None
             inf_r = analyze_personal_inflation(
                 ds,
                 country=args.country,
@@ -3773,10 +3789,17 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             )
             return {"ok": bud_r.get("status") != "target_cycle_not_found", **bud_r}
         if feat == "anomalies":
+            subs_r = analyze_subscriptions(ds, currency=args.currency, account_id=args.account_id, as_of_date=as_of_d)
+            subs_ccy = analyze_subscriptions(ds, currency=args.currency, as_of_date=as_of_d) if args.account_id is not None else subs_r
+            inf_r = analyze_personal_inflation(
+                ds, country=args.country, currency=args.currency, as_of_date=as_of_d, subscription_report=subs_ccy
+            )
             return {
                 "ok": True,
                 **detect_anomalies(
                     ds,
+                    subscription_report=subs_r,
+                    inflation_report=inf_r,
                     currency=args.currency,
                     account_id=args.account_id,
                     country=args.country,
@@ -3787,6 +3810,10 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 ),
             }
         if feat == "travel":
+            subs_ccy = analyze_subscriptions(ds, currency=args.currency, as_of_date=as_of_d)
+            inf_r = analyze_personal_inflation(
+                ds, country=args.country, currency=args.currency, as_of_date=as_of_d, subscription_report=subs_ccy
+            )
             tr_res = analyze_travel_expenditure(
                 ds,
                 country=args.country,
@@ -3799,6 +3826,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
                 as_of_date=as_of_d,
                 trip_id=args.trip_id,
                 comparison_currency=args.comparison_currency,
+                inflation_report=inf_r,
             )
             return {"ok": tr_res.get("status", "ok") == "ok", **tr_res}
         if feat in ("financial-forecast", "savings-goals"):

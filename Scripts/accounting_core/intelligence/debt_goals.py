@@ -1054,12 +1054,6 @@ def upsert_savings_goal(
             raise ValueError(f"Refusing to access intelligence config through symlink/junction: {cfg_path}")
 
         on_disk_sha = sha256_file(cfg_path) if cfg_path.exists() else None
-        if eff_expected_sha is not None and str(eff_expected_sha).strip() != (on_disk_sha or ""):
-            raise ValueError(
-                f"Stale intelligence config snapshot: expected SHA-256 '{eff_expected_sha}', "
-                f"found '{on_disk_sha or 'missing'}'. Reload config before saving."
-            )
-
         cfg = load_intelligence_config(paths)
         raw_goals_cfg = cfg.get("savings_goals")
         if raw_goals_cfg is None:
@@ -1069,6 +1063,37 @@ def upsert_savings_goal(
         goals: List[Dict[str, Any]] = [copy.deepcopy(g) for g in raw_goals_cfg if isinstance(g, dict)]
         if len(goals) != len(raw_goals_cfg):
             raise ValueError("Malformed intelligence config: 'savings_goals' contains non-object entries.")
+
+        # Idempotent replay detection by explicit request_id BEFORE stale-SHA rejection so an exact
+        # retry after a post-commit crash (carrying the pre-commit expected_config_sha256) succeeds cleanly.
+        mut_log = cfg.get("goal_mutation_log")
+        mut_log_list: List[Dict[str, Any]] = list(mut_log) if isinstance(mut_log, list) else []
+        matched_replay_entry: Optional[Dict[str, Any]] = None
+        if eff_req_id is not None:
+            for entry in reversed(mut_log_list):
+                if isinstance(entry, dict) and entry.get("request_id") == eff_req_id:
+                    if entry.get("digest") != req_digest:
+                        raise ValueError(
+                            f"Conflicting replay for request_id '{eff_req_id}': payload differs from the previously committed write."
+                        )
+                    matched_replay_entry = entry
+                    break
+
+        if matched_replay_entry is not None:
+            if eff_expected_sha is not None:
+                exp_s = str(eff_expected_sha).strip()
+                has_prev_sha = "prev_config_sha256" in matched_replay_entry
+                prev_s = str(matched_replay_entry.get("prev_config_sha256") or "").strip()
+                if exp_s != (on_disk_sha or "") and (not has_prev_sha or exp_s != prev_s):
+                    raise ValueError(
+                        f"Stale intelligence config snapshot: expected SHA-256 '{eff_expected_sha}', "
+                        f"found '{on_disk_sha or 'missing'}'. Reload config before saving."
+                    )
+        elif eff_expected_sha is not None and str(eff_expected_sha).strip() != (on_disk_sha or ""):
+            raise ValueError(
+                f"Stale intelligence config snapshot: expected SHA-256 '{eff_expected_sha}', "
+                f"found '{on_disk_sha or 'missing'}'. Reload config before saving."
+            )
 
         # Load fresh canonical dataset ONCE inside ExecutionLock when canonical registry exists
         fresh_ds: Optional[IntelligenceDataset] = None
@@ -1092,54 +1117,46 @@ def upsert_savings_goal(
             eff_d = date.today()
         eff_date_str = eff_d.isoformat()
 
-        # Idempotent replay detection by explicit request_id
-        mut_log = cfg.get("goal_mutation_log")
-        mut_log_list: List[Dict[str, Any]] = list(mut_log) if isinstance(mut_log, list) else []
-        if eff_req_id is not None:
-            for entry in reversed(mut_log_list):
-                if isinstance(entry, dict) and entry.get("request_id") == eff_req_id:
-                    if entry.get("digest") != req_digest:
-                        raise ValueError(
-                            f"Conflicting replay for request_id '{eff_req_id}': payload differs from the previously committed write."
-                        )
-                    matched_g = next(
-                        (
-                            g
-                            for g in goals
-                            if str(g.get("goal_id") or normalize_key(g.get("name"))).strip() == gid
-                        ),
-                        None,
-                    )
-                    rep_sp, rep_bk, _, _ = _spendable_from_dataset(eval_ds)
-                    rep_ok, rep_errs, replay_allocs = validate_goal_allocations(
-                        goals, rep_sp, balances_known_by_ccy=rep_bk
-                    )
-                    rep_gaps = _underfunded_gaps(replay_allocs, rep_sp, rep_bk)
-                    rep_res: Dict[str, Any] = {
-                        "ok": True,
-                        "changed": False,
-                        "idempotent_replay": True,
-                        "goal": matched_g,
-                        "allocated_totals_by_currency": {k: money_str(v) for k, v in sorted(replay_allocs.items())},
-                        "allocation_valid": rep_ok and len(rep_gaps) == 0,
-                        "underfunded_gaps_by_currency": rep_gaps,
-                        "warnings": rep_errs if not rep_ok else [],
-                        "config_sha256": on_disk_sha,
-                        "config_path": paths.to_relative_posix(cfg_path),
-                    }
-                    rep_dest_id = entry.get("reallocate_to_goal_id")
-                    rep_move_amt = entry.get("reallocated_amount")
-                    if rep_dest_id and rep_move_amt:
-                        rep_res["reallocated_to_goal"] = next(
-                            (
-                                g
-                                for g in goals
-                                if str(g.get("goal_id") or normalize_key(g.get("name"))).strip() == rep_dest_id
-                            ),
-                            None,
-                        )
-                        rep_res["reallocated_amount"] = rep_move_amt
-                    return rep_res
+        if matched_replay_entry is not None:
+            entry = matched_replay_entry
+            matched_g = next(
+                (
+                    g
+                    for g in goals
+                    if str(g.get("goal_id") or normalize_key(g.get("name"))).strip() == gid
+                ),
+                None,
+            )
+            rep_sp, rep_bk, _, _ = _spendable_from_dataset(eval_ds)
+            rep_ok, rep_errs, replay_allocs = validate_goal_allocations(
+                goals, rep_sp, balances_known_by_ccy=rep_bk
+            )
+            rep_gaps = _underfunded_gaps(replay_allocs, rep_sp, rep_bk)
+            rep_res: Dict[str, Any] = {
+                "ok": True,
+                "changed": False,
+                "idempotent_replay": True,
+                "goal": matched_g,
+                "allocated_totals_by_currency": {k: money_str(v) for k, v in sorted(replay_allocs.items())},
+                "allocation_valid": rep_ok and len(rep_gaps) == 0,
+                "underfunded_gaps_by_currency": rep_gaps,
+                "warnings": rep_errs if not rep_ok else [],
+                "config_sha256": on_disk_sha,
+                "config_path": paths.to_relative_posix(cfg_path),
+            }
+            rep_dest_id = entry.get("reallocate_to_goal_id")
+            rep_move_amt = entry.get("reallocated_amount")
+            if rep_dest_id and rep_move_amt:
+                rep_res["reallocated_to_goal"] = next(
+                    (
+                        g
+                        for g in goals
+                        if str(g.get("goal_id") or normalize_key(g.get("name"))).strip() == rep_dest_id
+                    ),
+                    None,
+                )
+                rep_res["reallocated_amount"] = rep_move_amt
+            return rep_res
 
         # Locate existing goal stably by goal_id
         existing_idx: Optional[int] = None
@@ -1756,6 +1773,7 @@ def upsert_savings_goal(
                     "digest": req_digest,
                     "goal_id": gid,
                     "effective_date": eff_date_str,
+                    "prev_config_sha256": on_disk_sha,
                     "reallocate_to_goal_id": eff_realloc_to if realloc_dest_updated is not None else None,
                     "reallocated_amount": money_str(move_amt) if realloc_dest_updated is not None else None,
                 }

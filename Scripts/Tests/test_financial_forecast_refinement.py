@@ -34,6 +34,7 @@ from accounting_core.intelligence.subscriptions import analyze_subscriptions
 from accounting_core.intelligence.travel_analysis import analyze_travel_expenditure
 from accounting_core.models import (
     AccountRecord,
+    DueDateAmendmentRecord,
     ObligationRecord,
     SettlementPaymentRecord,
     TransactionRecord,
@@ -145,6 +146,7 @@ def _ob(
     *,
     counterparty: str = "Friend A",
     due_date: Optional[str] = None,
+    due_date_history: Optional[List[DueDateAmendmentRecord]] = None,
     settlements: Optional[List[SettlementPaymentRecord]] = None,
     forfeited: str = "0.00",
     written_off: str = "0.00",
@@ -161,6 +163,7 @@ def _ob(
         forfeited_amount=Decimal(forfeited),
         written_off_amount=Decimal(written_off),
         due_date=due_date,
+        due_date_history=due_date_history or [],
     )
 
 
@@ -609,13 +612,29 @@ def test_recurring_dedup_leap_year_and_gross_vs_personal_shared_cashflows() -> N
 # ---------------------------------------------------------------------------
 
 def test_debt_settlements_overdue_payables_uncertain_receipts_and_deferred_writeoff() -> None:
+    """Verified origination due dates schedule as overdue/dated on historical as_of=2027-01-31,
+    while legacy undated due dates (empty due_date_history) are NOT asserted overdue historically
+    (Stage 3A reconciliation with Feature 9's evaluate_obligation_state_as_of).
+
+    Historical note: prior to Stage 3A this test omitted `due_date_history` on OB-OVP/OB-OVR/OB-FREC
+    and relied on Feature 8's legacy `ob.due_date` fallback even on historical as_of < dataset.as_of.
+    That fallback leaked post-cutoff agreements into historical cash forecasts. Both verified dated
+    agreements AND legacy undated uncertainty are now asserted explicitly below.
+    """
     bank = _acct("MYR_B", "MYR")
     ob_overdue_pay = _ob(
         "OB-OVP", "loan_payable", "MYR", "100.00", counterparty="Lender", due_date="2027-01-10",
+        due_date_history=[DueDateAmendmentRecord("2027-01-05", "2027-01-10")],
         settlements=[SettlementPaymentRecord("S1", Decimal("40.00"), "2027-01-15", "10:00:00", "Malaysia")],
     )  # 60.00 remaining overdue -> immediate on first forecast day 2027-02-01
-    ob_overdue_rec = _ob("OB-OVR", "receivable_shared", "MYR", "90.00", counterparty="LateFriend", due_date="2027-01-10")
-    ob_future_rec = _ob("OB-FREC", "receivable_shared", "MYR", "200.00", counterparty="FriendB", due_date="2027-02-15")
+    ob_overdue_rec = _ob(
+        "OB-OVR", "receivable_shared", "MYR", "90.00", counterparty="LateFriend", due_date="2027-01-10",
+        due_date_history=[DueDateAmendmentRecord("2027-01-05", "2027-01-10")],
+    )
+    ob_future_rec = _ob(
+        "OB-FREC", "receivable_shared", "MYR", "200.00", counterparty="FriendB", due_date="2027-02-15",
+        due_date_history=[DueDateAmendmentRecord("2027-01-05", "2027-02-15")],
+    )
     ob_undated_pay = _ob("OB-UPAY", "payable_shared", "MYR", "45.00", counterparty="FriendC", due_date=None)
     ob_woff = _ob("OB-WOFF", "loan_receivable", "MYR", "100.00", counterparty="Forgiven", written_off="100.00", status="WRITTEN OFF")
 
@@ -636,6 +655,24 @@ def test_debt_settlements_overdue_payables_uncertain_receipts_and_deferred_write
     assert len(myr["obligations_disclosure"]["overdue_receivables_excluded_from_projection"]) == 1
     assert len(myr["obligations_disclosure"]["undated_payables"]) == 1
     assert len(myr["obligations_disclosure"]["historical_obligation_limitations"]) == 1
+
+    # Legacy record WITHOUT due_date_history MUST NOT assert historical overdue/dated cashflow as of 2027-01-31
+    ob_legacy = _ob("OB-LEG", "loan_payable", "MYR", "60.00", counterparty="LegacyLender", due_date="2027-01-10")
+    ds_leg = _ds(
+        as_of=date(2027, 2, 10),
+        accounts=[bank],
+        entries=[_entry(bank, "T1", date(2027, 1, 5), "income_regular_allowance", "500.00", balance_after="500.00", flow="incoming", obligations=[ob_legacy])],
+        balances={"MYR_B": Decimal("500.00")},
+    )
+    rep_leg_hist = forecast_financial_position(ds_leg, as_of_date=date(2027, 1, 31), horizon_cycles=1, expected_income_override={"MYR": "0.00"})
+    myr_lh = rep_leg_hist["currencies"]["MYR"]
+    assert myr_lh["scenarios"]["expected"]["final_projected_balance"] == "500.00"
+    assert myr_lh["obligations_disclosure"]["overdue_payables_scheduled_immediately"] == []
+    assert myr_lh["obligations_disclosure"]["undated_payables"][0]["due_status"] == "due_date_unverified_historically"
+    assert len(myr_lh["obligations_disclosure"]["historical_obligation_limitations"]) == 1
+    # Current snapshot (as_of=2027-02-10 == ds.as_of_date) preserves valid current handling for legacy records!
+    rep_leg_cur = forecast_financial_position(ds_leg, as_of_date=date(2027, 2, 10), horizon_cycles=1, expected_income_override={"MYR": "0.00"})
+    assert rep_leg_cur["currencies"]["MYR"]["scenarios"]["expected"]["final_projected_balance"] == "440.00"
 
 
 def test_savings_priority_target_cap_cancelled_skip_and_essential_shortfall_guard() -> None:
@@ -1404,17 +1441,26 @@ def test_cycle6_scoped_spending_forecast_and_dict_allowance_cross_feature() -> N
     ff_cyc = full_cyc["features"]["8_financial_forecasting"]
     assert ff_cyc["currencies"]["SAR"]["scenarios"]["expected"]["daily_variable_rate"] == "20.0000"
 
-    # 2. forecast_days_override=90 MUST NOT stretch Feature 8's MYR cycle_days to 90!
+    # 2. forecast_days_override=90 MUST NOT stretch Feature 8's MYR cycle_days to 90,
+    #    and generate_full_intelligence_report avoids passing scoped Feature 2 report (clean parity with standalone)!
     full_ov = generate_full_intelligence_report(ds, forecast_days_override=90)
     ff_ov = full_ov["features"]["8_financial_forecasting"]
     assert ff_ov["currencies"]["MYR"]["cycle_days"] < 40
-    assert any("forecast_days_override" in w for w in ff_ov["warnings"])
+    assert ff_ov["warnings"] == []
+    # Direct caller passing a forecast_days_override-scoped spending_forecast_report is still safely rejected with warning!
+    scoped_sf = forecast_spending(ds, forecast_days_override=90)
+    ff_direct_scoped = forecast_financial_position(ds, spending_forecast_report=scoped_sf)
+    assert ff_direct_scoped["currencies"]["MYR"]["cycle_days"] < 40
+    assert any("forecast_days_override" in w for w in ff_direct_scoped["warnings"])
 
 
 def test_cycle6_historical_cfg_ccys_cancelled_goal_and_cross_currency_obligation_filter() -> None:
     myr_a = _acct("MYR_B", "MYR")
     usd_a = _acct("USD_B", "USD")
-    ob_usd = _ob("OB-USD-1", "loan_payable", "USD", "200.00", counterparty="Friend US", due_date="2027-02-10")
+    ob_usd = _ob(
+        "OB-USD-1", "loan_payable", "USD", "200.00", counterparty="Friend US", due_date="2027-02-10",
+        due_date_history=[DueDateAmendmentRecord("2027-01-10", "2027-02-10")],
+    )
     ds = _ds(
         as_of=date(2027, 4, 30),
         accounts=[myr_a, usd_a],
@@ -1629,6 +1675,7 @@ def test_cycle10_ended_stopped_paid_schedules_and_settled_obligation_commitment_
     bank = _acct("MYR_B", "MYR")
     ob_paid = _ob(
         "OB-PAID-1", "payable_shared", "MYR", "100.00", counterparty="Ali", due_date="2027-02-15",
+        due_date_history=[DueDateAmendmentRecord("2027-01-01", "2027-02-15")],
         settlements=[SettlementPaymentRecord("S-PAY-1", Decimal("100.00"), "2027-01-20", "12:00:00", "Malaysia")],
         status="RESOLVED",
     )

@@ -686,6 +686,14 @@ def _collect_commitments_and_schedules(
     }
 
 
+def _historical_legacy_due_label(ob_state: Any) -> Optional[str]:
+    """Return the pre-cutoff legacy undated due date without leaking post-cutoff amendments/clears."""
+    for dh in ob_state.due_date_history:
+        if dh.effective_date is None and dh.due_date:
+            return dh.due_date
+    return ob_state.recorded_due_date
+
+
 def _scan_currency_state(
     *,
     dataset: IntelligenceDataset,
@@ -749,6 +757,13 @@ def _scan_currency_state(
                 f"Obligation {ob.obligation_id} ({ob.counterparty}, {ccy}) has legacy undated write-off/forfeiture "
                 f"amounts; point-in-time state as of {effective_as_of.isoformat()} reflects dated events only."
             )
+        if ob_state.has_historical_due_date_uncertainty:
+            leg_due = _historical_legacy_due_label(ob_state)
+            ob_limitations.append(
+                f"Obligation {ob.obligation_id} ({ob.counterparty}, {ccy}) has recorded due date "
+                f"{leg_due} without a verified agreement/amendment date; "
+                f"treated as historically undated as of {effective_as_of.isoformat()} (not asserted overdue or due in cycle)."
+            )
         otype = ob.obligation_type
         if otype in HELD_FUNDS_OBLIGATION_TYPES and dt < cycle_start:
             _, pre_rem, pre_st, _ = evaluate_obligation_as_of(
@@ -769,15 +784,31 @@ def _scan_currency_state(
             else:
                 ob_held_dep += rem
         elif otype in PAYABLE_OBLIGATION_TYPES:
-            # Preserve legacy due_date fallback when due_date_history is absent for Feature 5 compatibility;
-            # Feature 9 strictly requires verified agreement dates before asserting historical overdue status.
-            due_d = _parse_iso_opt(ob_state.effective_due_date if ob.due_date_history else ob.due_date)
+            due_d = _parse_iso_opt(ob_state.effective_due_date)
             if due_d is None:
                 ob_undated += rem
-                undated_items.append({"obligation_id": ob.obligation_id, "obligation_type": otype, "counterparty": ob.counterparty, "remaining_amount": money_str(rem), "due_date": None, "due_status": "due_date_unknown"})
+                undated_items.append(
+                    {
+                        "obligation_id": ob.obligation_id,
+                        "obligation_type": otype,
+                        "counterparty": ob.counterparty,
+                        "remaining_amount": money_str(rem),
+                        "due_date": None,
+                        "due_status": ob_state.due_status,
+                    }
+                )
             elif due_d <= cycle_end:
                 ob_due_unpaid += rem
-                due_items.append({"obligation_id": ob.obligation_id, "obligation_type": otype, "counterparty": ob.counterparty, "remaining_amount": money_str(rem), "due_date": due_d.isoformat(), "due_status": "overdue" if due_d < effective_as_of else ("due_today" if due_d == effective_as_of else "due_in_cycle")})
+                due_items.append(
+                    {
+                        "obligation_id": ob.obligation_id,
+                        "obligation_type": otype,
+                        "counterparty": ob.counterparty,
+                        "remaining_amount": money_str(rem),
+                        "due_date": due_d.isoformat(),
+                        "due_status": "overdue" if due_d < effective_as_of else ("due_today" if due_d == effective_as_of else "due_in_cycle"),
+                    }
+                )
             else:
                 ob_future += rem
         elif otype in RECEIVABLE_OBLIGATION_TYPES:
@@ -1593,11 +1624,18 @@ def recommend_budgets(
     def _get_infl(cutoff: date, *, target_ccy: Optional[str] = None, target_ctry: Optional[str] = None, has_ctry_spend: bool = False) -> Dict[str, Any]:
         cached = infl_cache.get(cutoff)
         if cached is not None and cutoff in supplied_infl_dates and has_ctry_spend and target_ccy and target_ctry:
+            rep_filters = cached.get("filters") if isinstance(cached.get("filters"), dict) else {}
+            f_ccy = str(rep_filters.get("currency") or "").strip().upper() or None
+            f_ctry = str(rep_filters.get("country") or "").strip().lower() or None
+            filter_excludes_target = (f_ccy is not None and f_ccy != target_ccy) or (
+                f_ctry is not None and f_ctry != target_ctry.lower()
+            )
             mkts = cached.get("markets") or {}
-            if mkts and not any(
+            has_target_mkt = any(
                 str(m.get("currency") or "").upper() == target_ccy and str(m.get("country") or "").strip().lower() == target_ctry.lower()
                 for m in mkts.values()
-            ):
+            )
+            if not has_target_mkt and (filter_excludes_target or (not rep_filters and bool(mkts))):
                 warnings.append(f"Caller-supplied inflation_report omitted market {target_ctry} ({target_ccy}); recomputing strictly for scope.")
                 cached = None
         if cached is None:
@@ -1923,14 +1961,27 @@ def _scan_forecast_history(
                         f"Obligation {ob.obligation_id} ({ob.counterparty}, {ob_ccy}) has legacy undated write-off/forfeiture "
                         f"amounts; point-in-time state as of {effective_as_of.isoformat()} reflects dated events only."
                     )
+                if ob_state.has_historical_due_date_uncertainty:
+                    leg_due = _historical_legacy_due_label(ob_state)
+                    oslot["ob_limitations"].append(
+                        f"Obligation {ob.obligation_id} ({ob.counterparty}, {ob_ccy}) has recorded due date "
+                        f"{leg_due} without a verified agreement/amendment date; "
+                        f"treated as historically undated as of {effective_as_of.isoformat()} (not asserted overdue or scheduled)."
+                    )
                 if st in CLOSED_OBLIGATION_STATUSES or rem <= D_ZERO:
                     oslot["closed_ob_ids"].add(ob.obligation_id)
                     continue
                 oslot["open_ob_ids"].add(ob.obligation_id)
-                # Preserve legacy due_date fallback when due_date_history is absent for Feature 8 compatibility;
-                # Feature 9 strictly requires verified agreement dates before asserting historical overdue status.
-                due_d = _parse_iso_opt(ob_state.effective_due_date if ob.due_date_history else ob.due_date)
-                ob_rec = {"obligation_id": ob.obligation_id, "obligation_type": ob.obligation_type, "counterparty": ob.counterparty, "remaining_amount": rem, "due_date": due_d, "status": st}
+                due_d = _parse_iso_opt(ob_state.effective_due_date)
+                ob_rec = {
+                    "obligation_id": ob.obligation_id,
+                    "obligation_type": ob.obligation_type,
+                    "counterparty": ob.counterparty,
+                    "remaining_amount": rem,
+                    "due_date": due_d,
+                    "due_status": ob_state.due_status,
+                    "status": st,
+                }
                 if ob.obligation_type in HELD_FUNDS_OBLIGATION_TYPES:
                     oslot["held_advances" if ob.obligation_type == "advance_held" else "received_deposits"] += rem
                 elif ob.obligation_type in PAYABLE_OBLIGATION_TYPES:
@@ -3639,10 +3690,10 @@ def forecast_financial_position(
             },
             "obligations_disclosure": {
                 "held_funds_excluded_from_future_outflows": money_str(held_tot),
-                "overdue_payables_scheduled_immediately": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "due_date": o["due_date"].isoformat(), "remaining_amount": money_str(o["remaining_amount"])} for o in hist["overdue_payables"]],
-                "overdue_receivables_excluded_from_projection": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "due_date": o["due_date"].isoformat(), "remaining_amount": money_str(o["remaining_amount"])} for o in hist["overdue_receivables"]],
-                "undated_payables": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "remaining_amount": money_str(o["remaining_amount"])} for o in hist["undated_payables"]],
-                "undated_receivables": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "remaining_amount": money_str(o["remaining_amount"])} for o in hist["undated_receivables"]],
+                "overdue_payables_scheduled_immediately": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "due_date": o["due_date"].isoformat(), "due_status": o["due_status"], "remaining_amount": money_str(o["remaining_amount"])} for o in hist["overdue_payables"]],
+                "overdue_receivables_excluded_from_projection": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "due_date": o["due_date"].isoformat(), "due_status": o["due_status"], "remaining_amount": money_str(o["remaining_amount"])} for o in hist["overdue_receivables"]],
+                "undated_payables": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "due_status": o["due_status"], "remaining_amount": money_str(o["remaining_amount"])} for o in hist["undated_payables"]],
+                "undated_receivables": [{"obligation_id": o["obligation_id"], "counterparty": o["counterparty"], "due_status": o["due_status"], "remaining_amount": money_str(o["remaining_amount"])} for o in hist["undated_receivables"]],
                 "unscheduled_shared_reimbursements": ev_bundle["unscheduled_reimbursements"],
                 "historical_obligation_limitations": hist["ob_limitations"],
             },

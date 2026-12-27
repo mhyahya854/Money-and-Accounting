@@ -65,6 +65,7 @@ from .numbering import (
 )
 from .paths import (
     ProjectPaths,
+    _fsync_directory,
     atomic_copy_file,
     atomic_write_json,
     discover_account_workbooks,
@@ -267,13 +268,18 @@ class TemporaryRollbackSession:
         )
 
     def cleanup(self) -> None:
-        """Delete temporary rollback copies & checkpoint ONLY after verified completion."""
-        if self.session_dir.exists():
-            shutil.rmtree(self.session_dir, ignore_errors=True)
+        """Delete checkpoint FIRST, then temporary rollback copies, ONLY after verified completion.
+
+        Unlinking the checkpoint before removing backup snapshots guarantees that an interruption
+        or unlink failure never leaves an active pending checkpoint whose backups were already deleted.
+        """
         try:
             self.checkpoint_path.unlink(missing_ok=True)
+            _fsync_directory(self.checkpoint_path.parent)
         except OSError:
-            pass
+            return
+        if self.session_dir.exists():
+            shutil.rmtree(self.session_dir, ignore_errors=True)
 
 
 def _resolve_checkpoint_path(paths: ProjectPaths, entry_rel_or_abs: str) -> Path:
@@ -310,12 +316,15 @@ def _has_any_deleted_raw_evidence(paths: ProjectPaths, data: Dict[str, Any]) -> 
 def _cleanup_checkpoint_dir_and_file(
     paths: ProjectPaths, cp_data: Dict[str, Any], cp_file: Path
 ) -> None:
+    """Unlink checkpoint BEFORE deleting its backup snapshot directory so any unlink error
+    leaves snapshots intact for retry recovery."""
+    cp_file.unlink(missing_ok=True)
+    _fsync_directory(cp_file.parent)
     session_dir_key = cp_data.get("session_dir_rel") or cp_data.get("session_dir")
     if session_dir_key:
         sdir = _resolve_checkpoint_path(paths, session_dir_key)
         if sdir.exists():
             shutil.rmtree(sdir, ignore_errors=True)
-    cp_file.unlink(missing_ok=True)
 
 
 def _verify_post_rollback_state(
@@ -1876,8 +1885,17 @@ def _recover_bank_statement_checkpoint(
 
             st_chk = verify_finalized_bank_statements(paths, registry)
             if st_chk["ok"]:
-                _cleanup_checkpoint_dir_and_file(paths, cp, cp_file)
-                act_res = {"ok": True, "action": "forward_recovery_bank_statement_verified"}
+                try:
+                    _cleanup_checkpoint_dir_and_file(paths, cp, cp_file)
+                except OSError as exc:
+                    halted = True
+                    act_res = {
+                        "ok": False,
+                        "errors": [f"Bank statement verified, but failed removing checkpoint {cp_file.name}: {exc}"],
+                        "recovery_files_retained": True,
+                    }
+                else:
+                    act_res = {"ok": True, "action": "forward_recovery_bank_statement_verified"}
             else:
                 halted = True
                 act_res = {"ok": False, "errors": st_chk["errors"], "recovery_files_retained": True}
@@ -2030,13 +2048,24 @@ def _recover_transaction_checkpoint(
                 if approval_id and tx_check["ok"]:
                     mark_approval_consumed(paths, approval_id, committed_tx_id=tx_id)
                 if tx_check["ok"]:
-                    _cleanup_checkpoint_dir_and_file(paths, cp, cp_file)
-                    action_result = {
-                        "ok": True,
-                        "action": "forward_recovery_completed_preserving_finalized_evidence",
-                        "tx_verified": True,
-                        "approval_replay_blocked": bool(approval_id),
-                    }
+                    try:
+                        _cleanup_checkpoint_dir_and_file(paths, cp, cp_file)
+                    except OSError as exc:
+                        halted = True
+                        action_result = {
+                            "ok": False,
+                            "action": "halted_checkpoint_cleanup_failed",
+                            "tx_verified": True,
+                            "recovery_files_retained": True,
+                            "errors": [f"Verified forward recovery, but failed removing checkpoint {cp_file.name}: {exc}"],
+                        }
+                    else:
+                        action_result = {
+                            "ok": True,
+                            "action": "forward_recovery_completed_preserving_finalized_evidence",
+                            "tx_verified": True,
+                            "approval_replay_blocked": bool(approval_id),
+                        }
                 else:
                     halted = True
                     recommended_action = (
@@ -2061,12 +2090,23 @@ def _recover_transaction_checkpoint(
             if allow_forward_recovery and auto_rollback_incomplete:
                 if approval_id:
                     mark_approval_consumed(paths, approval_id, committed_tx_id=tx_id)
-                _cleanup_checkpoint_dir_and_file(paths, cp, cp_file)
-                action_result = {
-                    "ok": True,
-                    "action": "forward_recovery_consumed_approval_and_cleaned_temp",
-                    "tx_verified": True,
-                }
+                try:
+                    _cleanup_checkpoint_dir_and_file(paths, cp, cp_file)
+                except OSError as exc:
+                    halted = True
+                    action_result = {
+                        "ok": False,
+                        "action": "halted_checkpoint_cleanup_failed",
+                        "tx_verified": True,
+                        "recovery_files_retained": True,
+                        "errors": [f"Verified forward recovery, but failed removing checkpoint {cp_file.name}: {exc}"],
+                    }
+                else:
+                    action_result = {
+                        "ok": True,
+                        "action": "forward_recovery_consumed_approval_and_cleaned_temp",
+                        "tx_verified": True,
+                    }
         else:
             recommended_action = (
                 f"Transaction '{tx_id}' reached '{stage}' but failed verification: "

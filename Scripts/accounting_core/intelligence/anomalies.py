@@ -60,8 +60,7 @@ _ROLLING_WINDOW = 512
 _FEE_WINDOW = 256
 _PRODUCT_WINDOW = 256
 _MERCHANT_WINDOW = 128
-_MAX_MERCHANT_WINDOWS = 4096  # shortcut: cap active repeat-merchant windows per (ccy, country) at 4096 LRU entries, raise if single-person repeat merchants exceed 4k
-_MAX_EXACT_EVIDENCE = 200_000  # shortcut: cap exact-evidence lookup maps at 200k entries, revisit if single run exceeds 200k unique bank/receipt refs
+_MAX_MERCHANT_WINDOWS = 4096  # shortcut: cap active repeat-merchant windows per (ccy, country) at 4096 LRU entries (evictions and returning merchants disclosed in detection_coverage & limitations), raise if single-person repeat merchants exceed 4k
 _CACHE_LIMIT = 4096
 
 _DISCLAIMER = (
@@ -1046,7 +1045,9 @@ def _check_comparable_product_prices(
 
 def _check_duplicate_transaction(
     *,
+    entry_idx: int,
     e: TxEntry,
+    entries: Sequence[TxEntry],
     ccy: str,
     ctry_lo: str,
     dt_full: datetime,
@@ -1057,9 +1058,9 @@ def _check_duplicate_transaction(
     dup_evict_delta: timedelta,
     recent_charges: Dict[Tuple[str, Decimal, str], Deque[_DupCandidate]],
     dup_expiry_q: Deque[Tuple[datetime, Tuple[str, Decimal, str]]],
-    seen_bank_refs: Dict[Tuple[str, str, str], Tuple[str, date]],
-    seen_receipt_nums: Dict[Tuple[str, str, Decimal, str], Tuple[str, date]],
-    seen_ev_hashes: Dict[str, Tuple[str, date]],
+    seen_bank_refs: Dict[str, int],
+    seen_receipt_nums: Dict[str, int],
+    seen_ev_hashes: Dict[str, int],
     entry_by_tx_id: Dict[str, TxEntry],
     refunded_tx_ids: set[str],
     sub_dup_pairs: set[Tuple[str, str]],
@@ -1094,44 +1095,47 @@ def _check_duplicate_transaction(
         ptx = pe.tx
         return tid in ptx.related_transaction_ids or bool(cur_rel and ptx.related_transaction_ids and (cur_rel & set(ptx.related_transaction_ids)))
 
-    # 1. Exact evidence duplication (bank_reference, receipt_number, or identical evidence SHA-256)
-    exact_hit: Optional[Tuple[str, str, str]] = None
+    # 1. Exact evidence duplication (unbounded flat str -> entry_idx maps; zero silent capacity misses)
+    exact_hit: Optional[Tuple[str, int, str]] = None
     if bref:
-        bkey = (tx.account_id, ccy, bref)
-        pb = seen_bank_refs.get(bkey)
-        if pb is not None and not _is_linked(pb[0]):
-            exact_hit = ("bank_reference", pb[0], tx.bank_reference or bref)
-        elif pb is None and len(seen_bank_refs) < _MAX_EXACT_EVIDENCE:
-            seen_bank_refs[bkey] = (tid, tx.local_date)
+        bkey = f"{tx.account_id}\x00{ccy}\x00{bref}"
+        pb_idx = seen_bank_refs.get(bkey)
+        if pb_idx is not None:
+            if not _is_linked(entries[pb_idx].tx.transaction_id):
+                exact_hit = ("bank_reference", pb_idx, tx.bank_reference or bref)
+        else:
+            seen_bank_refs[bkey] = entry_idx
     if exact_hit is None and rnum and sig_label:
-        rkey = (ccy, sig_label, gross_amt, rnum)
-        pr = seen_receipt_nums.get(rkey)
-        if pr is not None and not _is_linked(pr[0]):
-            exact_hit = ("receipt_number", pr[0], tx.receipt_number or rnum)
-        elif pr is None and len(seen_receipt_nums) < _MAX_EXACT_EVIDENCE:
-            seen_receipt_nums[rkey] = (tid, tx.local_date)
+        rkey = f"{ccy}\x00{sig_label}\x00{gross_amt}\x00{rnum}"
+        pr_idx = seen_receipt_nums.get(rkey)
+        if pr_idx is not None:
+            if not _is_linked(entries[pr_idx].tx.transaction_id):
+                exact_hit = ("receipt_number", pr_idx, tx.receipt_number or rnum)
+        else:
+            seen_receipt_nums[rkey] = entry_idx
     if exact_hit is None and ev_hashes:
         for eh in ev_hashes:
-            ph = seen_ev_hashes.get(eh)
-            if ph is not None and not _is_linked(ph[0]):
-                exact_hit = ("evidence_sha256", ph[0], eh[:16])
+            ph_idx = seen_ev_hashes.get(eh)
+            if ph_idx is not None and not _is_linked(entries[ph_idx].tx.transaction_id):
+                exact_hit = ("evidence_sha256", ph_idx, eh[:16])
                 break
         for eh in ev_hashes:
-            if eh not in seen_ev_hashes and len(seen_ev_hashes) < _MAX_EXACT_EVIDENCE:
-                seen_ev_hashes[eh] = (tid, tx.local_date)
+            if eh not in seen_ev_hashes:
+                seen_ev_hashes[eh] = entry_idx
 
     if exact_hit is not None:
-        m_type, ptid, m_val = exact_hit
+        m_type, pidx, m_val = exact_hit
+        pe = entries[pidx]
+        ptid = pe.tx.transaction_id
         slot, _ = collector.accept(rule="exact_duplicate_evidence", severity="high", tx_id=tid, local_date_str=tx.local_date.isoformat(), extra_key=f"{m_type}:{ptid}")
         if slot is not None:
             aid, rev, sk = slot
-            pe = entry_by_tx_id.get(ptid)
             collector.store(sk, _build_alert(
                 aid=aid, rev=rev, rule="exact_duplicate_evidence", severity="high", entry=e,
                 tx_id=tid, ccy=ccy, amount=gross_amt, local_date_str=tx.local_date.isoformat(),
                 explanation=f"Exact duplicate evidence ({m_type} '{m_val}') shared between Transaction {tid} and Transaction {ptid} ({money_str(gross_amt)} {ccy}). Owner review required; never auto-deleted.",
                 metrics={"evidence_match_type": m_type, "matched_value": m_val, "prior_transaction_id": ptid},
-                supporting_refs=[pe.source_ref()] if pe else [],
+                supporting_refs=[pe.source_ref()],
                 extra_fields={"is_confirmed_duplicate": False, "duplicate_kind": "exact_evidence_duplication"},
             ))
 
@@ -1479,9 +1483,9 @@ def detect_anomalies(
     sub_tx_ids = {str(tid) for cd in (subs_data.get("currencies") or {}).values() for sr in cd.get("subscriptions") or () for tid in sr.get("transaction_ids") or ()}
 
     entry_by_tx_id: Dict[str, TxEntry] = {}
-    spending_entries: List[Tuple[TxEntry, Decimal, Decimal]] = []
+    spending_entries: List[Tuple[int, TxEntry, Decimal, Decimal]] = []
     refunded_tx_ids: set[str] = set()
-    for e in entries:
+    for entry_idx, e in enumerate(entries):
         tid = e.tx.transaction_id
         entry_by_tx_id[tid] = e
         if point_in_time and tid in refunds_map:
@@ -1496,7 +1500,7 @@ def detect_anomalies(
         if eff.refunded_amount > D_ZERO and eff.refunded_amount >= _q2_fast(e.tx.verified_total):
             refunded_tx_ids.add(tid)
         if eff.movement_class == "spending" and eff.personal_net_spend > D_ZERO:
-            spending_entries.append((e, eff.personal_net_spend, eff.refunded_amount))
+            spending_entries.append((entry_idx, e, eff.personal_net_spend, eff.refunded_amount))
 
     sub_dup_pairs: set[Tuple[str, str]] = set()
     _evaluate_subscription_anomalies(
@@ -1511,7 +1515,7 @@ def detect_anomalies(
     basket_cnt_wins: Dict[Tuple[str, str, str], _RollingSortedWindow] = {}
     basket_pi_wins: Dict[Tuple[str, str, str], _RollingSortedWindow] = {}
     merchant_wins: Dict[Tuple[str, str], OrderedDict[Tuple[str, str, str], _RollingSortedWindow]] = defaultdict(OrderedDict)
-    merchant_first_obs: Dict[Tuple[str, str, str, str, str], Tuple[Decimal, date]] = {}
+    merchant_first_obs: OrderedDict[Tuple[str, str, str, str, str], Tuple[Decimal, date]] = OrderedDict()
     product_states: Dict[Tuple[str, str, str, str, str, str], _ProductPriceState] = {}
     fee_windows: Dict[Tuple[str, str, str], _RollingSortedWindow] = {}
 
@@ -1528,9 +1532,17 @@ def detect_anomalies(
     dup_expiry_q: Deque[Tuple[datetime, Tuple[str, Decimal, str]]] = deque()
     dup_window_seconds = duplicate_window_hours * 3600
     dup_evict_delta = timedelta(hours=duplicate_window_hours + 26)
-    seen_bank_refs: Dict[Tuple[str, str, str], Tuple[str, date]] = {}
-    seen_receipt_nums: Dict[Tuple[str, str, Decimal, str], Tuple[str, date]] = {}
-    seen_ev_hashes: Dict[str, Tuple[str, date]] = {}
+    seen_bank_refs: Dict[str, int] = {}
+    seen_receipt_nums: Dict[str, int] = {}
+    seen_ev_hashes: Dict[str, int] = {}
+
+    merchant_window_evictions = 0
+    first_obs_evictions = 0
+    peak_merchant_windows_in_scope = 0
+    scopes_at_merchant_cap: set[Tuple[str, str]] = set()
+    evicted_merchant_keys: Dict[Tuple[str, str], set[Tuple[str, str, str]]] = defaultdict(set)
+    evicted_merchant_return_txs = 0
+    evicted_merchants_returned_set: set[Tuple[str, str, str, str, str]] = set()
 
     cycle_cat_totals: Dict[Tuple[str, str], Dict[str, Decimal]] = defaultdict(lambda: defaultdict(lambda: D_ZERO))
     cycle_cat_first_date: Dict[Tuple[str, str], date] = {}
@@ -1553,6 +1565,7 @@ def detect_anomalies(
         return win
 
     def _get_mwin(scope: Tuple[str, str], msub: Tuple[str, str, str], *, create: bool) -> Optional[_RollingSortedWindow]:
+        nonlocal merchant_window_evictions, peak_merchant_windows_in_scope
         lru = merchant_wins[scope]
         win = lru.get(msub)
         if win is not None:
@@ -1563,33 +1576,39 @@ def detect_anomalies(
         win = _RollingSortedWindow(_MERCHANT_WINDOW)
         lru[msub] = win
         if len(lru) > _MAX_MERCHANT_WINDOWS:
-            lru.popitem(last=False)
+            evicted_msub, _ = lru.popitem(last=False)
+            merchant_window_evictions += 1
+            scopes_at_merchant_cap.add(scope)
+            evicted_merchant_keys[scope].add(evicted_msub)
+        if len(lru) > peak_merchant_windows_in_scope:
+            peak_merchant_windows_in_scope = len(lru)
         return win
 
     # Exact duplicate bank reference check across non-spending outgoing transfers (never comparing paired same-ID legs)
-    for e in entries:
+    for entry_idx, e in enumerate(entries):
         tx = e.tx
         if tx.transaction_type in TRANSFER_TRANSACTION_TYPES and tx.flow_direction == "outgoing" and tx.bank_reference:
             bref = tx.bank_reference.strip().lower()
-            bkey = (tx.account_id, tx.currency.upper(), bref)
-            pb = seen_bank_refs.get(bkey)
-            if pb is not None and pb[0] != tx.transaction_id and pb[0] not in tx.related_transaction_ids:
-                pe = entry_by_tx_id.get(pb[0])
-                if pe is None or tx.transaction_id not in pe.tx.related_transaction_ids:
-                    slot, _ = collector.accept(rule="exact_duplicate_evidence", severity="high", tx_id=tx.transaction_id, local_date_str=tx.local_date.isoformat(), extra_key=f"bank_ref:{pb[0]}")
+            bkey = f"{tx.account_id}\x00{tx.currency.upper()}\x00{bref}"
+            pb_idx = seen_bank_refs.get(bkey)
+            if pb_idx is not None:
+                pe = entries[pb_idx]
+                ptid = pe.tx.transaction_id
+                if ptid != tx.transaction_id and ptid not in tx.related_transaction_ids and tx.transaction_id not in pe.tx.related_transaction_ids:
+                    slot, _ = collector.accept(rule="exact_duplicate_evidence", severity="high", tx_id=tx.transaction_id, local_date_str=tx.local_date.isoformat(), extra_key=f"bank_ref:{ptid}")
                     if slot is not None:
                         aid, rev, sk = slot
                         collector.store(sk, _build_alert(
                             aid=aid, rev=rev, rule="exact_duplicate_evidence", severity="high", entry=e,
                             tx_id=tx.transaction_id, ccy=tx.currency.upper(), amount=_q2_fast(tx.verified_total),
                             local_date_str=tx.local_date.isoformat(),
-                            explanation=f"Transfer Transaction {tx.transaction_id} shares identical bank reference '{tx.bank_reference}' with distinct Transaction {pb[0]} ({pb[1].isoformat()}).",
-                            metrics={"evidence_match_type": "bank_reference", "prior_transaction_id": pb[0], "bank_reference": tx.bank_reference},
-                            supporting_refs=[pe.source_ref()] if pe else [],
+                            explanation=f"Transfer Transaction {tx.transaction_id} shares identical bank reference '{tx.bank_reference}' with distinct Transaction {ptid} ({pe.tx.local_date.isoformat()}).",
+                            metrics={"evidence_match_type": "bank_reference", "prior_transaction_id": ptid, "bank_reference": tx.bank_reference},
+                            supporting_refs=[pe.source_ref()],
                             extra_fields={"is_confirmed_duplicate": False, "duplicate_kind": "exact_evidence_duplication"},
                         ))
-            elif pb is None and len(seen_bank_refs) < _MAX_EXACT_EVIDENCE:
-                seen_bank_refs[bkey] = (tx.transaction_id, tx.local_date)
+            else:
+                seen_bank_refs[bkey] = entry_idx
 
     # Single chronological pass over canonical spending entries
     has_travel_periods = bool(travel_periods)
@@ -1597,7 +1616,7 @@ def detect_anomalies(
     for pc, ps, pe, cd in travel_periods:
         travel_periods_by_ctry[pc].append((ps, pe, cd))
     in_stay_cache: Dict[Tuple[str, date], bool] = {}
-    for e, net_amt, refunded_amt in spending_entries:
+    for entry_idx, e, net_amt, refunded_amt in spending_entries:
         tx = e.tx
         tid = tx.transaction_id
         ccy = (tx.currency or "").strip().upper()
@@ -1663,12 +1682,22 @@ def detect_anomalies(
 
         if m_win is not None and len(m_win) >= 3:
             chosen_win, chosen_scope = m_win, "currency+country+merchant+category+subcategory"
-        elif len(sub_win) >= 3:
-            chosen_win, chosen_scope = sub_win, "currency+country+category+subcategory"
-        elif cat_win is not None and len(cat_win) >= 3:
-            chosen_win, chosen_scope = cat_win, "currency+country+category"
+            if evicted_merchant_keys:
+                ev_set = evicted_merchant_keys.get(m_scope)
+                if ev_set and m_sub is not None:
+                    ev_set.discard(m_sub)
         else:
-            chosen_win, chosen_scope = None, ""
+            if m_sub is not None and evicted_merchant_keys and cat != "Financial Charges" and tid not in sub_tx_ids:
+                ev_set = evicted_merchant_keys.get(m_scope)
+                if ev_set and m_sub in ev_set:
+                    evicted_merchant_return_txs += 1
+                    evicted_merchants_returned_set.add((ccy, ctry_lo, m_sub[0], m_sub[1], m_sub[2]))
+            if len(sub_win) >= 3:
+                chosen_win, chosen_scope = sub_win, "currency+country+category+subcategory"
+            elif cat_win is not None and len(cat_win) >= 3:
+                chosen_win, chosen_scope = cat_win, "currency+country+category"
+            else:
+                chosen_win, chosen_scope = None, ""
 
         non_shared_cnt = max(1, sum(1 for it in tx.items if (it.category or "").strip() != "Shared Payments")) if len(tx.items) > 1 else 1
         basket_key = (ccy, ctry_lo, cat)
@@ -1779,8 +1808,11 @@ def detect_anomalies(
                         assert mw is not None
                         mw.add(fv, fd)
                         mw.add(net_amt, tx.local_date)
-                    elif len(merchant_first_obs) < _MAX_MERCHANT_WINDOWS * 4:
+                    else:
                         merchant_first_obs[mfk] = (net_amt, tx.local_date)
+                        if len(merchant_first_obs) > _MAX_MERCHANT_WINDOWS * 4:
+                            merchant_first_obs.popitem(last=False)
+                            first_obs_evictions += 1
                 if cat == "Basic Needs":
                     if cnt_win is None:
                         cnt_win = _RollingSortedWindow(256)
@@ -1795,7 +1827,7 @@ def detect_anomalies(
         if gross_amt > D_ZERO and tx.flow_direction == "outgoing":
             sig_label = m_key or _norm_cached(tx.items[0].description if tx.items else tx.title, norm_cache)
             unverified_tz += _check_duplicate_transaction(
-                e=e, ccy=ccy, ctry_lo=ctry_lo, dt_full=dt_full, gross_amt=gross_amt, sig_label=sig_label,
+                entry_idx=entry_idx, e=e, entries=entries, ccy=ccy, ctry_lo=ctry_lo, dt_full=dt_full, gross_amt=gross_amt, sig_label=sig_label,
                 dup_window_hours=duplicate_window_hours, dup_window_seconds=dup_window_seconds, dup_evict_delta=dup_evict_delta,
                 recent_charges=recent_charges, dup_expiry_q=dup_expiry_q,
                 seen_bank_refs=seen_bank_refs, seen_receipt_nums=seen_receipt_nums, seen_ev_hashes=seen_ev_hashes,
@@ -1885,6 +1917,20 @@ def detect_anomalies(
         limitations.append(f"{missing_orig_ccy} foreign-currency record(s) lacked verified original merchant amounts; amounts were kept unrecorded rather than fabricated from account deductions.")
     if unverified_tz:
         limitations.append(f"Skipped {unverified_tz} cross-country statistical duplicate comparison(s) lacking verified timezone/UTC offsets (naive local clocks across countries are not directly comparable).")
+    if merchant_window_evictions:
+        limitations.append(
+            f"Per-merchant rolling baseline heuristic reached its bounded LRU capacity "
+            f"({_MAX_MERCHANT_WINDOWS:,} active repeat merchants per currency+country scope) across "
+            f"{len(scopes_at_merchant_cap)} scope(s), evicting {merchant_window_evictions:,} merchant window(s) "
+            f"({evicted_merchant_return_txs:,} subsequent transaction(s) from {len(evicted_merchants_returned_set):,} "
+            f"previously evicted merchant(s) fell back to subcategory/category peer windows)."
+        )
+    if first_obs_evictions:
+        limitations.append(
+            f"Bounded single-visit merchant tracking cache ({_MAX_MERCHANT_WINDOWS * 4:,} entries) "
+            f"evicted {first_obs_evictions:,} oldest single-visit merchant observation(s); "
+            f"revisiting an evicted single-visit merchant requires at least 4 visits instead of 3 to establish a merchant-specific baseline."
+        )
 
     returned = collector.finalize()
     total = collector.total_alerts
@@ -1917,6 +1963,38 @@ def detect_anomalies(
             "preserved_reviews_outside_current_alerts": max(0, valid_reviews_total - len(collector.matched_review_ints)),
             "insufficient_history_skipped": insufficient_history,
             "context_suppressions": {"planned_or_regime_change": suppressed_planned, "multi_item_grocery_quantity": suppressed_grocery_qty},
+            "detection_coverage": {
+                "exact_evidence_detection": {
+                    "bounded": False,
+                    "unique_bank_references_tracked": len(seen_bank_refs),
+                    "unique_receipt_numbers_tracked": len(seen_receipt_nums),
+                    "unique_evidence_hashes_tracked": len(seen_ev_hashes),
+                    "capacity_evictions": 0,
+                },
+                "merchant_window_heuristic": {
+                    "bounded": True,
+                    "max_active_windows_per_scope": _MAX_MERCHANT_WINDOWS,
+                    "max_first_observation_entries": _MAX_MERCHANT_WINDOWS * 4,
+                    "active_windows_total": sum(len(v) for v in merchant_wins.values()),
+                    "peak_active_windows_in_single_scope": peak_merchant_windows_in_scope,
+                    "scopes_reaching_capacity": sorted(f"{sc_ccy}/{sc_ctry}" for sc_ccy, sc_ctry in scopes_at_merchant_cap),
+                    "evicted_merchant_windows": merchant_window_evictions,
+                    "evicted_merchant_returns": evicted_merchant_return_txs,
+                    "evicted_merchants_returned_unique": len(evicted_merchants_returned_set),
+                    "first_observation_evictions": first_obs_evictions,
+                    "fallback_behavior": (
+                        "Evicted repeat-merchant windows fall back to currency+country+category+subcategory "
+                        "(or category) rolling peer windows until 3 new observations rebuild a merchant baseline."
+                    ),
+                },
+                "report_display_cap": {
+                    "max_alerts": max_alerts,
+                    "total_alerts_detected": total,
+                    "alerts_returned": len(returned),
+                    "alerts_truncated": len(returned) < total,
+                    "summary_counts_complete": True,
+                },
+            },
         },
         "alerts": returned,
     }

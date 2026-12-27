@@ -1244,6 +1244,18 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
     assert not semantic_errors_all, f"Semantic errors: {semantic_errors_all[:5]}"
     assert len(unique_tx_ids) == gen_total_txs, f"Unique ID mismatch: {len(unique_tx_ids)} != {gen_total_txs}"
     assert len(entries) == gen_total_legs, f"Legs mismatch: {len(entries)} != {gen_total_legs}"
+    parsed_id_nums = sorted(int(tid) for tid in unique_tx_ids)
+    id_gaps = 0
+    if parsed_id_nums:
+        if parsed_id_nums[0] != 1:
+            id_gaps += parsed_id_nums[0] - 1
+        for prev_n, cur_n in zip(parsed_id_nums, parsed_id_nums[1:]):
+            if cur_n != prev_n + 1:
+                id_gaps += cur_n - prev_n - 1
+        if parsed_id_nums[-1] != gen_total_txs:
+            id_gaps += abs(gen_total_txs - parsed_id_nums[-1])
+    assert id_gaps == 0, f"Detected {id_gaps} canonical transaction ID gap(s)!"
+    del parsed_id_nums
 
     balance_reconciled: Dict[str, str] = {}
     for aid, expected_bal in gen_closing.items():
@@ -1439,13 +1451,40 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
         "ocr_and_recovery": ocr_rec_metrics,
         "reconciliation": {
             "all_11_account_closing_balances_exact": True,
+            "closing_balances_by_account": balance_reconciled,
             "unique_tx_ids_exact": True,
+            "id_gaps": 0,
+            "duplicate_tx_ids": 0,
             "formula_errors": 0,
             "semantic_errors": 0,
             "tx_type_counts": gen_gt["tx_type_counts"],
             "spending_reconciliation_by_currency": recon_checks,
+            "exhaustive_vs_representative_scope": {
+                "exhaustive_checks": [
+                    f"Synthetic generation & independent Decimal ground truth across all {gen_total_txs:,} distinct transactions ({gen_total_legs:,} ledger legs, {args.years} years, 11 accounts, 3 currencies)",
+                    f"Canonical Excel workbook generation across all {wb_write_count} account-year workbooks",
+                    f"Reservation archiving across all {res_metrics['archived_year_files']} archive workbooks + active registry ({res_metrics['total_verified_reservations']:,} rows)",
+                    f"Canonical Excel full readback & deterministic Decimal formula evaluation across all {len(read_tasks)} account-year workbooks ({total_formulas_eval:,} formulas)",
+                    "Contiguous canonical transaction ID verification (1..N, zero gaps, zero duplicates) and 11/11 account closing balance reconciliation",
+                    "All 10 financial intelligence features + cent-exact spending reconciliation across 100% of canonical transactions",
+                ],
+                "representative_or_sampled_checks": [
+                    f"Deep block-formula semantic audit on 3 representative years ({sorted({2027, 2027 + args.years // 2, 2027 + args.years - 1})})",
+                    f"Master workbook rebuild & reconciliation on {args.sync_master_mode} years ({sync_years}) with global duplicate-ID scan across all {args.years} years",
+                    "Reservation historical lookup latency sampled on 3 IDs (first, middle, last)",
+                    "Offline PP-OCR on 3 synthetic receipts, LibreOffice Calc recalculation on 1 representative workbook (A002 latest year), derived-cache SHA-256 on 25 sampled workbooks, and mid-write atomic rollback recovery on 1 representative workbook" if args.run_ocr_evidence else "Stage 6 OCR/LibreOffice/recovery skipped (--run-ocr-evidence not set)",
+                ],
+            },
         },
         "intelligence_highlights": {
+            "spending_forecasts_by_currency": {
+                c: {
+                    "status": d.get("status"),
+                    "target_cycle": d.get("target_cycle"),
+                    "expected_cycle_total": (d.get("forecast_cycle_total") or {}).get("expected"),
+                }
+                for c, d in (f2.get("currencies") or {}).items()
+            },
             "subscriptions_detected_by_currency": {
                 c: d["totals"]["subscription_count"] for c, d in f3["currencies"].items()
             },
@@ -1457,9 +1496,48 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
                 }
                 for m, d in f4["markets"].items()
             },
+            "budgets_by_currency": {
+                c: {
+                    "status": d.get("status"),
+                    "target_cycle": d.get("target_cycle"),
+                    "funding_status": (d.get("funding") or {}).get("funding_status"),
+                    "all_reconciled": all((d.get("reconciliation") or {}).values()) if d.get("reconciliation") else None,
+                }
+                for c, d in (f5.get("currencies") or {}).items()
+            },
             "anomalies_total": f6["summary"]["total_alerts"],
+            "anomalies_by_rule": f6["summary"].get("by_rule"),
+            "anomalies_detection_coverage": f6["summary"].get("detection_coverage"),
             "travel_countries": sorted(f7["countries"].keys()),
+            "financial_forecast_by_currency": {
+                c: {
+                    "status": d.get("status"),
+                    "starting_spendable": (d.get("starting_position") or {}).get("starting_spendable_balance"),
+                    "runway_days_without_income": (d.get("runway_summary") or {}).get("runway_days_without_additional_income"),
+                    "expected_ending_balance": ((d.get("scenarios") or {}).get("expected") or {}).get("final_projected_balance"),
+                    "all_invariants_reconciled": (d.get("reconciliation") or {}).get("all_invariants_reconciled"),
+                }
+                for c, d in (f8.get("currencies") or {}).items()
+            },
+            "debts_by_currency": {
+                c: {
+                    "owed_to_owner_open": (d.get("summary") or {}).get("owed_to_owner_open"),
+                    "owner_owes_open": (d.get("summary") or {}).get("owner_owes_open"),
+                    "held_funds_for_others_open": (d.get("summary") or {}).get("held_funds_for_others_open"),
+                    "total_obligation_count": (d.get("summary") or {}).get("total_obligation_count"),
+                }
+                for c, d in (f9.get("currencies") or {}).items()
+            },
             "savings_goals_allocation_valid": f10["allocation_valid"],
+            "savings_goals_by_currency": {
+                c: {
+                    "goal_count": (d.get("totals") or {}).get("goal_count"),
+                    "total_allocated": (d.get("totals") or {}).get("total_allocated"),
+                    "total_target": (d.get("totals") or {}).get("total_target"),
+                    "all_invariants_reconciled": (d.get("reconciliation") or {}).get("all_invariants_reconciled"),
+                }
+                for c, d in (f10.get("currencies") or {}).items()
+            },
         },
         "resources": {
             "peak_parent_rss_mb": peak_rss,

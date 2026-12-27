@@ -492,10 +492,16 @@ def update_obligation_due_date(
         session.start({"obligation_id": obligation_id, "year": entry["year"]})
         try:
             session.snapshot_existing_file(orig_wb_path)
+            if not orig_ev_dir.exists():
+                session.register_planned_created_dir(orig_ev_dir)
+            target_json = transaction_json_path(orig_ev_dir, orig_tx)
             if existing_json is not None:
                 session.snapshot_existing_file(existing_json)
+            if target_json.exists():
+                if existing_json is None or target_json.resolve() != existing_json.resolve():
+                    session.snapshot_existing_file(target_json)
             else:
-                session.register_planned_created_file(transaction_json_path(orig_ev_dir, orig_tx))
+                session.register_planned_created_file(target_json)
             if sync_master:
                 session.snapshot_existing_file(paths.account_registry)
                 if master_wb_path.exists():
