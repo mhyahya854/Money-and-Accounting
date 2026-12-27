@@ -352,7 +352,7 @@ def apply_settlement_to_obligation(
         settlement_tx_id=settlement_tx.transaction_id,
         amount=amt,
         local_date=settlement_tx.local_date.isoformat(),
-        local_time=settlement_tx.local_time.strftime("%H:%M:%S"),
+        local_time=settlement_tx.observed_time_display(),
         country=settlement_tx.country,
         target_sheet=target_sheet,
         target_workbook_rel=target_wb_rel,

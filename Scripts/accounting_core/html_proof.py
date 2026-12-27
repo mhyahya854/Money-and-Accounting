@@ -107,7 +107,14 @@ def _section_heading(evidence_type: str) -> str:
 
 
 def html_proof_path(evidence_dir: Path, tx: TransactionRecord) -> Path:
-    stem = build_transaction_artifact_stem(tx.transaction_id, tx.local_date, tx.local_time)
+    stem = build_transaction_artifact_stem(
+        tx.transaction_id,
+        tx.local_date,
+        tx.local_time,
+        time_precision=tx.time_precision,
+        local_time_range_start=tx.local_time_range_start,
+        local_time_range_end=tx.local_time_range_end,
+    )
     return evidence_dir / f"{stem}_Proof.html"
 
 
@@ -233,7 +240,20 @@ def build_html_proof(
         "account_id": tx.account_id,
         "account_display_name": tx.account_display_name,
         "local_date": tx.local_date.isoformat(),
-        "local_time": tx.local_time.strftime("%H:%M:%S"),
+        "local_time": tx.observed_time_iso(),
+        "time_precision": tx.time_precision,
+        **(
+            {
+                "local_time_range_start": tx.local_time_range_start.strftime("%H:%M:%S"),
+                "local_time_range_end": tx.local_time_range_end.strftime("%H:%M:%S"),
+            }
+            if (
+                tx.time_precision == "time_range"
+                and tx.local_time_range_start is not None
+                and tx.local_time_range_end is not None
+            )
+            else {}
+        ),
         "country": tx.country,
         "currency": tx.currency,
         "verified_total": f"{quantize_money(tx.verified_total):.2f}",
@@ -242,7 +262,7 @@ def build_html_proof(
     manifest_json = json.dumps(manifest_obj, ensure_ascii=False).replace("</", "<\\/")
 
     date_display = tx.local_date.strftime("%d/%m/%Y")
-    time_display = tx.local_time.strftime("%I:%M %p").lstrip("0")
+    time_display = tx.observed_time_human()
     amount_display = f"{quantize_money(tx.verified_total):,.2f} {tx.currency}"
     tx_id_esc = html.escape(tx.transaction_id)
 

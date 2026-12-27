@@ -13,12 +13,14 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, time
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .constants import SCHEMA_VERSION, TRANSACTION_TYPES
 from .money import ZERO, money_str, quantize_money, to_decimal
 
 VALID_SETTLEMENT_EVENT_TYPES = frozenset({"settlement", "forfeiture", "write_off"})
+VALID_EVENT_LEG_ROLES = frozenset({"source", "destination", "fee"})
+VALID_TIME_PRECISIONS = frozenset({"exact", "date_only", "time_range"})
 _CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3,5}$")
 
 
@@ -88,9 +90,10 @@ def format_obligation_status_text(
     if status == "RESOLVED":
         last = settlements[-1] if settlements else None
         if last is not None:
+            dt_part = f"{last.local_date} {last.local_time}".strip()
             return _with_due(
                 f"RESOLVED — {counterparty} settled {set_str} "
-                f"(latest: {last.local_date} {last.local_time}, {last.country}, Tx {last.settlement_tx_id})."
+                f"(latest: {dt_part}, {last.country}, Tx {last.settlement_tx_id})."
             )
         return _with_due(f"RESOLVED — {counterparty} ({amt_str}).")
     if status == "PARTIALLY RESOLVED":
@@ -118,6 +121,10 @@ def format_obligation_status_text(
         return _with_due(f"UNRESOLVED — Recoverable deposit with {counterparty}: {rem_str}.")
     if obligation_type == "deposit_repayable":
         return _with_due(f"UNRESOLVED — Refundable deposit held for {counterparty}: {rem_str}.")
+    if obligation_type == "money_in_transit":
+        return _with_due(f"UNRESOLVED — Funds in transit via {counterparty}: {rem_str}.")
+    if obligation_type == "refund_pending":
+        return _with_due(f"UNRESOLVED — Expected refund from {counterparty}: {rem_str}.")
     return _with_due(f"UNRESOLVED — {counterparty}: {rem_str}.")
 
 
@@ -638,7 +645,7 @@ class TransactionRecord:
     primary_category: str
     primary_subcategory: str
     local_date: date
-    local_time: time
+    local_time: Optional[time]
     country: str
     income_cycle: str
     items: List[TransactionItem]
@@ -646,6 +653,12 @@ class TransactionRecord:
     balance_before: Decimal
     balance_after: Decimal
     # Timestamps & location metadata
+    time_precision: str = "exact"  # exact | date_only | time_range
+    local_time_range_start: Optional[time] = None
+    local_time_range_end: Optional[time] = None
+    local_date_range_start: Optional[date] = None
+    local_date_range_end: Optional[date] = None
+    local_date_uncertain: bool = False
     local_timezone: Optional[str] = None
     utc_offset: Optional[str] = None
     bank_timestamp: Optional[str] = None
@@ -656,6 +669,9 @@ class TransactionRecord:
     merchant: Optional[str] = None
     receipt_number: Optional[str] = None
     bank_reference: Optional[str] = None
+    bank_recipient_name: Optional[str] = None
+    attribution_confirmed: bool = False
+    payment_status: Optional[str] = None  # e.g. "declined" (rejected before canonical commit)
     receipt_subtotal: Optional[Decimal] = None  # Independently extracted/approved receipt subtotal
     receipt_tax_total: Optional[Decimal] = None  # Independently extracted/approved receipt tax
     receipt_final_total: Optional[Decimal] = None  # Independently extracted/approved receipt final total
@@ -672,6 +688,9 @@ class TransactionRecord:
     counterparty_account_display: Optional[str] = None
     counterparty_currency: Optional[str] = None
     counterparty_amount: Optional[Decimal] = None
+    event_leg_count: Optional[int] = None
+    event_leg_role: Optional[str] = None  # source | destination | fee (explicit multi-leg events)
+    event_account_ids: List[str] = field(default_factory=list)
     related_transaction_ids: List[str] = field(default_factory=list)
     obligations: List[ObligationRecord] = field(default_factory=list)
     # Evidence & verification metadata
@@ -691,6 +710,97 @@ class TransactionRecord:
             self.flow_direction = meta.get("flow", "outgoing")
             if self.flow_direction == "transfer":
                 self.flow_direction = "outgoing"
+        tp = str(self.time_precision or "exact").strip().lower()
+        if tp not in VALID_TIME_PRECISIONS:
+            raise ValueError(
+                f"Unsupported time_precision {self.time_precision!r}; expected one of {sorted(VALID_TIME_PRECISIONS)}."
+            )
+        if tp == "exact" and self.local_time is None and (
+            self.local_time_range_start is not None or self.local_time_range_end is not None
+        ):
+            tp = "time_range"
+        self.time_precision = tp
+        if tp == "date_only":
+            self.local_time = None
+            self.local_time_range_start = None
+            self.local_time_range_end = None
+        elif tp == "time_range":
+            self.local_time = None
+            if self.local_time_range_start is not None and self.local_time_range_end is not None:
+                if self.local_time_range_start > self.local_time_range_end:
+                    raise ValueError(
+                        f"Invalid local_time range: start ({self.local_time_range_start}) > "
+                        f"end ({self.local_time_range_end})."
+                    )
+        else:
+            self.local_time_range_start = None
+            self.local_time_range_end = None
+
+    def observed_time_iso(self) -> Optional[str]:
+        """Return observed HH:MM:SS strictly for `exact` precision, else None (never fabricates a clock)."""
+        if self.time_precision == "exact" and self.local_time is not None:
+            return self.local_time.strftime("%H:%M:%S")
+        return None
+
+    def observed_time_display(self) -> str:
+        """Compact observed time representation for logs/sub-rows (never fabricates an unobserved time)."""
+        if self.time_precision == "exact" and self.local_time is not None:
+            return self.local_time.strftime("%H:%M:%S")
+        if (
+            self.time_precision == "time_range"
+            and self.local_time_range_start is not None
+            and self.local_time_range_end is not None
+        ):
+            return (
+                f"{self.local_time_range_start.strftime('%H:%M:%S')}-"
+                f"{self.local_time_range_end.strftime('%H:%M:%S')}"
+            )
+        return ""
+
+    def observed_time_human(self) -> str:
+        """Human-readable observed time for HTML proofs and Excel display (never shows synthetic times)."""
+        if self.time_precision == "exact" and self.local_time is not None:
+            return self.local_time.strftime("%I:%M %p").lstrip("0")
+        if (
+            self.time_precision == "time_range"
+            and self.local_time_range_start is not None
+            and self.local_time_range_end is not None
+        ):
+            s_disp = self.local_time_range_start.strftime("%I:%M %p").lstrip("0")
+            e_disp = self.local_time_range_end.strftime("%I:%M %p").lstrip("0")
+            return f"{s_disp} - {e_disp}"
+        return "Time Unknown"
+
+    def ordering_time_key(self) -> Tuple[time, int, time]:
+        """Internal-only deterministic sort key within a calendar date.
+
+        NEVER emit this value as an observed timestamp in Excel, JSON, HTML, or reports.
+        """
+        if self.time_precision == "exact" and self.local_time is not None:
+            return (self.local_time, 0, self.local_time)
+        if (
+            self.time_precision == "time_range"
+            and self.local_time_range_start is not None
+            and self.local_time_range_end is not None
+        ):
+            return (self.local_time_range_start, 1, self.local_time_range_end)
+        return (time(23, 59, 59), 2, time(23, 59, 59))
+
+    def earliest_possible_time(self) -> time:
+        """Earliest possible local wall-clock time consistent with this record's precision."""
+        if self.time_precision == "exact" and self.local_time is not None:
+            return self.local_time
+        if self.time_precision == "time_range" and self.local_time_range_start is not None:
+            return self.local_time_range_start
+        return time(0, 0, 0)
+
+    def latest_possible_time(self) -> time:
+        """Latest possible local wall-clock time consistent with this record's precision."""
+        if self.time_precision == "exact" and self.local_time is not None:
+            return self.local_time
+        if self.time_precision == "time_range" and self.local_time_range_end is not None:
+            return self.local_time_range_end
+        return time(23, 59, 59)
 
     @property
     def year(self) -> int:

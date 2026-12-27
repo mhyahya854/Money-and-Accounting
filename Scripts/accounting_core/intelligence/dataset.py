@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..constants import (
     CLOSED_OBLIGATION_STATUSES,
+    IN_TRANSIT_TRANSACTION_TYPES,
     SCHEMA_VERSION,
     TRANSFER_TRANSACTION_TYPES,
     is_date_canonical,
@@ -134,6 +135,8 @@ RECEIVABLE_OBLIGATION_TYPES = frozenset(
         "subscription_shared",
         "loan_receivable",
         "deposit_recoverable",
+        "money_in_transit",
+        "refund_pending",
     }
 )
 
@@ -233,19 +236,28 @@ class TxEntry:
         return self.tx.local_date
 
     def source_ref(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "transaction_id": self.tx.transaction_id,
             "account_id": self.account.account_id,
             "account_display": self.account.display_name,
             "year": self.year,
             "income_cycle": self.tx.income_cycle,
             "local_date": self.tx.local_date.isoformat(),
-            "local_time": self.tx.local_time.strftime("%H:%M:%S"),
+            "local_time": self.tx.observed_time_iso(),
+            "time_precision": self.tx.time_precision,
             "country": self.tx.country,
             "currency": self.tx.currency,
             "workbook_rel": self.workbook_rel,
             "html_proof_rel": self.tx.html_proof_relative_path,
         }
+        if (
+            self.tx.time_precision == "time_range"
+            and self.tx.local_time_range_start is not None
+            and self.tx.local_time_range_end is not None
+        ):
+            out["local_time_range_start"] = self.tx.local_time_range_start.strftime("%H:%M:%S")
+            out["local_time_range_end"] = self.tx.local_time_range_end.strftime("%H:%M:%S")
+        return out
 
 
 @dataclass(slots=True)
@@ -320,7 +332,7 @@ class IntelligenceDataset:
             if hist_slice and canon_slice and hist_slice[-1].date > canon_slice[0].date:
                 pool: Sequence[TxEntry] = sorted(
                     [*hist_slice, *canon_slice],
-                    key=lambda e: (e.tx.local_date, e.tx.local_time, e.tx.transaction_id, e.account.account_id),
+                    key=lambda e: (e.tx.local_date, e.tx.ordering_time_key(), e.tx.transaction_id, e.account.account_id),
                 )
             else:
                 pool = [*hist_slice, *canon_slice]
@@ -903,7 +915,30 @@ def classify_tx_spending(
     is_fin_charge = tt == "financial_charge" or tx.primary_category == "Financial Charges"
 
     if tt in TRANSFER_TRANSACTION_TYPES:
+        # Transfer principal is NEVER income or expenditure; however, separately evidenced
+        # `Financial Charges` fee line items on an outgoing multi-leg/transfer posting ARE expenses.
+        if tx.flow_direction == "outgoing" and tx.items:
+            fee_amt = q2(
+                sum(
+                    (q2(it.final_price) for it in tx.items if (it.category or "").strip() == "Financial Charges"),
+                    D_ZERO,
+                )
+            )
+            if fee_amt > D_ZERO:
+                principal_amt = max(D_ZERO, q2(amt - fee_amt))
+                return TxSpendingEffect(
+                    gross_outflow=fee_amt,
+                    personal_net_spend=fee_amt,
+                    friend_share=D_ZERO,
+                    refunded_amount=D_ZERO,
+                    non_expenditure_amount=principal_amt,
+                    movement_class="spending",
+                    is_essential=False,
+                    is_financial_charge=True,
+                )
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "transfer", None, False)
+    if tt in IN_TRANSIT_TRANSACTION_TYPES:
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "in_transit", None, False)
     if tt in INCOME_TRANSACTION_TYPES:
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "income", None, False)
     if tt in LOAN_TRANSACTION_TYPES:
@@ -912,6 +947,8 @@ def classify_tx_spending(
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "deposit", None, False)
     if tt in REIMBURSEMENT_SETTLEMENT_TYPES:
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "reimbursement", None, False)
+    if tt == "refund_pending":
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "pending_refund", None, False)
     if tt in REFUND_TRANSACTION_TYPES:
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, amt, amt, "refund", None, False)
     if tt in GIFT_RECEIVED_TYPES:
@@ -966,15 +1003,46 @@ def classify_tx_spending(
         net = max(D_ZERO, q2(amt - linked_refund))
         return TxSpendingEffect(D_ZERO, net, D_ZERO, linked_refund, D_ZERO, "spending", False, False)
 
+    # Refundable security deposit bundled inside a single debit (e.g. rent + refundable deposit)
+    # is a recoverable asset tracked via `deposit_recoverable`, NOT personal expenditure.
+    recoverable_deposit_share = D_ZERO
+    for ob in tx.obligations:
+        if ob.obligation_type == "deposit_recoverable" and ob.currency.upper() == tx_ccy:
+            recoverable_deposit_share = q2(recoverable_deposit_share + q2(ob.original_amount))
+    if tx.items:
+        dep_item_share = q2(
+            sum(
+                (
+                    q2(it.final_price)
+                    for it in tx.items
+                    if (it.category or "").strip() == "Refundable Deposits"
+                    and (it.subcategory or "").strip() == "Deposit Paid"
+                ),
+                D_ZERO,
+            )
+        )
+        recoverable_deposit_share = min(amt, max(recoverable_deposit_share, dep_item_share))
+
     # Standard outgoing spending (purchase, shared_payment_i_paid, subscription_*, treat, gifts given, financial_charge)
     gross = amt if tx.flow_direction == "outgoing" else D_ZERO
-    net = max(D_ZERO, q2(gross - friend_share - linked_refund))
+    net = max(D_ZERO, q2(gross - friend_share - recoverable_deposit_share - linked_refund))
+    if recoverable_deposit_share > D_ZERO and net == D_ZERO and friend_share == D_ZERO and linked_refund == D_ZERO:
+        return TxSpendingEffect(
+            gross_outflow=D_ZERO,
+            personal_net_spend=D_ZERO,
+            friend_share=D_ZERO,
+            refunded_amount=D_ZERO,
+            non_expenditure_amount=recoverable_deposit_share,
+            movement_class="deposit",
+            is_essential=None,
+            is_financial_charge=False,
+        )
     return TxSpendingEffect(
         gross_outflow=gross,
         personal_net_spend=net,
         friend_share=friend_share,
         refunded_amount=linked_refund,
-        non_expenditure_amount=D_ZERO,
+        non_expenditure_amount=recoverable_deposit_share,
         movement_class="spending",
         is_essential=is_ess,
         is_financial_charge=is_fin_charge,
@@ -1495,7 +1563,7 @@ def build_dataset_from_records(
     acc_by_id = {a.account_id: a for a in acc_list}
     sorted_entries = sorted(
         entries,
-        key=lambda e: (e.tx.local_date, e.tx.local_time, e.tx.transaction_id, e.account.account_id),
+        key=lambda e: (e.tx.local_date, e.tx.ordering_time_key(), e.tx.transaction_id, e.account.account_id),
     )
 
     canonical: List[TxEntry] = []
@@ -1571,15 +1639,31 @@ def build_dataset_from_records(
                 latest_bal[aid] = None
 
     # Index refunds linked to original transactions strictly from canonical entries <= effective_as_of
-    canonical_tx_ids = {e.tx.transaction_id for e in canonical}
+    canonical_by_id: Dict[str, TxEntry] = {}
+    for e in canonical:
+        canonical_by_id.setdefault(e.tx.transaction_id, e)
     refunds_by_orig: Dict[str, List[TxEntry]] = {}
     unlinked_refunds: List[TxEntry] = []
     for e in canonical:
         if e.tx.transaction_type in REFUND_TRANSACTION_TYPES:
-            linked = [rid for rid in e.tx.related_transaction_ids if rid in canonical_tx_ids and rid != e.tx.transaction_id]
-            if linked:
-                # Attach refund to the first matching canonical original transaction ID (prevent multi-count)
-                refunds_by_orig.setdefault(linked[0], []).append(e)
+            linked = [rid for rid in e.tx.related_transaction_ids if rid in canonical_by_id and rid != e.tx.transaction_id]
+            target_orig_id: Optional[str] = None
+            for rid in linked:
+                if canonical_by_id[rid].tx.transaction_type != "refund_pending":
+                    target_orig_id = rid
+                    break
+            if target_orig_id is None:
+                for rid in linked:
+                    pend_tx = canonical_by_id[rid].tx
+                    for pr_id in pend_tx.related_transaction_ids:
+                        if pr_id in canonical_by_id and pr_id != e.tx.transaction_id and canonical_by_id[pr_id].tx.transaction_type != "refund_pending":
+                            target_orig_id = pr_id
+                            break
+                    if target_orig_id is not None:
+                        break
+            if target_orig_id is not None:
+                # Attach refund to the matching canonical original purchase ID (prevent multi-count)
+                refunds_by_orig.setdefault(target_orig_id, []).append(e)
             else:
                 unlinked_refunds.append(e)
 
@@ -1662,7 +1746,7 @@ def load_intelligence_dataset(
                 continue
             if as_of_date is not None and tx.local_date > as_of_date:
                 continue
-            tx_key = (tx.local_date, tx.local_time, tx.transaction_id)
+            tx_key = (tx.local_date, tx.ordering_time_key(), tx.transaction_id)
             prev_key = latest_tx_key.get(acc.account_id)
             if prev_key is None or tx_key >= prev_key:
                 latest_tx_key[acc.account_id] = tx_key
@@ -1748,16 +1832,56 @@ def infer_income_cycles(entries: Sequence[TxEntry]) -> List[Dict[str, Any]]:
     return ordered
 
 
-def personal_item_weights(tx: TransactionRecord) -> List[Decimal]:
-    """Return item weights for personal-net allocation, zeroing pass-through Shared Payments rows
-    whenever the transaction also contains genuine consumption items.
+def personal_item_weights(
+    tx: TransactionRecord,
+    *,
+    refunds_by_original_tx: Optional[Dict[str, List[TxEntry]]] = None,
+    as_of_date: Optional[date] = None,
+) -> List[Decimal]:
+    """Return item weights for personal-net allocation, zeroing pass-through Shared Payments,
+    Transfer principal, and Refundable Deposit Paid rows whenever the transaction also contains
+    genuine consumption or fee items. When linked refunds explicitly reference original item IDs,
+    deduct those refunded amounts directly from the referenced items before allocation.
     """
     if not tx.items:
         return []
-    has_non_shared = any((it.category or "").strip() != "Shared Payments" for it in tx.items)
-    if has_non_shared:
-        return [
-            D_ZERO if (it.category or "").strip() == "Shared Payments" else q2_fast(it.final_price)
+    def _is_non_consumption_item(it: TransactionItem) -> bool:
+        cat = (it.category or "").strip()
+        sub = (it.subcategory or "").strip()
+        if cat in ("Shared Payments", "Transfers"):
+            return True
+        if cat == "Refundable Deposits" and sub == "Deposit Paid":
+            return True
+        return False
+
+    has_consumption = any(not _is_non_consumption_item(it) for it in tx.items)
+    if has_consumption:
+        weights = [
+            D_ZERO if _is_non_consumption_item(it) else q2_fast(it.final_price)
             for it in tx.items
         ]
-    return [q2_fast(it.final_price) for it in tx.items]
+    else:
+        weights = [q2_fast(it.final_price) for it in tx.items]
+
+    if refunds_by_original_tx and tx.transaction_id in refunds_by_original_tx:
+        linked_refs = refunds_by_original_tx.get(tx.transaction_id) or ()
+        tx_ccy = tx.currency.upper()
+        item_patterns = [
+            (idx, re.compile(rf"(?<![0-9.]){re.escape(it.item_id)}(?![0-9.])"))
+            for idx, it in enumerate(tx.items)
+            if it.item_id
+        ]
+        if item_patterns:
+            for ref_entry in linked_refs:
+                rtx = ref_entry.tx
+                if as_of_date is not None and rtx.local_date > as_of_date:
+                    continue
+                if rtx.currency.upper() != tx_ccy:
+                    continue
+                for rf_it in rtx.items:
+                    haystack = f"{rf_it.note or ''} {rf_it.description or ''}"
+                    matched_indices = [idx for idx, pat in item_patterns if pat.search(haystack)]
+                    if len(matched_indices) == 1:
+                        t_idx = matched_indices[0]
+                        weights[t_idx] = max(D_ZERO, q2(weights[t_idx] - q2_fast(rf_it.final_price)))
+    return weights

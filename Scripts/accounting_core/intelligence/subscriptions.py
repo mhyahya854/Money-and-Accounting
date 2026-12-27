@@ -480,7 +480,7 @@ def _split_provider_bucket(
                 c_ents: List[TxEntry] = []
                 for vk in comp_vks:
                     c_ents.extend(by_variant[vk])
-                c_ents.sort(key=lambda x: (x.tx.local_date, x.tx.local_time, x.tx.transaction_id))
+                c_ents.sort(key=lambda x: (x.tx.local_date, x.tx.ordering_time_key(), x.tx.transaction_id))
                 latest_vk = max(comp_vks, key=lambda vk: by_variant[vk][-1].tx.local_date)
                 v_clean = variant_disp[latest_vk]
                 disp = v_clean if base_disp.lower() in v_clean.lower() else f"{base_disp} — {v_clean}"
@@ -1473,14 +1473,14 @@ def _evaluate_subscription_series(
         if len(g_entries) < min_obs_needed or not _check_amount_stability_for_inferred(g_entries):
             if not is_dedicated_acct:
                 return None
-            return _one_off_or_none(sorted(g_entries, key=lambda x: (x.tx.local_date, x.tx.local_time, x.tx.transaction_id)))
+            return _one_off_or_none(sorted(g_entries, key=lambda x: (x.tx.local_date, x.tx.ordering_time_key(), x.tx.transaction_id)))
 
     if len(g_entries) >= 2 and any(
-        (g_entries[k].tx.local_date, g_entries[k].tx.local_time, g_entries[k].tx.transaction_id)
-        < (g_entries[k - 1].tx.local_date, g_entries[k - 1].tx.local_time, g_entries[k - 1].tx.transaction_id)
+        (g_entries[k].tx.local_date, g_entries[k].tx.ordering_time_key(), g_entries[k].tx.transaction_id)
+        < (g_entries[k - 1].tx.local_date, g_entries[k - 1].tx.ordering_time_key(), g_entries[k - 1].tx.transaction_id)
         for k in range(1, len(g_entries))
     ):
-        g_sorted = sorted(g_entries, key=lambda x: (x.tx.local_date, x.tx.local_time, x.tx.transaction_id))
+        g_sorted = sorted(g_entries, key=lambda x: (x.tx.local_date, x.tx.ordering_time_key(), x.tx.transaction_id))
     else:
         g_sorted = g_entries
 

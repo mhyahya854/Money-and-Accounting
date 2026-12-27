@@ -239,6 +239,50 @@ def _prompt_time_required(text: str, extracted_default: Optional[time] = None) -
             print("Invalid time format. Use HH:MM:SS or HH:MM (24-hour local time).")
 
 
+def _prompt_time_or_precision(
+    text: str,
+    extracted_default: Optional[time] = None,
+    *,
+    default_precision: str = "exact",
+    default_range_start: Optional[time] = None,
+    default_range_end: Optional[time] = None,
+) -> Tuple[Optional[time], str, Optional[time], Optional[time]]:
+    """Prompt for exact local time (HH:MM[:SS]), a range (HH:MM-HH:MM), or 'unknown' (date_only).
+
+    Never fabricates 00:00:00 or 12:00:00 when the exact time is unknown.
+    """
+    if default_precision == "date_only":
+        default_str: Optional[str] = "unknown"
+    elif default_precision == "time_range" and default_range_start and default_range_end:
+        default_str = f"{default_range_start.strftime('%H:%M:%S')}-{default_range_end.strftime('%H:%M:%S')}"
+    else:
+        default_str = extracted_default.strftime("%H:%M:%S") if extracted_default else None
+    while True:
+        val = _prompt(text, default=default_str, required=True)
+        low = val.strip().lower()
+        if low in ("unknown", "date_only", "none", "?"):
+            return None, "date_only", None, None
+        if "-" in val:
+            parts = [p.strip() for p in val.split("-", 1)]
+            if len(parts) == 2 and parts[0] and parts[1]:
+                try:
+                    t_start = time.fromisoformat(parts[0])
+                    t_end = time.fromisoformat(parts[1])
+                    if t_start <= t_end:
+                        return None, "time_range", t_start, t_end
+                    print("Invalid time range: start time must be <= end time.")
+                    continue
+                except ValueError:
+                    pass
+        try:
+            return time.fromisoformat(val), "exact", None, None
+        except ValueError:
+            print(
+                "Invalid time format. Enter HH:MM:SS (24-hour), a range HH:MM-HH:MM, "
+                "or 'unknown' for verified date only."
+            )
+
+
 def _prompt_money(
     text: str,
     default: Optional[str] = None,
@@ -379,8 +423,8 @@ def _prompt_menu_choice(max_num: int, allow_zero: bool = True, default: Optional
         print(f"Please enter a number between {0 if allow_zero else 1} and {max_num}.")
 
 
-def _derive_utc_offset_from_tz(tz_name: Optional[str], local_dt: date, local_tm: time) -> Optional[str]:
-    if not tz_name:
+def _derive_utc_offset_from_tz(tz_name: Optional[str], local_dt: date, local_tm: Optional[time]) -> Optional[str]:
+    if not tz_name or local_tm is None:
         return None
     try:
         z = ZoneInfo(tz_name.strip())
@@ -571,6 +615,9 @@ def _build_counterparty_tx_from_payload(
         primary_subcategory=tx.primary_subcategory,
         local_date=tx.local_date,
         local_time=tx.local_time,
+        time_precision=tx.time_precision,
+        local_time_range_start=tx.local_time_range_start,
+        local_time_range_end=tx.local_time_range_end,
         country=tx.country,
         income_cycle=tx.income_cycle,
         items=[cp_item],
@@ -597,6 +644,193 @@ def _build_counterparty_tx_from_payload(
     return cp_tx, cp_opening
 
 
+def _build_additional_legs_from_payload(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    payload: Dict[str, Any],
+    tx: TransactionRecord,
+    acc: AccountRecord,
+    *,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[TransactionRecord], Dict[str, Decimal]]:
+    """Build explicit additional postings sharing `tx.transaction_id` for a multi-leg event."""
+    raw_legs = list(payload.get("additional_legs") or [])
+    if not raw_legs:
+        return [], {}
+
+    built_legs: List[TransactionRecord] = []
+    open_map: Dict[str, Decimal] = {}
+    all_acc_ids: List[str] = [acc.account_id]
+
+    for leg_idx, raw_leg in enumerate(raw_legs, start=1):
+        leg_acc = registry.get_account(str(raw_leg["account_id"]))
+        if leg_acc is None:
+            raise ValueError(f"Unknown additional_legs[{leg_idx - 1}] account_id: {raw_leg['account_id']!r}")
+        all_acc_ids.append(leg_acc.account_id)
+
+        leg_type = str(raw_leg.get("transaction_type") or tx.transaction_type)
+        if leg_type not in TRANSACTION_TYPES:
+            raise ValueError(f"Unknown additional leg transaction_type: {leg_type!r}")
+        leg_role = str(raw_leg.get("role") or raw_leg.get("event_leg_role") or "").strip().lower()
+        leg_flow = str(raw_leg.get("flow_direction") or "").strip().lower()
+        if not leg_flow:
+            leg_flow = "incoming" if leg_role == "destination" else "outgoing"
+        if not leg_role:
+            leg_role = "destination" if leg_flow == "incoming" else ("fee" if leg_type == "financial_charge" else "source")
+
+        leg_ccy = str(raw_leg.get("currency") or leg_acc.currency).upper()
+        leg_items: List[TransactionItem] = []
+        for raw_it in (raw_leg.get("items") or []):
+            qty = int(raw_it.get("quantity", 1))
+            for _ in range(max(1, qty)):
+                pre = raw_it.get("pre_tax_price")
+                tax = raw_it.get("tax_amount")
+                tax_mode = str(raw_it.get("tax_mode") or ("not_applicable" if tax in (None, "0", "0.00", 0) else "exclusive"))
+                final_p = quantize_money(raw_it["final_price"]) if raw_it.get("final_price") is not None else quantize_money(pre)
+                pre_d = quantize_money(pre) if pre is not None else final_p
+                tax_d = quantize_money(tax) if tax is not None else (ZERO if tax_mode in ("exempt", "not_applicable") else None)
+                leg_items.append(
+                    TransactionItem(
+                        description=str(raw_it["description"]),
+                        category=str(raw_it["category"]),
+                        subcategory=str(raw_it["subcategory"]),
+                        pre_tax_price=pre_d,
+                        tax_amount=tax_d,
+                        tax_mode=tax_mode,
+                        final_price=final_p,
+                        original_currency=raw_it.get("original_currency"),
+                        original_amount=quantize_money(raw_it["original_amount"]) if raw_it.get("original_amount") is not None else None,
+                        note=raw_it.get("note"),
+                    )
+                )
+
+        if not leg_items:
+            if raw_leg.get("verified_total") is None:
+                raise ValueError(f"Additional leg ({leg_acc.account_id}) requires items or verified_total.")
+            l_amt = quantize_money(raw_leg["verified_total"])
+            def_cat = TRANSACTION_TYPES[leg_type].get("default_category") or "Transfers"
+            def_sub = TRANSACTION_TYPES[leg_type].get("default_subcategory") or "Currency Exchange"
+            leg_items.append(
+                TransactionItem(
+                    description=str(raw_leg.get("summary_description") or f"{tx.title} ({leg_acc.display_name})"),
+                    category=str(raw_leg.get("primary_category") or def_cat),
+                    subcategory=str(raw_leg.get("primary_subcategory") or def_sub),
+                    pre_tax_price=l_amt,
+                    tax_amount=ZERO,
+                    tax_mode="not_applicable",
+                    final_price=l_amt,
+                )
+            )
+
+        leg_verified = (
+            quantize_money(raw_leg["verified_total"])
+            if raw_leg.get("verified_total") is not None
+            else quantize_money(sum((i.final_price for i in leg_items), ZERO))
+        )
+
+        leg_wb = paths.account_workbook(leg_acc.relative_folder, tx.local_date.year)
+        if raw_leg.get("balance_before") is not None:
+            leg_bal_before = quantize_money(raw_leg["balance_before"])
+            if raw_leg.get("opening_balance") is not None:
+                open_map[leg_acc.account_id] = quantize_money(raw_leg["opening_balance"])
+        else:
+            leg_latest, _, _ = get_latest_account_balance(
+                leg_wb, tx.income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks
+            )
+            if leg_latest is not None:
+                leg_bal_before = leg_latest
+            else:
+                leg_prior, _ = get_account_prior_year_closing_balance(
+                    paths, leg_acc, tx.local_date.year, _pre_scanned_workbooks=_pre_scanned_workbooks
+                )
+                if leg_prior is not None:
+                    leg_bal_before = leg_prior
+                elif raw_leg.get("opening_balance") is not None:
+                    leg_bal_before = quantize_money(raw_leg["opening_balance"])
+                    open_map[leg_acc.account_id] = leg_bal_before
+                else:
+                    raise ValueError(
+                        f"Additional leg account {leg_acc.display_name} ({leg_acc.account_id}) opening balance "
+                        "is uninitialized. Provide explicit 'opening_balance' or 'balance_before'."
+                    )
+
+        leg_bal_after = (
+            quantize_money(leg_bal_before + leg_verified)
+            if leg_flow == "incoming"
+            else (quantize_money(leg_bal_before - leg_verified) if leg_flow == "outgoing" else leg_bal_before)
+        )
+        leg_cp_id = raw_leg.get("counterparty_account_id")
+        leg_cp_acc = registry.get_account(str(leg_cp_id)) if leg_cp_id else None
+        leg_cp_ccy = (
+            str(raw_leg["counterparty_currency"]).upper()
+            if raw_leg.get("counterparty_currency")
+            else (leg_cp_acc.currency if leg_cp_acc is not None else None)
+        )
+        leg_cp_amt = (
+            quantize_money(raw_leg["counterparty_amount"])
+            if raw_leg.get("counterparty_amount") is not None
+            else None
+        )
+        leg_rate = to_decimal(raw_leg["exchange_rate"]) if raw_leg.get("exchange_rate") is not None else None
+
+        leg_tx = TransactionRecord(
+            transaction_id=tx.transaction_id,
+            account_id=leg_acc.account_id,
+            account_display_name=leg_acc.display_name,
+            currency=leg_ccy,
+            transaction_type=leg_type,
+            title=str(raw_leg.get("title") or tx.title),
+            summary_description=str(raw_leg.get("summary_description") or tx.summary_description),
+            primary_category=str(raw_leg.get("primary_category") or leg_items[0].category),
+            primary_subcategory=str(raw_leg.get("primary_subcategory") or leg_items[0].subcategory),
+            local_date=tx.local_date,
+            local_time=tx.local_time,
+            time_precision=tx.time_precision,
+            local_time_range_start=tx.local_time_range_start,
+            local_time_range_end=tx.local_time_range_end,
+            country=tx.country,
+            income_cycle=tx.income_cycle,
+            items=leg_items,
+            verified_total=leg_verified,
+            balance_before=leg_bal_before,
+            balance_after=leg_bal_after,
+            local_timezone=tx.local_timezone,
+            utc_offset=tx.utc_offset,
+            bank_timestamp=raw_leg.get("bank_timestamp") or tx.bank_timestamp,
+            bank_timezone=raw_leg.get("bank_timezone") or tx.bank_timezone,
+            gps_coordinates=tx.gps_coordinates,
+            location_name=tx.location_name,
+            merchant=raw_leg.get("merchant") or tx.merchant,
+            receipt_number=raw_leg.get("receipt_number") or tx.receipt_number,
+            bank_reference=raw_leg.get("bank_reference") or tx.bank_reference,
+            exchange_rate=leg_rate,
+            flow_direction=leg_flow,
+            counterparty_account_id=leg_cp_acc.account_id if leg_cp_acc else (str(leg_cp_id) if leg_cp_id else None),
+            counterparty_account_display=leg_cp_acc.display_name if leg_cp_acc else raw_leg.get("counterparty_account_display"),
+            counterparty_currency=leg_cp_ccy,
+            counterparty_amount=leg_cp_amt,
+            event_leg_role=leg_role,
+            related_transaction_ids=list(raw_leg.get("related_transaction_ids") or tx.related_transaction_ids),
+            canonical_evidence_account_id=acc.account_id,
+            is_canonical=tx.is_canonical,
+        )
+        assign_item_ids(leg_tx.transaction_id, leg_tx.items)
+        built_legs.append(leg_tx)
+
+    total_count = 1 + len(built_legs)
+    sorted_accs = sorted(all_acc_ids)
+    primary_role = str(payload.get("event_leg_role") or "").strip().lower()
+    if not primary_role:
+        primary_role = "destination" if tx.flow_direction == "incoming" else ("fee" if tx.transaction_type == "financial_charge" else "source")
+    tx.event_leg_count = total_count
+    tx.event_leg_role = primary_role
+    tx.event_account_ids = list(sorted_accs)
+    for leg_tx in built_legs:
+        leg_tx.event_leg_count = total_count
+        leg_tx.event_account_ids = list(sorted_accs)
+    return built_legs, open_map
+
+
 def build_transaction_from_payload(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -618,10 +852,56 @@ def build_transaction_from_payload(
 
     if not payload.get("local_date"):
         raise ValueError("Missing required 'local_date' (unknown dates are never defaulted to today).")
-    if not payload.get("local_time"):
-        raise ValueError("Missing required 'local_time' (unknown times are never defaulted to 00:00 or noon).")
     local_dt = date.fromisoformat(str(payload["local_date"]))
-    local_tm = time.fromisoformat(str(payload["local_time"]))
+
+    raw_tp = payload.get("time_precision")
+    tr_start_raw = payload.get("local_time_range_start")
+    tr_end_raw = payload.get("local_time_range_end")
+    if raw_tp is None or str(raw_tp).strip() == "":
+        if not payload.get("local_time") and (tr_start_raw or tr_end_raw):
+            time_precision = "time_range"
+        else:
+            time_precision = "exact"
+    else:
+        time_precision = str(raw_tp).strip().lower()
+
+    local_tm: Optional[time] = None
+    tr_start: Optional[time] = time.fromisoformat(str(tr_start_raw)) if tr_start_raw else None
+    tr_end: Optional[time] = time.fromisoformat(str(tr_end_raw)) if tr_end_raw else None
+    if time_precision == "exact":
+        if not payload.get("local_time"):
+            raise ValueError("Missing required 'local_time' (unknown times are never defaulted to 00:00 or noon).")
+        local_tm = time.fromisoformat(str(payload["local_time"]))
+    elif time_precision == "time_range":
+        if tr_start is None or tr_end is None:
+            raise ValueError(
+                "time_precision='time_range' requires both 'local_time_range_start' and 'local_time_range_end'."
+            )
+        if tr_start > tr_end:
+            raise ValueError(
+                f"Invalid local time range: start ({tr_start}) > end ({tr_end})."
+            )
+    elif time_precision == "date_only":
+        local_tm = None
+    else:
+        raise ValueError(f"Unsupported time_precision: {time_precision!r}")
+
+    local_date_range_start = (
+        date.fromisoformat(str(payload["local_date_range_start"]))
+        if payload.get("local_date_range_start")
+        else None
+    )
+    local_date_range_end = (
+        date.fromisoformat(str(payload["local_date_range_end"]))
+        if payload.get("local_date_range_end")
+        else None
+    )
+    local_date_uncertain = bool(payload.get("local_date_uncertain", False))
+    payment_status = (
+        str(payload["payment_status"]).strip().lower()
+        if payload.get("payment_status")
+        else ("declined" if payload.get("declined") else None)
+    )
     canonical_start_date = registry.get_canonical_start_date()
     is_can = is_date_canonical(local_dt, canonical_start_date)
 
@@ -876,7 +1156,17 @@ def build_transaction_from_payload(
                 meta_cache[src_p.parent] = raw_module._load_raw_metadata(src_p.parent)
             cached_entry = (meta_cache[src_p.parent].get("files") or {}).get(src_p.name) or {}
             orig_name = cached_entry.get("original_filename") or src_p.name
-        std_name = build_evidence_filename(tx_id, local_dt, local_tm, seq_idx, ev_type, src_p.suffix)
+        std_name = build_evidence_filename(
+            tx_id,
+            local_dt,
+            local_tm,
+            seq_idx,
+            ev_type,
+            src_p.suffix,
+            time_precision=time_precision,
+            local_time_range_start=tr_start,
+            local_time_range_end=tr_end,
+        )
         ev_item = EvidenceItem(
             evidence_type=ev_type,
             display_label=EVIDENCE_TYPES[ev_type]["display"],
@@ -901,6 +1191,12 @@ def build_transaction_from_payload(
         primary_subcategory=str(payload.get("primary_subcategory") or items[0].subcategory),
         local_date=local_dt,
         local_time=local_tm,
+        time_precision=time_precision,
+        local_time_range_start=tr_start,
+        local_time_range_end=tr_end,
+        local_date_range_start=local_date_range_start,
+        local_date_range_end=local_date_range_end,
+        local_date_uncertain=local_date_uncertain,
         country=str(payload["country"]).strip(),
         income_cycle=income_cycle,
         items=items,
@@ -920,6 +1216,9 @@ def build_transaction_from_payload(
         merchant=payload.get("merchant") or None,
         receipt_number=payload.get("receipt_number") or None,
         bank_reference=payload.get("bank_reference") or None,
+        bank_recipient_name=payload.get("bank_recipient_name") or None,
+        attribution_confirmed=bool(payload.get("attribution_confirmed", False)),
+        payment_status=payment_status,
         receipt_subtotal=(
             quantize_money(payload["receipt_subtotal"])
             if payload.get("receipt_subtotal") is not None
@@ -956,7 +1255,30 @@ def build_transaction_from_payload(
 
     cp_tx: Optional[TransactionRecord] = None
     cp_opening: Optional[Decimal] = None
-    if payload.get("counterparty_account_id"):
+    additional_legs: List[TransactionRecord] = []
+    additional_opening_balances: Dict[str, Decimal] = {}
+    if payload.get("additional_legs"):
+        if payload.get("counterparty_account_id"):
+            # Primary leg may record its destination counterparty reference for FX contribution!
+            dest_ref_acc = registry.get_account(str(payload["counterparty_account_id"]))
+            tx.counterparty_account_id = dest_ref_acc.account_id if dest_ref_acc else str(payload["counterparty_account_id"])
+            tx.counterparty_account_display = dest_ref_acc.display_name if dest_ref_acc else payload.get("counterparty_account_display")
+            tx.counterparty_currency = (
+                str(payload["counterparty_currency"]).upper()
+                if payload.get("counterparty_currency")
+                else (dest_ref_acc.currency if dest_ref_acc else None)
+            )
+            if payload.get("counterparty_amount") is not None:
+                tx.counterparty_amount = quantize_money(payload["counterparty_amount"])
+        additional_legs, additional_opening_balances = _build_additional_legs_from_payload(
+            paths,
+            registry,
+            payload,
+            tx,
+            acc,
+            _pre_scanned_workbooks=_pre_scanned_workbooks,
+        )
+    elif payload.get("counterparty_account_id"):
         cp_tx, cp_opening = _build_counterparty_tx_from_payload(
             paths,
             registry,
@@ -978,6 +1300,8 @@ def build_transaction_from_payload(
             if payload.get("counterparty_opening_balance") is not None
             else cp_opening
         ),
+        "additional_legs": additional_legs,
+        "additional_opening_balances": additional_opening_balances,
         "start_new_income_cycle": bool(payload.get("start_new_income_cycle", False)),
         "previous_income_cycle": payload.get("previous_income_cycle"),
     }
@@ -990,9 +1314,11 @@ def _tx_and_context_to_payload(
     source_files: List[Tuple[EvidenceItem, Path]],
     *,
     cp_tx: Optional[TransactionRecord] = None,
+    additional_legs: Optional[List[TransactionRecord]] = None,
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
     opening_balance: Optional[Decimal] = None,
     counterparty_opening_balance: Optional[Decimal] = None,
+    additional_opening_balances: Optional[Dict[str, Decimal]] = None,
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1008,7 +1334,38 @@ def _tx_and_context_to_payload(
         "primary_subcategory": tx.primary_subcategory,
         "currency": tx.currency,
         "local_date": tx.local_date.isoformat(),
-        "local_time": tx.local_time.strftime("%H:%M:%S"),
+        "local_time": tx.observed_time_iso(),
+        **(
+            {
+                "time_precision": tx.time_precision,
+                **(
+                    {
+                        "local_time_range_start": tx.local_time_range_start.strftime("%H:%M:%S"),
+                        "local_time_range_end": tx.local_time_range_end.strftime("%H:%M:%S"),
+                    }
+                    if (
+                        tx.time_precision == "time_range"
+                        and tx.local_time_range_start is not None
+                        and tx.local_time_range_end is not None
+                    )
+                    else {}
+                ),
+            }
+            if tx.time_precision != "exact"
+            else {}
+        ),
+        **(
+            {"local_date_range_start": tx.local_date_range_start.isoformat()}
+            if tx.local_date_range_start is not None
+            else {}
+        ),
+        **(
+            {"local_date_range_end": tx.local_date_range_end.isoformat()}
+            if tx.local_date_range_end is not None
+            else {}
+        ),
+        **({"local_date_uncertain": True} if tx.local_date_uncertain else {}),
+        **({"payment_status": tx.payment_status} if tx.payment_status else {}),
         "local_timezone": tx.local_timezone,
         "utc_offset": tx.utc_offset,
         "bank_timestamp": tx.bank_timestamp,
@@ -1019,6 +1376,8 @@ def _tx_and_context_to_payload(
         "merchant": tx.merchant,
         "receipt_number": tx.receipt_number,
         "bank_reference": tx.bank_reference,
+        **({"bank_recipient_name": tx.bank_recipient_name} if tx.bank_recipient_name else {}),
+        **({"attribution_confirmed": True} if tx.attribution_confirmed else {}),
         "income_cycle": tx.income_cycle,
         "start_new_income_cycle": bool(start_new_income_cycle),
         "previous_income_cycle": previous_income_cycle,
@@ -1061,6 +1420,36 @@ def _tx_and_context_to_payload(
             money_str(counterparty_opening_balance) if counterparty_opening_balance is not None else None
         )
         payload["counterparty_flow_direction"] = cp_tx.flow_direction
+    if additional_legs:
+        if tx.event_leg_role:
+            payload["event_leg_role"] = tx.event_leg_role
+        if tx.counterparty_account_id:
+            payload["counterparty_account_id"] = tx.counterparty_account_id
+            payload["counterparty_currency"] = tx.counterparty_currency
+            payload["counterparty_amount"] = money_str(tx.counterparty_amount) if tx.counterparty_amount is not None else None
+        add_open = additional_opening_balances or {}
+        payload["additional_legs"] = [
+            {
+                "account_id": leg.account_id,
+                "transaction_type": leg.transaction_type,
+                "flow_direction": leg.flow_direction,
+                "role": leg.event_leg_role,
+                "currency": leg.currency,
+                "title": leg.title,
+                "summary_description": leg.summary_description,
+                "primary_category": leg.primary_category,
+                "primary_subcategory": leg.primary_subcategory,
+                "verified_total": money_str(leg.verified_total),
+                "balance_before": money_str(leg.balance_before),
+                "opening_balance": money_str(add_open[leg.account_id]) if leg.account_id in add_open and add_open[leg.account_id] is not None else None,
+                "exchange_rate": str(leg.exchange_rate) if leg.exchange_rate is not None else None,
+                "counterparty_account_id": leg.counterparty_account_id,
+                "counterparty_currency": leg.counterparty_currency,
+                "counterparty_amount": money_str(leg.counterparty_amount) if leg.counterparty_amount is not None else None,
+                "items": [it.to_dict() for it in leg.items],
+            }
+            for leg in additional_legs
+        ]
     return payload
 
 
@@ -1316,7 +1705,11 @@ def _prompt_attach_manual_evidence(
     return attached
 
 
-def _display_stage6_items(tx: TransactionRecord, cp_tx: Optional[TransactionRecord] = None) -> None:
+def _display_stage6_items(
+    tx: TransactionRecord,
+    cp_tx: Optional[TransactionRecord] = None,
+    additional_legs: Optional[List[TransactionRecord]] = None,
+) -> None:
     print("\n" + "-" * 68)
     subtotal = ZERO
     tax_tot = ZERO
@@ -1359,6 +1752,11 @@ def _display_stage6_items(tx: TransactionRecord, cp_tx: Optional[TransactionReco
             f"Counterparty Leg    : {cp_tx.account_display_name} ({cp_tx.flow_direction}) "
             f"{quantize_money(cp_tx.verified_total):.2f} {cp_tx.currency}"
         )
+    for leg in (additional_legs or []):
+        print(
+            f"Additional Leg      : {leg.account_display_name} [{leg.event_leg_role}] ({leg.flow_direction}) "
+            f"{quantize_money(leg.verified_total):.2f} {leg.currency}"
+        )
     if tx.gps_coordinates or tx.location_name:
         print(f"Location            : GPS={tx.gps_coordinates or 'N/A'} | Name={tx.location_name or 'N/A'}")
     if tx.local_timezone or tx.utc_offset or tx.bank_timezone:
@@ -1387,7 +1785,15 @@ def _interactive_corrections_stage7(
         tx.summary_description = _prompt("Summary Description", tx.summary_description, required=True)
         tx.merchant = _prompt("Merchant", tx.merchant or "") or None
         tx.local_date = _prompt_date_required("Local Date (YYYY-MM-DD)", tx.local_date)
-        tx.local_time = _prompt_time_required("Local Time (HH:MM:SS)", tx.local_time)
+        tx.local_time, tx.time_precision, tx.local_time_range_start, tx.local_time_range_end = (
+            _prompt_time_or_precision(
+                "Local Time (HH:MM:SS, range HH:MM-HH:MM, or 'unknown')",
+                tx.local_time,
+                default_precision=tx.time_precision,
+                default_range_start=tx.local_time_range_start,
+                default_range_end=tx.local_time_range_end,
+            )
+        )
         tx.local_timezone = _prompt("Local Timezone (e.g. UTC, America/New_York)", tx.local_timezone or "") or None
         auto_off = _derive_utc_offset_from_tz(tx.local_timezone, tx.local_date, tx.local_time) or tx.utc_offset
         tx.utc_offset = _prompt_utc_offset("Local UTC Offset (e.g. +00:00, -05:00)", auto_off or "")
@@ -1414,6 +1820,9 @@ def _interactive_corrections_stage7(
         if cp_tx is not None:
             cp_tx.local_date = tx.local_date
             cp_tx.local_time = tx.local_time
+            cp_tx.time_precision = tx.time_precision
+            cp_tx.local_time_range_start = tx.local_time_range_start
+            cp_tx.local_time_range_end = tx.local_time_range_end
             cp_tx.local_timezone = tx.local_timezone
             cp_tx.utc_offset = tx.utc_offset
             cp_tx.country = tx.country
@@ -1528,9 +1937,11 @@ def _interactive_approve_and_commit_prepared(
     preview: Dict[str, Any],
     *,
     cp_tx: Optional[TransactionRecord] = None,
+    additional_legs: Optional[List[TransactionRecord]] = None,
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
     opening_balance: Optional[Decimal] = None,
     counterparty_opening_balance: Optional[Decimal] = None,
+    additional_opening_balances: Optional[Dict[str, Decimal]] = None,
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
@@ -1540,9 +1951,11 @@ def _interactive_approve_and_commit_prepared(
         tx,
         source_files,
         counterparty_tx=cp_tx,
+        additional_legs=additional_legs,
         settlement_targets=settlement_targets,
         opening_balance_if_uninitialized=opening_balance,
         counterparty_opening_balance=counterparty_opening_balance,
+        additional_opening_balances=additional_opening_balances,
         start_new_income_cycle=start_new_income_cycle,
         previous_income_cycle=previous_income_cycle,
     )
@@ -1551,6 +1964,7 @@ def _interactive_approve_and_commit_prepared(
         registry,
         tx,
         counterparty_tx=cp_tx,
+        additional_legs=additional_legs,
         settlement_targets=settlement_targets,
     )
     full_payload = _tx_and_context_to_payload(
@@ -1558,9 +1972,11 @@ def _interactive_approve_and_commit_prepared(
         tx,
         source_files,
         cp_tx=cp_tx,
+        additional_legs=additional_legs,
         settlement_targets=settlement_targets,
         opening_balance=opening_balance,
         counterparty_opening_balance=counterparty_opening_balance,
+        additional_opening_balances=additional_opening_balances,
         start_new_income_cycle=start_new_income_cycle,
         previous_income_cycle=previous_income_cycle,
     )
@@ -1596,9 +2012,11 @@ def _interactive_approve_and_commit_prepared(
         source_evidence_files=source_files,
         commit_approval_id=appr["approval_id"],
         counterparty_tx=cp_tx,
+        additional_legs=additional_legs,
         settlement_targets=settlement_targets,
         opening_balance_if_uninitialized=opening_balance,
         counterparty_opening_balance=counterparty_opening_balance,
+        additional_opening_balances=additional_opening_balances,
         start_new_income_cycle=start_new_income_cycle,
         previous_income_cycle=previous_income_cycle,
         operator_mode="manual",
@@ -1674,6 +2092,8 @@ def _preview_built_tx(
         opening_balance_if_uninitialized=opts["opening_balance"],
         counterparty_tx=cp_tx,
         counterparty_opening_balance=opts["counterparty_opening_balance"],
+        additional_legs=opts.get("additional_legs") or None,
+        additional_opening_balances=opts.get("additional_opening_balances") or None,
         settlement_targets=settlements,
         start_new_income_cycle=opts["start_new_income_cycle"],
         previous_income_cycle=opts["previous_income_cycle"],
@@ -1753,6 +2173,14 @@ _SETTLEMENT_BRANCH_SPECS: Dict[str, Dict[str, Any]] = {
         "subcategory": "Deposit Forfeited",
         "is_forfeiture": True,
     },
+    "money_in_transit_received": {
+        "allowed_types": {"money_in_transit"},
+        "heading": "Select Open Money-in-Transit Obligation(s) Arriving",
+        "amt_label": "Verified Amount Arrived in Owned Account",
+        "category": "Transfers",
+        "subcategory": "Money in Transit",
+        "is_forfeiture": False,
+    },
 }
 
 _OBLIGATION_BRANCH_SPECS: Dict[str, Dict[str, str]] = {
@@ -1796,6 +2224,14 @@ _OBLIGATION_BRANCH_SPECS: Dict[str, Dict[str, str]] = {
         "subcategory": "Deposit Received",
         "obligation_type": "deposit_repayable",
     },
+    "money_in_transit_sent": {
+        "party_prompt": "Intermediary Account / Holder Label (mixed-use account excluded from owner balances)",
+        "amt_label": "Owner's Verified Amount Deposited in Transit",
+        "desc_fmt": "Owner funds in transit via {party}",
+        "category": "Transfers",
+        "subcategory": "Money in Transit",
+        "obligation_type": "money_in_transit",
+    },
 }
 
 
@@ -1831,6 +2267,7 @@ def _select_transaction_type_interactive(
             ("Refundable Deposit Returned (To Me)", "deposit_returned"),
             ("Full Refund Received", "refund_full"),
             ("Partial Refund Received", "refund_partial"),
+            ("Money in Transit Received (Arrived from Intermediary)", "money_in_transit_received"),
         ]
         print("\nClassify Incoming Payment:")
         for idx, (lbl, _) in enumerate(inc_menu, start=1):
@@ -1845,18 +2282,33 @@ def _select_transaction_type_interactive(
             "  [1] Internal Transfer\n"
             "  [2] Cash Withdrawal (ATM)\n"
             "  [3] Cash Deposit\n"
-            "  [4] Currency Exchange"
+            "  [4] Currency Exchange\n"
+            "  [5] Multi-Leg Event (Multi-Source Reload / Split Transfer)\n"
+            "  [6] Money in Transit Sent (Deposit via Unowned/Mixed-Use Intermediary)"
         )
-        tr_map = {1: "internal_transfer", 2: "cash_withdrawal", 3: "cash_deposit", 4: "currency_exchange"}
-        tx_type = tr_map[_prompt_menu_choice(4, allow_zero=False)]
+        tr_map = {
+            1: "internal_transfer",
+            2: "cash_withdrawal",
+            3: "cash_deposit",
+            4: "currency_exchange",
+            5: "multi_leg_transfer",
+            6: "money_in_transit_sent",
+        }
+        tx_type = tr_map[_prompt_menu_choice(6, allow_zero=False)]
     elif dir_choice == 4:
         print(
             "  [1] Friend Paid on My Behalf\n"
             "  [2] Physical Gift Received\n"
-            "  [3] Refundable Deposit Forfeited"
+            "  [3] Refundable Deposit Forfeited\n"
+            "  [4] Pending Refund (Expected — Not Yet Posted)"
         )
-        nm_map = {1: "shared_payment_friend_paid", 2: "gift_physical_received", 3: "deposit_forfeited"}
-        tx_type = nm_map[_prompt_menu_choice(3, allow_zero=False)]
+        nm_map = {
+            1: "shared_payment_friend_paid",
+            2: "gift_physical_received",
+            3: "deposit_forfeited",
+            4: "refund_pending",
+        }
+        tx_type = nm_map[_prompt_menu_choice(4, allow_zero=False)]
     else:
         out_types = [
             ("Purchase", "purchase"),
@@ -2123,6 +2575,7 @@ def _collect_shared_subscription_interactive(
 
 def _collect_refund_branch_interactive(
     paths: ProjectPaths,
+    registry: AccountRegistry,
     acc: AccountRecord,
     tx_type: str,
     summary_desc: str,
@@ -2132,21 +2585,31 @@ def _collect_refund_branch_interactive(
     orig_purchase, refunded_items = _prompt_select_original_purchase_for_refund(
         paths, acc, canonical_start_date=canonical_start_date
     )
-    related_tx_ids = [orig_purchase.transaction_id] if orig_purchase is not None else []
-    subcat = "Full Refund" if tx_type == "refund_full" else "Partial Refund"
+    related_tx_ids: List[str] = [orig_purchase.transaction_id] if orig_purchase is not None else []
+    obligations_payload: List[Dict[str, Any]] = []
+    settlement_targets: List[Dict[str, Any]] = []
+
+    if tx_type == "refund_pending":
+        subcat = "Pending Refund"
+    elif tx_type == "refund_full":
+        subcat = "Full Refund"
+    else:
+        subcat = "Partial Refund"
+
     items_payload: List[Dict[str, Any]] = []
     if refunded_items:
         for it in refunded_items:
             r_amt = _prompt_money(
-                f"Verified refund amount for {it.item_id} '{it.description}' ({acc.currency})",
+                f"Verified {'expected ' if tx_type == 'refund_pending' else ''}refund amount for {it.item_id} '{it.description}' ({acc.currency})",
                 default=f"{it.final_price:.2f}",
                 required=True,
                 min_value=Decimal("0.01"),
             )
             assert r_amt is not None
+            prefix = "Pending refund" if tx_type == "refund_pending" else "Refund"
             items_payload.append(
                 _make_simple_item(
-                    f"Refund for {it.item_id}: {it.description}",
+                    f"{prefix} for {it.item_id}: {it.description}",
                     "Refunds",
                     subcat,
                     r_amt,
@@ -2155,13 +2618,50 @@ def _collect_refund_branch_interactive(
             )
         verified_total = sum((quantize_money(x["final_price"]) for x in items_payload), ZERO)
     else:
-        r_amt = _prompt_money(f"Refund Amount ({acc.currency})", required=True, min_value=Decimal("0.01"))
+        r_amt = _prompt_money(
+            f"{'Expected ' if tx_type == 'refund_pending' else ''}Refund Amount ({acc.currency})",
+            required=True,
+            min_value=Decimal("0.01"),
+        )
         assert r_amt is not None
         items_payload = [_make_simple_item(summary_desc, "Refunds", subcat, r_amt)]
         verified_total = r_amt
+
+    if tx_type == "refund_pending":
+        default_party = (orig_purchase.merchant if orig_purchase and orig_purchase.merchant else None)
+        party = _prompt("Merchant / Refund Issuer", default=default_party, required=True)
+        obligations_payload.append(
+            {
+                "obligation_type": "refund_pending",
+                "counterparty": party,
+                "currency": acc.currency,
+                "original_amount": str(verified_total),
+            }
+        )
+    else:
+        open_pending = [
+            o for o in find_all_obligations(paths, registry, only_open=True)
+            if o["obligation"].obligation_type == "refund_pending"
+            and o["obligation"].currency.upper() == acc.currency.upper()
+        ]
+        if open_pending:
+            settle_tgts, settle_rel = _prompt_open_obligations_settlement_interactive(
+                paths,
+                registry,
+                allowed_types={"refund_pending"},
+                currency_filter=acc.currency,
+                prompt_heading="Settle Open Pending Refund Obligation",
+            )
+            settlement_targets.extend(settle_tgts)
+            for rid in settle_rel:
+                if rid not in related_tx_ids:
+                    related_tx_ids.append(rid)
+
     return {
         "items_payload": items_payload,
         "related_tx_ids": related_tx_ids,
+        "obligations_payload": obligations_payload,
+        "settlement_targets": settlement_targets,
         "verified_total": verified_total,
     }
 
@@ -2326,6 +2826,28 @@ def _collect_purchase_branch_interactive(
         obligations_payload.append(
             {"obligation_type": "payable_shared", "counterparty": friend, "currency": acc.currency, "original_amount": str(f_amt)}
         )
+    elif tx_type == "purchase":
+        dep_item_total = quantize_money(
+            sum(
+                (
+                    quantize_money(x["final_price"]) * int(x.get("quantity", 1))
+                    for x in items_payload
+                    if str(x.get("category") or "").strip() == "Refundable Deposits"
+                    and str(x.get("subcategory") or "").strip() == "Deposit Paid"
+                ),
+                ZERO,
+            )
+        )
+        if dep_item_total > ZERO:
+            holder = _prompt("Deposit Holder / Landlord Name (for recoverable deposit portion)", required=True)
+            obligations_payload.append(
+                {
+                    "obligation_type": "deposit_recoverable",
+                    "counterparty": holder,
+                    "currency": acc.currency,
+                    "original_amount": str(dep_item_total),
+                }
+            )
 
     return {
         "items_payload": items_payload,
@@ -2342,6 +2864,169 @@ def _collect_purchase_branch_interactive(
     }
 
 
+def _collect_multi_leg_branch_interactive(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    acc: AccountRecord,
+    local_dt: date,
+    cycle_title: str,
+) -> Optional[Dict[str, Any]]:
+    """Interactive collector for an explicit multi-leg transfer/reload (2+ sources -> 1 destination)."""
+    dst_acc = _select_account_interactive(
+        registry,
+        "Select Destination Account (credited once)",
+        exclude_account_id=acc.account_id,
+    )
+    if dst_acc is None:
+        return None
+    used_ids = {acc.account_id.upper(), dst_acc.account_id.upper()}
+
+    def _collect_source_leg(src_acc: AccountRecord) -> Dict[str, Any]:
+        is_fx = src_acc.currency.upper() != dst_acc.currency.upper()
+        princ = _prompt_money(
+            f"Principal transferred from {src_acc.display_name} ({src_acc.currency})",
+            required=True,
+            min_value=Decimal("0.01"),
+        )
+        assert princ is not None
+        fee_val = _prompt_money(
+            f"Separately evidenced FX/Transfer Fee on {src_acc.display_name} ({src_acc.currency}, 0 if none)",
+            "0.00",
+            min_value=ZERO,
+        ) or ZERO
+        conv_amt = princ
+        rate: Optional[Decimal] = None
+        if is_fx:
+            conv_amt = _prompt_money(
+                f"Converted amount credited to {dst_acc.display_name} from {src_acc.display_name} ({dst_acc.currency})",
+                required=True,
+                min_value=Decimal("0.01"),
+            )
+            assert conv_amt is not None
+            inf_rate = (conv_amt / princ).quantize(Decimal("0.000001"))
+            rate = _prompt_decimal(
+                f"Verified Exchange Rate ({dst_acc.currency} per 1 {src_acc.currency})",
+                default=str(inf_rate),
+                required=True,
+                min_value=Decimal("0.000001"),
+            )
+        subcat = "Currency Exchange" if is_fx else "Internal Transfer"
+        items_l = [
+            _make_simple_item(
+                f"Reload principal from {src_acc.display_name} -> {dst_acc.display_name}",
+                "Transfers",
+                subcat,
+                princ,
+            )
+        ]
+        if fee_val > ZERO:
+            fee_sub = "Conversion Fees" if is_fx else "Bank Fees"
+            items_l.append(
+                _make_simple_item(
+                    f"Evidenced FX/Transfer fee on {src_acc.display_name}",
+                    "Financial Charges",
+                    fee_sub,
+                    fee_val,
+                )
+            )
+        leg_open: Optional[Decimal] = None
+        if src_acc.account_id != acc.account_id:
+            l_wb = paths.account_workbook(src_acc.relative_folder, local_dt.year)
+            l_latest, _, _ = get_latest_account_balance(l_wb, cycle_title)
+            if l_latest is None:
+                l_prior, _ = get_account_prior_year_closing_balance(paths, src_acc, local_dt.year)
+                if l_prior is None:
+                    leg_open = _prompt_money(
+                        f"Account {src_acc.display_name} is uninitialized — enter Verified Opening Balance ({src_acc.currency})",
+                        required=True,
+                    )
+        return {
+            "account_id": src_acc.account_id,
+            "transaction_type": "currency_exchange" if is_fx else "internal_transfer",
+            "flow_direction": "outgoing",
+            "role": "source",
+            "currency": src_acc.currency,
+            "verified_total": str(quantize_money(princ + fee_val)),
+            "opening_balance": str(leg_open) if leg_open is not None else None,
+            "exchange_rate": str(rate) if rate is not None else None,
+            "counterparty_account_id": dst_acc.account_id,
+            "counterparty_currency": dst_acc.currency,
+            "counterparty_amount": str(conv_amt),
+            "items": items_l,
+            "_conv_amt": conv_amt,
+            "_is_fx": is_fx,
+        }
+
+    primary_src = _collect_source_leg(acc)
+    extra_sources: List[Dict[str, Any]] = []
+    while True:
+        nxt_src = _select_account_interactive(
+            registry,
+            "Select Additional Funding Source Account",
+            filter_fn=lambda a: a.account_id.upper() not in used_ids,
+        )
+        if nxt_src is None:
+            if not extra_sources:
+                return None
+            break
+        used_ids.add(nxt_src.account_id.upper())
+        extra_sources.append(_collect_source_leg(nxt_src))
+        if not _prompt_yes_no("Add another funding source account?", default=False):
+            break
+
+    total_dst = quantize_money(
+        primary_src["_conv_amt"] + sum((s["_conv_amt"] for s in extra_sources), ZERO)
+    )
+    any_fx = bool(primary_src["_is_fx"] or any(s["_is_fx"] for s in extra_sources))
+    dst_type = "currency_exchange" if any_fx else "internal_transfer"
+    dst_sub = "Currency Exchange" if any_fx else "Internal Transfer"
+
+    dst_open: Optional[Decimal] = None
+    d_wb = paths.account_workbook(dst_acc.relative_folder, local_dt.year)
+    d_latest, _, _ = get_latest_account_balance(d_wb, cycle_title)
+    if d_latest is None:
+        d_prior, _ = get_account_prior_year_closing_balance(paths, dst_acc, local_dt.year)
+        if d_prior is None:
+            dst_open = _prompt_money(
+                f"Destination account {dst_acc.display_name} is uninitialized — enter Verified Opening Balance ({dst_acc.currency})",
+                required=True,
+            )
+
+    additional_legs_payload: List[Dict[str, Any]] = []
+    for s in extra_sources:
+        cleaned = {k: v for k, v in s.items() if not k.startswith("_")}
+        additional_legs_payload.append(cleaned)
+    additional_legs_payload.append(
+        {
+            "account_id": dst_acc.account_id,
+            "transaction_type": dst_type,
+            "flow_direction": "incoming",
+            "role": "destination",
+            "currency": dst_acc.currency,
+            "verified_total": str(total_dst),
+            "opening_balance": str(dst_open) if dst_open is not None else None,
+            "items": [
+                _make_simple_item(
+                    f"Multi-source reload credit to {dst_acc.display_name}",
+                    "Transfers",
+                    dst_sub,
+                    total_dst,
+                )
+            ],
+        }
+    )
+    return {
+        "primary_tx_type": primary_src["transaction_type"],
+        "primary_items_payload": primary_src["items"],
+        "primary_verified_total": quantize_money(primary_src["verified_total"]),
+        "primary_exchange_rate": to_decimal(primary_src["exchange_rate"]) if primary_src["exchange_rate"] else None,
+        "primary_counterparty_account_id": dst_acc.account_id,
+        "primary_counterparty_currency": dst_acc.currency,
+        "primary_counterparty_amount": primary_src["counterparty_amount"],
+        "additional_legs_payload": additional_legs_payload,
+    }
+
+
 def _run_stage6_7_8_review_loop(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -2354,7 +3039,7 @@ def _run_stage6_7_8_review_loop(
     opts: Dict[str, Any],
 ) -> Optional[Tuple[List[Tuple[EvidenceItem, Path]], Dict[str, Any]]]:
     while True:
-        _display_stage6_items(tx, cp_tx=cp_tx)
+        _display_stage6_items(tx, cp_tx=cp_tx, additional_legs=opts.get("additional_legs"))
         print("[1] Continue\n[2] Make Corrections\n[3] View Original Receipt\n[4] Save as Pending\n[0] Cancel")
         act = _prompt_menu_choice(4)
         if act == 0:
@@ -2455,7 +3140,9 @@ def _interactive_record_transaction(
     extracted_dt = ocr_proposal.get("local_date") if ocr_proposal else None
     extracted_tm = ocr_proposal.get("local_time") if ocr_proposal else None
     local_dt = _prompt_date_required("Local Transaction Date (YYYY-MM-DD)", extracted_dt)
-    local_tm = _prompt_time_required("Local Transaction Time (HH:MM:SS)", extracted_tm)
+    local_tm, time_precision, tr_start, tr_end = _prompt_time_or_precision(
+        "Local Transaction Time (HH:MM:SS, range HH:MM-HH:MM, or 'unknown')", extracted_tm
+    )
 
     ocr_tz = ocr_proposal.get("local_timezone") if ocr_proposal else None
     ocr_off = ocr_proposal.get("utc_offset") if ocr_proposal else None
@@ -2495,7 +3182,7 @@ def _interactive_record_transaction(
     title_default = (
         f"{ocr_proposal['merchant']} Purchase"
         if (ocr_proposal and ocr_proposal.get("merchant") and tx_type == "purchase")
-        else TRANSACTION_TYPES[tx_type]["label"]
+        else ("Multi-Leg Wallet Reload" if tx_type == "multi_leg_transfer" else TRANSACTION_TYPES[tx_type]["label"])
     )
     title = _prompt("Transaction Title", default=title_default, required=True)
     summary_desc = _prompt("Transaction Summary Description", default=title, required=True)
@@ -2522,6 +3209,10 @@ def _interactive_record_transaction(
     cp_acc: Optional[AccountRecord] = None
     cp_amount_val: Optional[Decimal] = None
     cp_opening: Optional[Decimal] = None
+    additional_legs_payload: List[Dict[str, Any]] = []
+    primary_cp_id_for_mleg: Optional[str] = None
+    primary_cp_ccy_for_mleg: Optional[str] = None
+    primary_cp_amt_for_mleg: Optional[str] = None
     separate_fee_amount = ZERO
     separate_fee_desc = ""
     separate_fee_subcat = "Bank Fees"
@@ -2535,7 +3226,19 @@ def _interactive_record_transaction(
     rec_sub = rec_tax = rec_tot = bank_ded = None
     items_payload: List[Dict[str, Any]] = []
 
-    if tx_type in TRANSFER_TRANSACTION_TYPES:
+    if tx_type == "multi_leg_transfer":
+        ml = _collect_multi_leg_branch_interactive(paths, registry, acc, local_dt, cycle_title)
+        if ml is None:
+            return None
+        tx_type = ml["primary_tx_type"]
+        items_payload = ml["primary_items_payload"]
+        verified_total = ml["primary_verified_total"]
+        exchange_rate = ml["primary_exchange_rate"]
+        primary_cp_id_for_mleg = ml["primary_counterparty_account_id"]
+        primary_cp_ccy_for_mleg = ml["primary_counterparty_currency"]
+        primary_cp_amt_for_mleg = ml["primary_counterparty_amount"]
+        additional_legs_payload = ml["additional_legs_payload"]
+    elif tx_type in TRANSFER_TRANSACTION_TYPES:
         tr = _collect_transfer_branch_interactive(paths, registry, acc, tx_type, local_dt, cycle_title)
         if tr is None:
             return None
@@ -2597,12 +3300,14 @@ def _interactive_record_transaction(
         settlement_targets = sub_res["settlement_targets"]
         related_tx_ids = sub_res["related_tx_ids"]
         verified_total = sub_res["verified_total"]
-    elif tx_type in ("refund_full", "refund_partial"):
+    elif tx_type in ("refund_full", "refund_partial", "refund_pending"):
         ref_res = _collect_refund_branch_interactive(
-            paths, acc, tx_type, summary_desc, canonical_start_date=canonical_start_date
+            paths, registry, acc, tx_type, summary_desc, canonical_start_date=canonical_start_date
         )
         items_payload = ref_res["items_payload"]
         related_tx_ids = ref_res["related_tx_ids"]
+        obligations_payload = ref_res["obligations_payload"]
+        settlement_targets = ref_res["settlement_targets"]
         verified_total = ref_res["verified_total"]
     else:
         p_res = _collect_purchase_branch_interactive(catalog, acc, tx_type, ocr_proposal)
@@ -2640,7 +3345,22 @@ def _interactive_record_transaction(
         "title": title,
         "summary_description": summary_desc,
         "local_date": local_dt.isoformat(),
-        "local_time": local_tm.strftime("%H:%M:%S"),
+        "local_time": local_tm.strftime("%H:%M:%S") if local_tm is not None else None,
+        **(
+            {
+                "time_precision": time_precision,
+                **(
+                    {
+                        "local_time_range_start": tr_start.strftime("%H:%M:%S"),
+                        "local_time_range_end": tr_end.strftime("%H:%M:%S"),
+                    }
+                    if time_precision == "time_range" and tr_start is not None and tr_end is not None
+                    else {}
+                ),
+            }
+            if time_precision != "exact"
+            else {}
+        ),
         "local_timezone": local_tz,
         "utc_offset": utc_off,
         "bank_timestamp": bank_ts,
@@ -2695,6 +3415,12 @@ def _interactive_record_transaction(
         draft_payload["counterparty_amount"] = str(cp_amount_val)
         if cp_opening is not None:
             draft_payload["counterparty_opening_balance"] = str(cp_opening)
+    if additional_legs_payload:
+        draft_payload["event_leg_role"] = "source"
+        draft_payload["counterparty_account_id"] = primary_cp_id_for_mleg
+        draft_payload["counterparty_currency"] = primary_cp_ccy_for_mleg
+        draft_payload["counterparty_amount"] = primary_cp_amt_for_mleg
+        draft_payload["additional_legs"] = additional_legs_payload
 
     tx, work_source_files, cp_tx, settlement_targets, opts = build_transaction_from_payload(
         paths, registry, draft_payload
@@ -2715,9 +3441,11 @@ def _interactive_record_transaction(
         work_source_files,
         preview,
         cp_tx=cp_tx,
+        additional_legs=opts.get("additional_legs") or None,
         settlement_targets=settlement_targets,
         opening_balance=opts["opening_balance"],
         counterparty_opening_balance=opts["counterparty_opening_balance"],
+        additional_opening_balances=opts.get("additional_opening_balances") or None,
         start_new_income_cycle=opts["start_new_income_cycle"],
         previous_income_cycle=opts["previous_income_cycle"],
     )
@@ -2737,7 +3465,26 @@ def _interactive_record_transaction(
             "primary_category": "Financial Charges",
             "primary_subcategory": separate_fee_subcat,
             "local_date": tx.local_date.isoformat(),
-            "local_time": tx.local_time.strftime("%H:%M:%S"),
+            "local_time": tx.observed_time_iso(),
+            **(
+                {
+                    "time_precision": tx.time_precision,
+                    **(
+                        {
+                            "local_time_range_start": tx.local_time_range_start.strftime("%H:%M:%S"),
+                            "local_time_range_end": tx.local_time_range_end.strftime("%H:%M:%S"),
+                        }
+                        if (
+                            tx.time_precision == "time_range"
+                            and tx.local_time_range_start is not None
+                            and tx.local_time_range_end is not None
+                        )
+                        else {}
+                    ),
+                }
+                if tx.time_precision != "exact"
+                else {}
+            ),
             "local_timezone": tx.local_timezone,
             "utc_offset": tx.utc_offset,
             "country": tx.country,
@@ -3397,14 +4144,14 @@ def prepare_commit_proposal_from_payload(
             fp_src = (
                 f"{tx.account_id}:{'|'.join(ev_hashes_sorted)}"
                 if ev_hashes_sorted
-                else f"prep:{tx.account_id}:{tx.local_date.isoformat()}:{tx.local_time.strftime('%H:%M:%S')}:{tx.verified_total}:{tx.title}:{hashlib.sha256(json.dumps(working_payload, sort_keys=True).encode('utf-8')).hexdigest()[:16]}"
+                else f"prep:{tx.account_id}:{tx.local_date.isoformat()}:{tx.observed_time_display()}:{tx.verified_total}:{tx.title}:{hashlib.sha256(json.dumps(working_payload, sort_keys=True).encode('utf-8')).hexdigest()[:16]}"
             )
             fp = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:32]
             reserved_id = registry.reserve_transaction_number(
                 account_id=tx.account_id,
                 source_fingerprint=fp,
                 local_date_str=tx.local_date.isoformat(),
-                local_time_str=tx.local_time.strftime("%H:%M:%S"),
+                local_time_str=tx.observed_time_display(),
                 original_filenames=[ev.original_filename for ev, _ in ev_pairs],
                 canonical_txs=scan["occurrences"],
             )
@@ -3426,9 +4173,11 @@ def prepare_commit_proposal_from_payload(
             tx,
             ev_pairs,
             counterparty_tx=cp_tx,
+            additional_legs=opts.get("additional_legs") or None,
             settlement_targets=settlements,
             opening_balance_if_uninitialized=opts["opening_balance"],
             counterparty_opening_balance=opts["counterparty_opening_balance"],
+            additional_opening_balances=opts.get("additional_opening_balances") or None,
             start_new_income_cycle=opts["start_new_income_cycle"],
             previous_income_cycle=opts["previous_income_cycle"],
         )
@@ -3437,6 +4186,7 @@ def prepare_commit_proposal_from_payload(
             registry,
             tx,
             counterparty_tx=cp_tx,
+            additional_legs=opts.get("additional_legs") or None,
             settlement_targets=settlements,
             _pre_scanned_workbooks=scan,
         )
@@ -3601,9 +4351,11 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             commit_approval_id=args.approval_id,
             deletion_approval_id=None,
             counterparty_tx=cp_tx,
+            additional_legs=opts.get("additional_legs") or None,
             settlement_targets=settlements,
             opening_balance_if_uninitialized=opts["opening_balance"],
             counterparty_opening_balance=opts["counterparty_opening_balance"],
+            additional_opening_balances=opts.get("additional_opening_balances") or None,
             start_new_income_cycle=opts["start_new_income_cycle"],
             previous_income_cycle=opts["previous_income_cycle"],
             operator_mode=args.operator_mode,

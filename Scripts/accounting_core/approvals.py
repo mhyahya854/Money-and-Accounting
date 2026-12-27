@@ -145,7 +145,26 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         "primary_subcategory": tx.primary_subcategory,
         "income_cycle": tx.income_cycle,
         "local_date": tx.local_date.isoformat(),
-        "local_time": tx.local_time.strftime("%H:%M:%S"),
+        "local_time": tx.observed_time_iso(),
+        **(
+            {
+                "time_precision": tx.time_precision,
+                **(
+                    {
+                        "local_time_range_start": tx.local_time_range_start.strftime("%H:%M:%S"),
+                        "local_time_range_end": tx.local_time_range_end.strftime("%H:%M:%S"),
+                    }
+                    if (
+                        tx.time_precision == "time_range"
+                        and tx.local_time_range_start is not None
+                        and tx.local_time_range_end is not None
+                    )
+                    else {}
+                ),
+            }
+            if tx.time_precision != "exact"
+            else {}
+        ),
         "country": tx.country,
         "local_timezone": tx.local_timezone,
         "utc_offset": tx.utc_offset,
@@ -156,6 +175,8 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         "merchant": tx.merchant,
         "receipt_number": tx.receipt_number,
         "bank_reference": tx.bank_reference,
+        **({"bank_recipient_name": tx.bank_recipient_name} if tx.bank_recipient_name else {}),
+        **({"attribution_confirmed": True} if tx.attribution_confirmed else {}),
         "purchase_currency": tx.purchase_currency.upper() if tx.purchase_currency else None,
         "purchase_amount": money_str(tx.purchase_amount) if tx.purchase_amount is not None else None,
         "exchange_rate": str(tx.exchange_rate) if tx.exchange_rate is not None else None,
@@ -173,6 +194,15 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         "counterparty_account_display": tx.counterparty_account_display,
         "counterparty_currency": tx.counterparty_currency,
         "counterparty_amount": money_str(tx.counterparty_amount) if tx.counterparty_amount is not None else None,
+        **(
+            {
+                "event_leg_count": tx.event_leg_count,
+                "event_leg_role": tx.event_leg_role,
+                "event_account_ids": sorted(str(a) for a in tx.event_account_ids),
+            }
+            if tx.event_leg_count is not None
+            else {}
+        ),
         "related_transaction_ids": sorted(set(str(x) for x in tx.related_transaction_ids)),
         "item_count": len(tx.items),
         "items": norm_items,
@@ -186,9 +216,11 @@ def build_canonical_approval_document(
     source_evidence_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
     *,
     counterparty_tx: Optional[TransactionRecord] = None,
+    additional_legs: Optional[List[TransactionRecord]] = None,
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
     opening_balance_if_uninitialized: Optional[Decimal] = None,
     counterparty_opening_balance: Optional[Decimal] = None,
+    additional_opening_balances: Optional[Dict[str, Decimal]] = None,
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, str]]:
@@ -241,6 +273,16 @@ def build_canonical_approval_document(
         "counterparty_transaction": (
             _serialize_leg_for_approval(counterparty_tx) if counterparty_tx is not None else None
         ),
+        **(
+            {
+                "additional_transactions": [
+                    _serialize_leg_for_approval(leg)
+                    for leg in sorted(additional_legs, key=lambda l: (l.account_id, l.event_leg_role or ""))
+                ]
+            }
+            if additional_legs
+            else {}
+        ),
         "settlement_targets": norm_settlements,
         "income_cycle_changes": {
             "income_cycle": tx.income_cycle,
@@ -258,6 +300,17 @@ def build_canonical_approval_document(
                 if counterparty_opening_balance is not None
                 else None
             ),
+            **(
+                {
+                    "additional_opening_balances": {
+                        k: money_str(v)
+                        for k, v in sorted(additional_opening_balances.items())
+                        if v is not None
+                    }
+                }
+                if additional_opening_balances
+                else {}
+            ),
         },
         "evidence": ev_entries,
     }
@@ -270,6 +323,7 @@ def capture_canonical_state_snapshot(
     tx: TransactionRecord,
     *,
     counterparty_tx: Optional[TransactionRecord] = None,
+    additional_legs: Optional[List[TransactionRecord]] = None,
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
     _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -299,6 +353,26 @@ def capture_canonical_state_snapshot(
             "sheet": cp_sheet,
             "workbook_sha256": sha256_file(cp_wb) if cp_wb.exists() else None,
         }
+
+    additional_accounts_state: List[Dict[str, Any]] = []
+    for add_leg in sorted(additional_legs or [], key=lambda l: l.account_id):
+        add_acc = registry.get_account(add_leg.account_id)
+        if add_acc is None:
+            raise ValueError(f"Unknown additional leg account_id: {add_leg.account_id}")
+        add_wb = paths.account_workbook(add_acc.relative_folder, add_leg.year)
+        add_bal, add_sheet, _ = get_latest_account_balance(
+            add_wb, add_leg.income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks
+        )
+        additional_accounts_state.append(
+            {
+                "account_id": add_acc.account_id,
+                "status": add_acc.status,
+                "currency": add_acc.currency,
+                "latest_balance": money_str(add_bal) if add_bal is not None else None,
+                "sheet": add_sheet,
+                "workbook_sha256": sha256_file(add_wb) if add_wb.exists() else None,
+            }
+        )
 
     obligations_state: List[Dict[str, Any]] = []
     if settlement_targets:
@@ -352,6 +426,7 @@ def capture_canonical_state_snapshot(
             "workbook_sha256": sha256_file(wb_path) if wb_path.exists() else None,
         },
         "counterparty_account": cp_state,
+        **({"additional_accounts": additional_accounts_state} if additional_accounts_state else {}),
         "settlement_obligations": obligations_state,
         "active_income_cycle": registry.get_state("Current Active Income Cycle") or "",
     }
@@ -501,9 +576,11 @@ def verify_commit_approval(
     tx: Optional[TransactionRecord] = None,
     source_evidence_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
     counterparty_tx: Optional[TransactionRecord] = None,
+    additional_legs: Optional[List[TransactionRecord]] = None,
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
     opening_balance_if_uninitialized: Optional[Decimal] = None,
     counterparty_opening_balance: Optional[Decimal] = None,
+    additional_opening_balances: Optional[Dict[str, Decimal]] = None,
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
     check_state_freshness: bool = True,
@@ -558,9 +635,11 @@ def verify_commit_approval(
             tx=tx,
             source_evidence_files=source_evidence_files,
             counterparty_tx=counterparty_tx,
+            additional_legs=additional_legs,
             settlement_targets=settlement_targets,
             opening_balance_if_uninitialized=opening_balance_if_uninitialized,
             counterparty_opening_balance=counterparty_opening_balance,
+            additional_opening_balances=additional_opening_balances,
             start_new_income_cycle=start_new_income_cycle,
             previous_income_cycle=previous_income_cycle,
         )
@@ -584,6 +663,7 @@ def verify_commit_approval(
                 registry,
                 tx,
                 counterparty_tx=counterparty_tx,
+                additional_legs=additional_legs,
                 settlement_targets=settlement_targets,
                 _pre_scanned_workbooks=_pre_scanned_workbooks,
             )

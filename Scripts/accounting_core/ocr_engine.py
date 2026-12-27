@@ -51,6 +51,9 @@ class ParsedEvidenceInfo:
     evidence_type: Optional[str] = None
     confidence: str = "low"
     merchant: Optional[str] = None
+    displayed_recipient_name: Optional[str] = None
+    is_declined: bool = False
+    declined_reason: Optional[str] = None
     receipt_number: Optional[str] = None
     bank_reference: Optional[str] = None
     local_date: Optional[date] = None
@@ -75,6 +78,9 @@ class ParsedEvidenceInfo:
             "evidence_type": self.evidence_type,
             "confidence": self.confidence,
             "merchant": self.merchant,
+            "displayed_recipient_name": self.displayed_recipient_name,
+            "is_declined": self.is_declined,
+            "declined_reason": self.declined_reason,
             "receipt_number": self.receipt_number,
             "bank_reference": self.bank_reference,
             "local_date": self.local_date.isoformat() if self.local_date else None,
@@ -594,6 +600,16 @@ BANK_REF_RE = re.compile(
     r"(?:ref(?:erence)?\s*(?:no|#|id)|transaction\s*(?:id|ref)|auth(?:orization)?\s*code)\s*[:\-]?\s*([A-Za-z0-9\-]{5,})",
     re.IGNORECASE,
 )
+BANK_RECIPIENT_RE = re.compile(
+    r"(?:recipient(?:\s+name)?|beneficiary(?:\s+name)?|transfer\s+to|recipient\s+account\s+holder)\s*[:\-]\s*([^\r\n]{2,80})",
+    re.IGNORECASE,
+)
+DECLINED_PAYMENT_RE = re.compile(
+    r"\b(?<!not\s)(?:payment\s+declined|transaction\s+declined|card\s+declined|"
+    r"status\s*[:\-]\s*declined|declined\s+transaction|authorization\s+failed|"
+    r"authorisation\s+failed|payment\s+failed|transaction\s+failed|insufficient\s+funds)\b",
+    re.IGNORECASE,
+)
 # Matches: "2 x Milk 1L @ 10.00  20.00" or "2x Milk 20.00" or "Rice 1kg 50.00"
 ITEM_LINE_QTY_UNIT_RE = re.compile(
     rf"^(\d+)\s*[xX]\s+([A-Za-z0-9][A-Za-z0-9\s,.\-'/&()]{{2,}}?)\s+(?:@\s*{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})\s+)?{_OCR_CCY_PREFIX}?\s*([0-9,]+\.\d{{2}})$"
@@ -826,6 +842,24 @@ def parse_evidence_text(ocr_result: OCRRawResult) -> ParsedEvidenceInfo:
     bm = BANK_REF_RE.search(text)
     if bm:
         info.bank_reference = bm.group(1).strip()
+    rcpt_m = BANK_RECIPIENT_RE.search(text)
+    if rcpt_m:
+        rcpt_clean = rcpt_m.group(1).strip()
+        if rcpt_clean:
+            info.displayed_recipient_name = rcpt_clean
+            info.warnings.append(
+                f"Displayed bank recipient name '{rcpt_clean}' alone is insufficient attribution; "
+                "explicitly verify the economic counterparty and transaction purpose before posting."
+            )
+
+    dec_m = DECLINED_PAYMENT_RE.search(text)
+    if dec_m:
+        info.is_declined = True
+        info.declined_reason = dec_m.group(0).strip()
+        info.warnings.append(
+            f"Declined/failed payment detected ('{info.declined_reason}'): produces no posted "
+            "cash movement or spending and must not consume a canonical transaction ID."
+        )
 
     skip_merchant = (
         "receipt", "tax invoice", "invoice", "date", "time", "sms", "alert",
@@ -914,6 +948,9 @@ def extract_group_proposal(
     """
     proposal: Dict[str, Any] = {
         "merchant": None,
+        "displayed_recipient_name": None,
+        "is_declined": False,
+        "declined_reason": None,
         "receipt_number": None,
         "bank_reference": None,
         "local_date": None,
@@ -1056,6 +1093,10 @@ def extract_group_proposal(
                 )
 
     if bank_parsed is not None:
+        proposal["displayed_recipient_name"] = bank_parsed.displayed_recipient_name
+        if bank_parsed.is_declined:
+            proposal["is_declined"] = True
+            proposal["declined_reason"] = bank_parsed.declined_reason
         proposal["bank_reference"] = bank_parsed.bank_reference or proposal["bank_reference"]
         proposal["bank_currency"] = bank_parsed.currency
         proposal["bank_deduction"] = bank_parsed.total_amount

@@ -287,6 +287,8 @@ class _LocalResolvers:
         return res
 
     def resolve_tx_utc(self, tx: Any) -> Optional[datetime]:
+        if tx.local_time is None:
+            return None
         off = tx.utc_offset
         tzn = tx.local_timezone
         if not off and not tzn:
@@ -926,7 +928,7 @@ def _scan_travel_entries(
     daily_ccy_totals: Dict[Tuple[date, str], List[Decimal]] = {}
     day_countries: Dict[date, set[str]] = defaultdict(set)
     day_country_net: Dict[Tuple[date, str, str], Decimal] = defaultdict(lambda: D_ZERO)
-    uncovered_records: List[Tuple[date, time, str, str]] = []
+    uncovered_records: List[Tuple[date, Any, str, str]] = []
     unassigned_country_spends: List[Tuple[str, Any, Any, bool, List[Tuple[str, str, Decimal]]]] = []
 
     def _slot(mapping: Dict[Any, _SpendSlot], key: Any) -> _SpendSlot:
@@ -976,7 +978,14 @@ def _scan_travel_entries(
             })
 
     has_any_transit = bool(transit_periods)
-    excl_bucket_map = {"income": "income", "loan": "loan_principal", "deposit": "refundable_deposits", "gift_received": "gifts_received"}
+    excl_bucket_map = {
+        "income": "income",
+        "loan": "loan_principal",
+        "deposit": "refundable_deposits",
+        "gift_received": "gifts_received",
+        "in_transit": "in_transit_transfers",
+        "pending_refund": "pending_refunds",
+    }
 
     for entry in filtered_entries:
         tx = entry.tx
@@ -990,7 +999,7 @@ def _scan_travel_entries(
                 c_idx = confirmed_by_ctry.get(nc.lower())
                 tu = resolvers.resolve_tx_utc(tx) if ((c_idx and c_idx.has_utc_bounds) or transit_index.has_utc_bounds) else None
                 if not (c_idx and c_idx.match(tx.local_date, tu)) and not (tu is not None and has_any_transit and transit_index.match(tx.local_date, tu)):
-                    uncovered_records.append((tx.local_date, tx.local_time, tx.transaction_id, nc))
+                    uncovered_records.append((tx.local_date, tx.ordering_time_key(), tx.transaction_id, nc))
 
         if mc == "transfer":
             tk = (tx.transaction_id, ccy)
@@ -1146,7 +1155,7 @@ def _scan_travel_entries(
         if is_unfiltered_canon and loc_kind == "country":
             covered_by_confirmed = in_confirmed_stay or (c_idx is not None and bool(c_idx.match(tx.local_date, tx_utc)))
             if not covered_by_confirmed and not (tx_utc is not None and has_any_transit and transit_index.match(tx.local_date, tx_utc)):
-                uncovered_records.append((tx.local_date, tx.local_time, tx.transaction_id, phys_country))
+                uncovered_records.append((tx.local_date, tx.ordering_time_key(), tx.transaction_id, phys_country))
 
         if target_trip_filter_key is not None and (assigned_trip is None or assigned_trip.trip_id != target_trip_filter_key):
             continue
@@ -1222,7 +1231,7 @@ def _scan_travel_entries(
             if _can_append(transit_txs, max_drilldown_refs):
                 transit_txs.append({
                     "transaction_id": tx.transaction_id, "local_date": tx.local_date.isoformat(),
-                    "local_time": tx.local_time.strftime("%H:%M:%S"), "currency": ccy,
+                    "local_time": tx.observed_time_iso(), "time_precision": tx.time_precision, "currency": ccy,
                     "personal_net_spend": money_str(eff.personal_net_spend),
                     "raw_country_label": raw_country or None,
                     "matched_transit_id": matched_transit.trip_id if matched_transit else None,
@@ -1296,7 +1305,7 @@ def _scan_travel_entries(
             c_idx = confirmed_by_ctry.get(nc.lower())
             tu = resolvers.resolve_tx_utc(tx) if ((c_idx and c_idx.has_utc_bounds) or transit_index.has_utc_bounds) else None
             if not (c_idx and c_idx.match(tx.local_date, tu)) and not (tu is not None and has_any_transit and transit_index.match(tx.local_date, tu)):
-                uncovered_records.append((tx.local_date, tx.local_time, tx.transaction_id, nc))
+                uncovered_records.append((tx.local_date, tx.ordering_time_key(), tx.transaction_id, nc))
 
     inferred_periods = _build_inferred_periods_from_uncovered(uncovered_records, win_start, win_end)
     inferred_stats: Dict[str, Dict[str, _SpendSlot]] = {ip.period_id: {} for ip in inferred_periods}

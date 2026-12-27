@@ -1173,6 +1173,9 @@ def _check_duplicate_transaction(
             same_acct = ptx.account_id == tx.account_id
             if cur_utc is not None and cand.utc_dt is not None:
                 delta_secs, tz_mode = abs(int((cur_utc - cand.utc_dt).total_seconds())), "verified_utc"
+            elif tx.local_time is None or ptx.local_time is None:
+                unverified_tz += 1
+                continue  # Never fabricate an hour distance from an unobserved/internal ordering clock!
             else:
                 prev_ctry_lo = (ptx.country or "").strip().lower()
                 if ctry_lo == prev_ctry_lo and ctry_lo not in ("", "unknown"):
@@ -1500,7 +1503,7 @@ def detect_anomalies(
             # Strict point-in-time: exclude refunds recorded after this transaction
             prior_refs = [
                 r for r in refunds_map[tid]
-                if (r.tx.local_date, r.tx.local_time, r.tx.transaction_id) < (e.tx.local_date, e.tx.local_time, tid)
+                if (r.tx.local_date, r.tx.ordering_time_key(), r.tx.transaction_id) < (e.tx.local_date, e.tx.ordering_time_key(), tid)
             ]
             eff = classify_tx_spending(e.tx, refunds_by_original_tx={tid: prior_refs} if prior_refs else None, essential_cats=essential_cats, as_of_date=e.tx.local_date)
         else:
@@ -1634,7 +1637,7 @@ def detect_anomalies(
         ctry_lo = ctry_raw.lower()
         tt = tx.transaction_type
         tx_ctx = "gift_or_treat" if tt in ("gift_monetary_given", "gift_physical_given", "shared_payment_treat") else ("deposit_forfeited" if tt == "deposit_forfeited" else "consumption")
-        dt_full = datetime.combine(tx.local_date, tx.local_time)
+        dt_full = datetime.combine(tx.local_date, tx.ordering_time_key()[0])
         gross_amt = _q2_fast(tx.verified_total)
         m_key = _norm_cached(tx.merchant, norm_cache) if tx.merchant else ""
         if has_travel_periods and ctry_lo != "unknown":

@@ -47,7 +47,20 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
         "primary_subcategory": tx.primary_subcategory,
         "timestamps": {
             "local_date": tx.local_date.isoformat(),
-            "local_time": tx.local_time.strftime("%H:%M:%S"),
+            "local_time": tx.observed_time_iso(),
+            "time_precision": tx.time_precision,
+            **(
+                {
+                    "local_time_range_start": tx.local_time_range_start.strftime("%H:%M:%S"),
+                    "local_time_range_end": tx.local_time_range_end.strftime("%H:%M:%S"),
+                }
+                if (
+                    tx.time_precision == "time_range"
+                    and tx.local_time_range_start is not None
+                    and tx.local_time_range_end is not None
+                )
+                else {}
+            ),
             "local_timezone": tx.local_timezone,
             "utc_offset": tx.utc_offset,
             "bank_timestamp": tx.bank_timestamp,
@@ -62,6 +75,16 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
         "references": {
             "receipt_number": tx.receipt_number,
             "bank_reference": tx.bank_reference,
+            **(
+                {"bank_recipient_name": tx.bank_recipient_name}
+                if tx.bank_recipient_name
+                else {}
+            ),
+            **(
+                {"attribution_confirmed": True}
+                if tx.attribution_confirmed
+                else {}
+            ),
         },
         "currency": tx.currency,
         "foreign_currency": {
@@ -91,6 +114,15 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
                 money_str(tx.counterparty_amount) if tx.counterparty_amount is not None else None
             ),
             "canonical_evidence_account_id": tx.canonical_evidence_account_id,
+            **(
+                {
+                    "event_leg_count": tx.event_leg_count,
+                    "event_leg_role": tx.event_leg_role,
+                    "event_account_ids": list(tx.event_account_ids),
+                }
+                if tx.event_leg_count is not None
+                else {}
+            ),
         },
         "items": [item.to_dict() for item in tx.items],
         "related_transaction_ids": list(tx.related_transaction_ids),
@@ -122,10 +154,27 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
     ev_block = data.get("evidence") or {}
 
     local_dt = date.fromisoformat(ts["local_date"])
+    time_precision = str(ts.get("time_precision") or "exact").strip().lower()
     t_str = ts.get("local_time")
-    if not t_str:
-        raise ValueError("JSON transaction missing timestamps.local_time")
-    local_tm = time.fromisoformat(t_str)
+    tr_start_s = ts.get("local_time_range_start")
+    tr_end_s = ts.get("local_time_range_end")
+    local_tm: Optional[time] = None
+    tr_start: Optional[time] = time.fromisoformat(str(tr_start_s)) if tr_start_s else None
+    tr_end: Optional[time] = time.fromisoformat(str(tr_end_s)) if tr_end_s else None
+    if time_precision == "exact":
+        if not t_str:
+            raise ValueError("JSON transaction missing timestamps.local_time")
+        local_tm = time.fromisoformat(str(t_str))
+    elif time_precision == "time_range":
+        if tr_start is None or tr_end is None:
+            raise ValueError(
+                "JSON transaction with time_precision='time_range' requires "
+                "timestamps.local_time_range_start and timestamps.local_time_range_end."
+            )
+    elif time_precision == "date_only":
+        local_tm = None
+    else:
+        raise ValueError(f"Unsupported timestamps.time_precision: {time_precision!r}")
 
     items = [TransactionItem.from_dict(i) for i in (data.get("items") or [])]
     obligations = [ObligationRecord.from_dict(o) for o in (data.get("obligations") or [])]
@@ -158,6 +207,9 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         primary_subcategory=str(data["primary_subcategory"]),
         local_date=local_dt,
         local_time=local_tm,
+        time_precision=time_precision,
+        local_time_range_start=tr_start,
+        local_time_range_end=tr_end,
         country=str(loc.get("country") or ""),
         income_cycle=str(data.get("income_cycle") or ""),
         items=items,
@@ -173,6 +225,8 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         merchant=data.get("merchant"),
         receipt_number=refs.get("receipt_number"),
         bank_reference=refs.get("bank_reference"),
+        bank_recipient_name=refs.get("bank_recipient_name") or None,
+        attribution_confirmed=bool(refs.get("attribution_confirmed", False)),
         receipt_subtotal=(
             quantize_money(amts["receipt_subtotal"])
             if amts.get("receipt_subtotal") is not None
@@ -214,6 +268,11 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
             if trf.get("counterparty_amount") is not None
             else None
         ),
+        event_leg_count=(
+            int(trf["event_leg_count"]) if trf.get("event_leg_count") is not None else None
+        ),
+        event_leg_role=trf.get("event_leg_role") or None,
+        event_account_ids=list(trf.get("event_account_ids") or []),
         related_transaction_ids=list(data.get("related_transaction_ids") or []),
         obligations=obligations,
         evidence=evidence_list,
@@ -229,7 +288,14 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
 
 
 def transaction_json_path(evidence_dir: Path, tx: TransactionRecord) -> Path:
-    stem = build_transaction_artifact_stem(tx.transaction_id, tx.local_date, tx.local_time)
+    stem = build_transaction_artifact_stem(
+        tx.transaction_id,
+        tx.local_date,
+        tx.local_time,
+        time_precision=tx.time_precision,
+        local_time_range_start=tx.local_time_range_start,
+        local_time_range_end=tx.local_time_range_end,
+    )
     return evidence_dir / f"{stem}.json"
 
 
@@ -351,8 +417,22 @@ def compare_excel_vs_json(
 
     if excel_tx.local_date != json_tx.local_date:
         diffs.append(f"local_date: Excel={excel_tx.local_date} vs JSON={json_tx.local_date}")
-    if full and excel_tx.local_time.replace(second=0) != json_tx.local_time.replace(second=0):
-        diffs.append(f"local_time: Excel={excel_tx.local_time} vs JSON={json_tx.local_time}")
+    if excel_tx.time_precision != json_tx.time_precision:
+        diffs.append(
+            f"time_precision: Excel={excel_tx.time_precision!r} vs JSON={json_tx.time_precision!r}"
+        )
+    elif excel_tx.time_precision == "time_range":
+        if (
+            excel_tx.local_time_range_start != json_tx.local_time_range_start
+            or excel_tx.local_time_range_end != json_tx.local_time_range_end
+        ):
+            diffs.append(
+                f"local_time_range: Excel=({excel_tx.local_time_range_start}-{excel_tx.local_time_range_end}) "
+                f"vs JSON=({json_tx.local_time_range_start}-{json_tx.local_time_range_end})"
+            )
+    elif full and excel_tx.local_time is not None and json_tx.local_time is not None:
+        if excel_tx.local_time.replace(second=0) != json_tx.local_time.replace(second=0):
+            diffs.append(f"local_time: Excel={excel_tx.local_time} vs JSON={json_tx.local_time}")
     if excel_tx.country != json_tx.country:
         diffs.append(f"country: Excel={excel_tx.country!r} vs JSON={json_tx.country!r}")
     if excel_tx.flow_direction != json_tx.flow_direction:
@@ -390,6 +470,22 @@ def compare_excel_vs_json(
         if (excel_tx.counterparty_account_id or None) != (json_tx.counterparty_account_id or None):
             diffs.append(
                 f"counterparty_account_id: Excel={excel_tx.counterparty_account_id} vs JSON={json_tx.counterparty_account_id}"
+            )
+        if excel_tx.event_leg_count != json_tx.event_leg_count:
+            diffs.append(
+                f"event_leg_count: Excel={excel_tx.event_leg_count} vs JSON={json_tx.event_leg_count}"
+            )
+        if (excel_tx.event_leg_role or None) != (json_tx.event_leg_role or None):
+            diffs.append(
+                f"event_leg_role: Excel={excel_tx.event_leg_role} vs JSON={json_tx.event_leg_role}"
+            )
+        if sorted(excel_tx.event_account_ids) != sorted(json_tx.event_account_ids):
+            diffs.append(
+                f"event_account_ids: Excel={excel_tx.event_account_ids} vs JSON={json_tx.event_account_ids}"
+            )
+        if excel_tx.exchange_rate is not None and json_tx.exchange_rate is not None and excel_tx.exchange_rate != json_tx.exchange_rate:
+            diffs.append(
+                f"exchange_rate: Excel={excel_tx.exchange_rate} vs JSON={json_tx.exchange_rate}"
             )
         if (excel_tx.html_proof_relative_path or None) != (json_tx.html_proof_relative_path or None):
             diffs.append(

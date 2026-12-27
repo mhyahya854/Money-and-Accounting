@@ -107,6 +107,27 @@ SAME_CURRENCY_TRANSFER_TYPES = frozenset(
     }
 )
 
+# Two-event owner funds routed through an unowned/mixed-use intermediary (separate Tx IDs,
+# tracked strictly via `money_in_transit` obligation; never income, never expenditure).
+IN_TRANSIT_TRANSACTION_TYPES = frozenset(
+    {
+        "money_in_transit_sent",
+        "money_in_transit_received",
+    }
+)
+
+# Payment statuses representing failed/declined attempts that produce NO posted movement.
+DECLINED_PAYMENT_STATUSES = frozenset(
+    {
+        "declined",
+        "failed",
+        "authorization_failed",
+        "reversed_auth",
+        "cancelled_auth",
+        "rejected",
+    }
+)
+
 SUPPORTED_IMAGE_EXTENSIONS = {
     ".jpg",
     ".jpeg",
@@ -223,6 +244,20 @@ TRANSACTION_TYPES = {
         "table_theme": "transfer",
         "default_category": "Transfers",
         "default_subcategory": "Currency Exchange",
+    },
+    "money_in_transit_sent": {
+        "label": "Money in Transit (Sent via Intermediary)",
+        "flow": "outgoing",
+        "table_theme": "transfer",
+        "default_category": "Transfers",
+        "default_subcategory": "Money in Transit",
+    },
+    "money_in_transit_received": {
+        "label": "Money in Transit (Received from Intermediary)",
+        "flow": "incoming",
+        "table_theme": "transfer",
+        "default_category": "Transfers",
+        "default_subcategory": "Money in Transit",
     },
     "shared_payment_i_paid": {
         "label": "Shared Payment (I Paid First)",
@@ -361,6 +396,13 @@ TRANSACTION_TYPES = {
         "table_theme": "incoming",
         "default_category": "Refunds",
         "default_subcategory": "Partial Refund",
+    },
+    "refund_pending": {
+        "label": "Pending Refund (Expected — Not Yet Posted)",
+        "flow": "non_monetary",
+        "table_theme": "non_monetary",
+        "default_category": "Refunds",
+        "default_subcategory": "Pending Refund",
     },
     "financial_charge": {
         "label": "Financial Charge / Bank or Conversion Fee",

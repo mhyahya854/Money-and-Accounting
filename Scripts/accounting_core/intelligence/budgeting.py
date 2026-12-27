@@ -91,8 +91,10 @@ _EXCLUDED_INFLOW_BUCKETS: Dict[str, str] = {
     "shared_payment_reimbursement": "reimbursements_and_recoveries",
     "loan_repayment_received": "reimbursements_and_recoveries",
     "deposit_returned": "reimbursements_and_recoveries",
+    "money_in_transit_received": "internal_transfers",
     "shared_payment_advance_received": "held_third_party_funds_received",
     "deposit_received": "held_third_party_funds_received",
+    "refund_pending": "refunds",
     **{t: "refunds" for t in REFUND_TRANSACTION_TYPES},
 }
 
@@ -860,7 +862,10 @@ def _scan_currency_state(
         if tt in TRANSFER_TRANSACTION_TYPES:
             if in_active and tx.flow_direction == "incoming":
                 excluded_inflows["internal_transfers"] += tx.verified_total
-            continue
+                continue
+            eff_tr = entry_effect_fn(e)
+            if eff_tr.movement_class != "spending" or eff_tr.personal_net_spend <= D_ZERO:
+                continue
         ex_bucket = _EXCLUDED_INFLOW_BUCKETS.get(tt)
         if ex_bucket is not None:
             if in_active:
@@ -2031,6 +2036,22 @@ def _scan_forecast_history(
         elif tt in TRANSFER_TRANSACTION_TYPES:
             if tx.flow_direction == "incoming":
                 inf["internal_transfers"] += tx.verified_total
+            else:
+                eff = work_ds.spending_effect(e)
+                if eff.movement_class == "spending" and eff.personal_net_spend > D_ZERO:
+                    pns = eff.personal_net_spend
+                    s["spending_tx_count"] += 1
+                    cyc = tx.income_cycle.strip()
+                    if cyc:
+                        s["cyc_spend"][cyc] += pns
+                    if tx.country:
+                        s["country_spend"][tx.country] += pns
+                    s["var_total_spend"] += pns
+                    s["var_cat_spend"]["Financial Charges"] += pns
+        elif tt == "money_in_transit_received":
+            inf["internal_transfers"] += tx.verified_total
+        elif tt == "money_in_transit_sent":
+            pass
         elif tt in REFUND_TRANSACTION_TYPES:
             inf["refunds"] += tx.verified_total
         elif tt in ("shared_payment_advance_received", "deposit_received"):

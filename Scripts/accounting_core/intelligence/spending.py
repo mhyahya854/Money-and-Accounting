@@ -14,6 +14,7 @@ from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from ..constants import TRANSFER_TRANSACTION_TYPES
 from ..money import allocate_proportional, money_str
 from .actual_forecast_primitives import (
     DEFAULT_POSTED_LOOKBACK_DAYS,
@@ -265,9 +266,13 @@ def analyze_spending(
         slot = _ensure_ccy(ccy)
         eff = dataset.spending_effect(entry)
 
-        if eff.movement_class == "transfer":
-            # Consolidate both legs under one shared transaction_id without double-counting,
-            # while recording each distinct currency leg in its own currency's excluded summary.
+        if eff.movement_class == "transfer" or (
+            tx.transaction_type in TRANSFER_TRANSACTION_TYPES and eff.non_expenditure_amount > D_ZERO
+        ):
+            # Consolidate multi-leg & 2-leg transfer principal under one shared transaction_id
+            # without double-counting, while recording each distinct currency leg in its own
+            # currency's excluded summary. If this leg ALSO carries an evidenced FX fee
+            # (`eff.movement_class == "spending"`), fall through below to count ONLY the fee!
             tr_rec = seen_transfers.get(tx.transaction_id)
             if tr_rec is None:
                 tr_rec = {
@@ -278,7 +283,10 @@ def analyze_spending(
                 }
                 seen_transfers[tx.transaction_id] = tr_rec
             tr_ccy_key = (tx.transaction_id, ccy)
-            if tr_ccy_key not in seen_transfer_ccys:
+            if tx.event_leg_count is not None and tx.event_leg_role == "source":
+                seen_transfer_ccys.add(tr_ccy_key)
+                _add_excluded(ccy, "internal_transfers", eff.non_expenditure_amount, tx.transaction_id)
+            elif tr_ccy_key not in seen_transfer_ccys:
                 seen_transfer_ccys.add(tr_ccy_key)
                 _add_excluded(ccy, "internal_transfers", eff.non_expenditure_amount, tx.transaction_id)
             tr_rec["legs"].append(
@@ -287,11 +295,15 @@ def analyze_spending(
                     "account_display": tx.account_display_name,
                     "currency": ccy,
                     "flow": tx.flow_direction,
-                    "amount": money_str(tx.verified_total),
+                    "amount": money_str(eff.non_expenditure_amount),
                 }
             )
-            continue
+            if eff.movement_class == "transfer":
+                continue
 
+        if eff.movement_class == "in_transit":
+            _add_excluded(ccy, "in_transit_transfers", eff.non_expenditure_amount, tx.transaction_id)
+            continue
         if eff.movement_class == "income":
             slot["income_total"] += eff.non_expenditure_amount
             _add_excluded(ccy, "income", eff.non_expenditure_amount, tx.transaction_id)
@@ -307,6 +319,9 @@ def analyze_spending(
             continue
         if eff.movement_class == "gift_received":
             _add_excluded(ccy, "gifts_received", eff.non_expenditure_amount, tx.transaction_id)
+            continue
+        if eff.movement_class == "pending_refund":
+            _add_excluded(ccy, "pending_refunds", eff.non_expenditure_amount, tx.transaction_id)
             continue
         if eff.movement_class == "refund":
             _add_excluded(ccy, "refunds_received", eff.refunded_amount, tx.transaction_id)
@@ -331,6 +346,8 @@ def analyze_spending(
             continue
 
         # Genuine spending transaction (gross cash outflow and/or net personal consumption)
+        if tx.transaction_type not in TRANSFER_TRANSACTION_TYPES and eff.non_expenditure_amount > D_ZERO:
+            _add_excluded(ccy, "refundable_deposits", eff.non_expenditure_amount, tx.transaction_id)
         slot["gross_outflow"] += eff.gross_outflow
         slot["personal_net_spend"] += eff.personal_net_spend
         slot["friend_shares_fronted"] += eff.friend_share
@@ -362,8 +379,16 @@ def analyze_spending(
         # guarantees sum(categories) == tx.personal_net_spend to 0.01)
         items = tx.items
         if items:
-            gross_weights = [q2(it.final_price) for it in items]
-            net_weights = personal_item_weights(tx)
+            net_weights = personal_item_weights(
+                tx,
+                refunds_by_original_tx=dataset.refunds_by_original_tx,
+                as_of_date=dataset.as_of_date,
+            )
+            gross_weights = (
+                net_weights
+                if tx.transaction_type in TRANSFER_TRANSACTION_TYPES
+                else [q2(it.final_price) for it in items]
+            )
             net_allocs = _allocate_item_amounts(eff.personal_net_spend, net_weights)
             gross_allocs = _allocate_item_amounts(eff.gross_outflow, gross_weights)
             line_specs = [
@@ -392,6 +417,11 @@ def analyze_spending(
         ref_cache: Optional[Dict[str, Any]] = None
 
         for cat, sub, it_net, it_gross, it in line_specs:
+            # Skip zero-net pass-through transfer principal or bundled refundable deposit paid items
+            if tx.transaction_type in TRANSFER_TRANSACTION_TYPES and cat == "Transfers" and it_net == D_ZERO:
+                continue
+            if cat == "Refundable Deposits" and sub == "Deposit Paid" and it_net == D_ZERO:
+                continue
             if it is not None:
                 slot["spending_item_count"] += 1
             is_fc = cat == "Financial Charges" or tx.transaction_type == "financial_charge"

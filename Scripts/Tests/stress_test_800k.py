@@ -349,6 +349,8 @@ class _StreamingDatasetGenerator:
         self.gt_reimb_non_exp: Dict[str, Decimal] = defaultdict(lambda: ZERO)
         self.gt_tx_type_counts: Dict[str, int] = defaultdict(int)
         self.gt_total_legs = 0
+        self.gt_multi_leg_events = 0
+        self.gt_multi_leg_legs = 0
         self.tx_counter = 0
 
         self.open_shared_obs: List[Tuple[str, str, str, Decimal, str]] = []
@@ -504,7 +506,95 @@ class _StreamingDatasetGenerator:
                 tm = _mk_time(seq + 20)
                 roll = rng.random()
 
-                if roll < 0.06:
+                if roll < 0.015:
+                    # Explicit 3-leg multi-currency wallet reload with separately evidenced FX fee
+                    ml_spec = rng.choice(
+                        [
+                            ("A001", "A006", "A007", Decimal("100.00"), Decimal("2.50"), Decimal("1.18"), Decimal("118.00"), Decimal("82.00"), Decimal("200.00")),
+                            ("A008", "A004", "A007", Decimal("150.00"), Decimal("3.00"), Decimal("1.18"), Decimal("177.00"), Decimal("123.00"), Decimal("300.00")),
+                        ]
+                    )
+                    fx_id, loc_id, dst_id, fx_princ, fx_fee, fx_rate, fx_conv, loc_princ, dst_tot = ml_spec
+                    fx_acc, loc_acc, dst_acc = acc_by_id[fx_id], acc_by_id[loc_id], acc_by_id[dst_id]
+                    fx_ccy, loc_ccy, dst_ccy = fx_acc.currency, loc_acc.currency, dst_acc.currency
+                    ev_accs = sorted([fx_id, loc_id, dst_id])
+                    tid = self._next_id()
+
+                    fx_tot = quantize_money(fx_princ + fx_fee)
+                    fx_b = balances[fx_id]
+                    fx_a = quantize_money(fx_b - fx_tot)
+                    balances[fx_id] = fx_a
+
+                    loc_b = balances[loc_id]
+                    loc_a = quantize_money(loc_b - loc_princ)
+                    balances[loc_id] = loc_a
+
+                    dst_b = balances[dst_id]
+                    dst_a = quantize_money(dst_b + dst_tot)
+                    balances[dst_id] = dst_a
+
+                    tx_fx = TransactionRecord(
+                        transaction_id=tid, account_id=fx_id, account_display_name=fx_acc.display_name,
+                        currency=fx_ccy, transaction_type="currency_exchange", flow_direction="outgoing",
+                        title=f"Multi-Leg Reload to {dst_acc.display_name}",
+                        summary_description=f"Multi-leg FX funding leg ({fx_ccy} -> {dst_ccy})",
+                        primary_category="Transfers", primary_subcategory="Currency Exchange",
+                        local_date=d, local_time=tm, country=phys_country, income_cycle=cyc_title,
+                        local_timezone=local_tz, utc_offset=utc_off,
+                        counterparty_account_id=dst_id, counterparty_account_display=dst_acc.display_name,
+                        counterparty_amount=fx_conv, counterparty_currency=dst_ccy, exchange_rate=fx_rate,
+                        event_leg_count=3, event_leg_role="source", event_account_ids=ev_accs,
+                        items=[
+                            TransactionItem("Currency Exchange Principal", "Transfers", "Currency Exchange", fx_princ, ZERO, fx_princ, tax_mode="not_applicable"),
+                            TransactionItem("FX Conversion Fee", "Financial Charges", "Conversion Fees", fx_fee, ZERO, fx_fee, tax_mode="not_applicable"),
+                        ],
+                        verified_total=fx_tot, balance_before=fx_b, balance_after=fx_a,
+                    )
+                    tx_loc = TransactionRecord(
+                        transaction_id=tid, account_id=loc_id, account_display_name=loc_acc.display_name,
+                        currency=loc_ccy, transaction_type="internal_transfer", flow_direction="outgoing",
+                        title=f"Multi-Leg Reload to {dst_acc.display_name}",
+                        summary_description=f"Multi-leg local funding leg ({loc_ccy})",
+                        primary_category="Transfers", primary_subcategory="Internal Transfer",
+                        local_date=d, local_time=tm, country=phys_country, income_cycle=cyc_title,
+                        local_timezone=local_tz, utc_offset=utc_off,
+                        counterparty_account_id=dst_id, counterparty_account_display=dst_acc.display_name,
+                        counterparty_amount=loc_princ, counterparty_currency=dst_ccy,
+                        event_leg_count=3, event_leg_role="source", event_account_ids=ev_accs,
+                        items=[
+                            TransactionItem("Internal Transfer Principal", "Transfers", "Internal Transfer", loc_princ, ZERO, loc_princ, tax_mode="not_applicable"),
+                        ],
+                        verified_total=loc_princ, balance_before=loc_b, balance_after=loc_a,
+                    )
+                    tx_dst = TransactionRecord(
+                        transaction_id=tid, account_id=dst_id, account_display_name=dst_acc.display_name,
+                        currency=dst_ccy, transaction_type="currency_exchange", flow_direction="incoming",
+                        title=f"Multi-Leg Reload from {fx_acc.display_name} + {loc_acc.display_name}",
+                        summary_description=f"Multi-leg wallet reload credit ({dst_ccy})",
+                        primary_category="Transfers", primary_subcategory="Currency Exchange",
+                        local_date=d, local_time=tm, country=phys_country, income_cycle=cyc_title,
+                        local_timezone=local_tz, utc_offset=utc_off,
+                        counterparty_account_id=fx_id, counterparty_account_display=fx_acc.display_name,
+                        counterparty_amount=dst_tot, counterparty_currency=dst_ccy,
+                        event_leg_count=3, event_leg_role="destination", event_account_ids=ev_accs,
+                        items=[
+                            TransactionItem("Multi-Leg Wallet Reload Credit", "Transfers", "Currency Exchange", dst_tot, ZERO, dst_tot, tax_mode="not_applicable"),
+                        ],
+                        verified_total=dst_tot, balance_before=dst_b, balance_after=dst_a,
+                    )
+                    _record_leg(tx_fx)
+                    _record_leg(tx_loc)
+                    _record_leg(tx_dst)
+                    _record_res(tid, dst_id, d, tm)
+                    self.gt_transfers[fx_ccy] = quantize_money(self.gt_transfers[fx_ccy] + fx_princ)
+                    self.gt_transfers[loc_ccy] = quantize_money(self.gt_transfers[loc_ccy] + loc_princ)
+                    self.gt_gross_outflow[fx_ccy] = quantize_money(self.gt_gross_outflow[fx_ccy] + fx_fee)
+                    self.gt_personal_net[fx_ccy] = quantize_money(self.gt_personal_net[fx_ccy] + fx_fee)
+                    self.gt_tx_type_counts["multi_leg_currency_exchange"] += 1
+                    self.gt_multi_leg_events += 1
+                    self.gt_multi_leg_legs += 3
+
+                elif roll < 0.06:
                     pair_choice = rng.choice(
                         [
                             ("A006", "A007", "internal_transfer", Decimal("150.00"), Decimal("150.00")),
@@ -1187,6 +1277,8 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
     gen_travel_tl = {"LocationPeriods": gen.travel_periods}
     gen_total_txs = gen.tx_counter
     gen_total_legs = gen.gt_total_legs
+    gen_multi_leg_events = gen.gt_multi_leg_events
+    gen_multi_leg_legs = gen.gt_multi_leg_legs
     del gen
     gc.collect()
 
@@ -1215,6 +1307,8 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
     pre_scan_occs: Dict[Path, List[Dict[str, Any]]] = {}
     derived_cache_wbs: Dict[str, Dict[str, Any]] = {}
 
+    parsed_multi_leg_ids: set[str] = set()
+    parsed_multi_leg_legs = 0
     # Limit concurrent read workers to min(workers, 6) so peak worker+parent RAM stays safely bounded!
     read_workers = min(args.workers, 6)
     with ProcessPoolExecutor(max_workers=read_workers) as ex:
@@ -1236,6 +1330,9 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
             for tx in r["txs"]:
                 entries.append(TxEntry(tx=tx, account=acc_obj, year=r["year"], workbook_rel=r["wb_rel"]))
                 unique_tx_ids.add(tx.transaction_id)
+                if tx.event_leg_count is not None and tx.event_leg_count >= 3:
+                    parsed_multi_leg_ids.add(tx.transaction_id)
+                    parsed_multi_leg_legs += 1
             if r["closing_balance"] is not None:
                 prev_yr = parsed_closing.get(r["account_id"], (-1, ""))[0]
                 if r["year"] >= prev_yr:
@@ -1251,6 +1348,15 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
     assert not semantic_errors_all, f"Semantic errors: {semantic_errors_all[:5]}"
     assert len(unique_tx_ids) == gen_total_txs, f"Unique ID mismatch: {len(unique_tx_ids)} != {gen_total_txs}"
     assert len(entries) == gen_total_legs, f"Legs mismatch: {len(entries)} != {gen_total_legs}"
+    assert gen_multi_leg_events > 0, "Multi-leg events were not generated in stress workload!"
+    assert len(parsed_multi_leg_ids) == gen_multi_leg_events, (
+        f"Multi-leg event count mismatch after canonical Excel readback: "
+        f"{len(parsed_multi_leg_ids)} != {gen_multi_leg_events}"
+    )
+    assert parsed_multi_leg_legs == gen_multi_leg_legs, (
+        f"Multi-leg ledger leg count mismatch after canonical Excel readback: "
+        f"{parsed_multi_leg_legs} != {gen_multi_leg_legs}"
+    )
     parsed_id_nums = sorted(int(tid) for tid in unique_tx_ids)
     id_gaps = 0
     if parsed_id_nums:
@@ -1277,7 +1383,7 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     # Persist verified derived index cache (and release its huge in-memory occurrence dicts after Master sync!)
-    save_derived_index_cache(paths, {"version": 1, "workbooks": derived_cache_wbs, "html_proofs": {}})
+    save_derived_index_cache(paths, {"workbooks": derived_cache_wbs, "html_proofs": {}})
     del derived_cache_wbs
     gc.collect()
 
@@ -1433,6 +1539,8 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
         "ok": True,
         "transactions_distinct": gen_total_txs,
         "account_ledger_legs": gen_total_legs,
+        "multi_leg_events_distinct": gen_multi_leg_events,
+        "multi_leg_ledger_legs": gen_multi_leg_legs,
         "years_spanned": args.years,
         "workers": args.workers,
         "total_wall_clock_s": t_total,
@@ -1469,7 +1577,7 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
             "spending_reconciliation_by_currency": recon_checks,
             "exhaustive_vs_representative_scope": {
                 "exhaustive_checks": [
-                    f"Synthetic generation & independent Decimal ground truth across all {gen_total_txs:,} distinct transactions ({gen_total_legs:,} ledger legs, {args.years} years, 11 accounts, 3 currencies)",
+                    f"Synthetic generation & independent Decimal ground truth across all {gen_total_txs:,} distinct transactions ({gen_total_legs:,} ledger legs including {gen_multi_leg_events:,} explicit 3-leg multi-currency events / {gen_multi_leg_legs:,} legs, {args.years} years, 11 accounts, 3 currencies)",
                     f"Canonical Excel workbook generation across all {wb_write_count} account-year workbooks",
                     f"Reservation archiving across all {res_metrics['archived_year_files']} archive workbooks + active registry ({res_metrics['total_verified_reservations']:,} rows)",
                     f"Canonical Excel full readback & deterministic Decimal formula evaluation across all {len(read_tasks)} account-year workbooks ({total_formulas_eval:,} formulas)",

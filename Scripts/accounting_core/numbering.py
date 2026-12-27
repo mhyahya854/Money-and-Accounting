@@ -11,10 +11,12 @@ from .models import TransactionItem
 
 # Approved universal evidence filename pattern:
 #   01_YYYY-MM-DD_HHMMSS_Transaction01_01-Receipt.jpg
+#   02_YYYY-MM-DD_HHMMSS-HHMMSS_Transaction02_01-Receipt.jpg   (verified time range)
+#   03_YYYY-MM-DD_TIMEUNKNOWN_Transaction03_01-Receipt.jpg     (verified date only)
 EVIDENCE_FILENAME_RE = re.compile(
     r"^(?P<tx_id>\d{2,})_"
     r"(?P<date>\d{4}-\d{2}-\d{2})_"
-    r"(?P<time>\d{6})_"
+    r"(?P<time>\d{6}(?:-\d{6})?|TIMEUNKNOWN)_"
     r"Transaction(?P<tx_id_repeat>\d{2,})_"
     r"(?P<seq>\d{2})-"
     r"(?P<ev_type>[A-Za-z0-9]+)"
@@ -114,16 +116,40 @@ def _validate_filename_tx_id(tx_id: str) -> str:
     return cleaned
 
 
+def format_filename_time_token(
+    local_time: Optional[time],
+    *,
+    time_precision: str = "exact",
+    local_time_range_start: Optional[time] = None,
+    local_time_range_end: Optional[time] = None,
+) -> str:
+    """Format the filename time token preserving time precision without fabricating a clock."""
+    tp = str(time_precision or "exact").strip().lower()
+    if tp == "date_only":
+        return "TIMEUNKNOWN"
+    if tp == "time_range":
+        if local_time_range_start is None or local_time_range_end is None:
+            raise ValueError("time_range precision requires both local_time_range_start and local_time_range_end.")
+        return f"{local_time_range_start.strftime('%H%M%S')}-{local_time_range_end.strftime('%H%M%S')}"
+    if local_time is None:
+        raise ValueError("exact time precision requires local_time.")
+    return local_time.strftime("%H%M%S")
+
+
 def build_evidence_filename(
     tx_id: str,
     local_date: date,
-    local_time: time,
+    local_time: Optional[time],
     sequence: int,
     evidence_type: str,
     extension: str,
+    *,
+    time_precision: str = "exact",
+    local_time_range_start: Optional[time] = None,
+    local_time_range_end: Optional[time] = None,
 ) -> str:
     """Build exact Section 10 evidence filename:
-    `<TxID>_<YYYY-MM-DD>_<HHMMSS>_Transaction<TxID>_<Seq>-<EvidenceType>.<ext>`
+    `<TxID>_<YYYY-MM-DD>_<HHMMSS|HHMMSS-HHMMSS|TIMEUNKNOWN>_Transaction<TxID>_<Seq>-<EvidenceType>.<ext>`
     """
     safe_tx = _validate_filename_tx_id(tx_id)
     if sequence < 1:
@@ -138,16 +164,35 @@ def build_evidence_filename(
     if not ext.startswith("."):
         ext = f".{ext}"
     date_part = local_date.strftime("%Y-%m-%d")
-    time_part = local_time.strftime("%H%M%S")
+    time_part = format_filename_time_token(
+        local_time,
+        time_precision=time_precision,
+        local_time_range_start=local_time_range_start,
+        local_time_range_end=local_time_range_end,
+    )
     return f"{safe_tx}_{date_part}_{time_part}_Transaction{safe_tx}_{sequence:02d}-{token}{ext}"
 
 
-def build_transaction_artifact_stem(tx_id: str, local_date: date, local_time: time) -> str:
+def build_transaction_artifact_stem(
+    tx_id: str,
+    local_date: date,
+    local_time: Optional[time],
+    *,
+    time_precision: str = "exact",
+    local_time_range_start: Optional[time] = None,
+    local_time_range_end: Optional[time] = None,
+) -> str:
     """Build stem for paired JSON & HTML proof files:
-    `01_YYYY-MM-DD_HHMMSS_Transaction01`
+    `01_YYYY-MM-DD_<HHMMSS|HHMMSS-HHMMSS|TIMEUNKNOWN>_Transaction01`
     """
     safe_tx = _validate_filename_tx_id(tx_id)
-    return f"{safe_tx}_{local_date.strftime('%Y-%m-%d')}_{local_time.strftime('%H%M%S')}_Transaction{safe_tx}"
+    time_part = format_filename_time_token(
+        local_time,
+        time_precision=time_precision,
+        local_time_range_start=local_time_range_start,
+        local_time_range_end=local_time_range_end,
+    )
+    return f"{safe_tx}_{local_date.strftime('%Y-%m-%d')}_{time_part}_Transaction{safe_tx}"
 
 
 def parse_evidence_filename(filename: str) -> Optional[Dict[str, str]]:

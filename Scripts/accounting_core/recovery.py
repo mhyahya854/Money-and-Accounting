@@ -104,7 +104,7 @@ CHECKPOINT_STAGES = [
 
 
 _DERIVED_CACHE_FILENAME = ".canonical_index_cache.json"
-_DERIVED_CACHE_VERSION = 2
+_DERIVED_CACHE_VERSION = 3
 
 
 def load_derived_index_cache(paths: ProjectPaths) -> Dict[str, Any]:
@@ -761,7 +761,18 @@ def scan_canonical_workbooks(
                     latest_tx_meta = {
                         "transaction_id": lt.transaction_id,
                         "local_date": lt.local_date.isoformat(),
-                        "local_time": lt.local_time.strftime("%H:%M:%S"),
+                        "local_time": lt.observed_time_iso(),
+                        "time_precision": lt.time_precision,
+                        "local_time_range_start": (
+                            lt.local_time_range_start.strftime("%H:%M:%S")
+                            if lt.local_time_range_start is not None
+                            else None
+                        ),
+                        "local_time_range_end": (
+                            lt.local_time_range_end.strftime("%H:%M:%S")
+                            if lt.local_time_range_end is not None
+                            else None
+                        ),
                         "local_timezone": lt.local_timezone,
                         "utc_offset": lt.utc_offset,
                         "income_cycle": lt.income_cycle,
@@ -948,10 +959,24 @@ def _compare_expected_vs_master_record(
     for label, exp_v, got_v in header_checks:
         if exp_v != got_v:
             diffs.append(f"Master {label} mismatch: expected {exp_v!r}, found {got_v!r}.")
-    if expected.local_time.strftime("%H:%M") != (master_rec["local_time"] or "")[:5]:
+    master_tp = str(master_rec.get("time_precision") or "exact")
+    if expected.time_precision != master_tp:
         diffs.append(
-            f"Master time mismatch: expected '{expected.local_time.strftime('%H:%M:%S')}', found '{master_rec['local_time']}'."
+            f"Master time_precision mismatch: expected '{expected.time_precision}', found '{master_tp}'."
         )
+    elif expected.time_precision == "exact" and expected.local_time is not None:
+        if expected.local_time.strftime("%H:%M") != (master_rec["local_time"] or "")[:5]:
+            diffs.append(
+                f"Master time mismatch: expected '{expected.local_time.strftime('%H:%M:%S')}', found '{master_rec['local_time']}'."
+            )
+    elif expected.time_precision == "time_range":
+        exp_s = expected.local_time_range_start.strftime("%H:%M:%S") if expected.local_time_range_start else None
+        exp_e = expected.local_time_range_end.strftime("%H:%M:%S") if expected.local_time_range_end else None
+        if exp_s != master_rec.get("local_time_range_start") or exp_e != master_rec.get("local_time_range_end"):
+            diffs.append(
+                f"Master time range mismatch: expected {exp_s}-{exp_e}, "
+                f"found {master_rec.get('local_time_range_start')}-{master_rec.get('local_time_range_end')}."
+            )
     if (expected.primary_category, expected.primary_subcategory) != (
         master_rec["primary_category"],
         master_rec["primary_subcategory"],
@@ -1205,7 +1230,13 @@ def verify_transaction_integrity(
             expected_master_tx = legs[0]
     else:
         only_tx = entries[0]["tx"]
-        if only_tx.transaction_type in TRANSFER_TRANSACTION_TYPES:
+        if only_tx.event_leg_count is not None:
+            errors.append(
+                f"Tx {norm_id} ({entries[0]['account'].display_name}) declares multi-leg "
+                f"event_leg_count={only_tx.event_leg_count} ({only_tx.event_account_ids}) "
+                "but only 1 posting was found in canonical workbooks!"
+            )
+        elif only_tx.transaction_type in TRANSFER_TRANSACTION_TYPES:
             errors.append(
                 f"Tx {norm_id} ({entries[0]['account'].display_name}) is a transfer type "
                 f"'{only_tx.transaction_type}' but is MISSING its mandatory counterparty leg!"

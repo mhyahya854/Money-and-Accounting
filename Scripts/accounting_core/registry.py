@@ -1379,6 +1379,9 @@ class AccountRegistry:
                                 "tx_type": "",
                                 "flow_direction": "outgoing",
                                 "counterparty_account_id": None,
+                                "event_leg_count": None,
+                                "event_leg_role": None,
+                                "event_account_ids": [],
                                 "workbook_rel": wb_rel,
                                 "local_date": None,
                                 "stored_is_canonical": stored_can,
@@ -1415,6 +1418,16 @@ class AccountRegistry:
                                 parts = s[3:].split("|")
                                 if parts and parts[0]:
                                     current["counterparty_account_id"] = parts[0].strip()
+                            elif s.startswith("mleg="):
+                                m_parts = s[5:].split("|")
+                                if len(m_parts) >= 1 and m_parts[0].strip().isdigit():
+                                    current["event_leg_count"] = int(m_parts[0].strip())
+                                if len(m_parts) >= 2 and m_parts[1].strip():
+                                    current["event_leg_role"] = m_parts[1].strip().lower()
+                                if len(m_parts) >= 3 and m_parts[2].strip():
+                                    current["event_account_ids"] = [
+                                        a.strip() for a in m_parts[2].split(",") if a.strip()
+                                    ]
                             elif s.startswith("canonical="):
                                 c_tok = s[10:].strip().lower()
                                 if c_tok == "no":
@@ -1490,16 +1503,53 @@ class AccountRegistry:
         conflicts: List[str] = []
         for _, entries in by_key.items():
             if len(entries) <= 1:
+                if len(entries) == 1 and entries[0].get("event_leg_count") is not None:
+                    e0 = entries[0]
+                    conflicts.append(
+                        f"Incomplete multi-leg Transaction ID '{e0['normalized_tx_id']}': "
+                        f"{e0['account_id']} ({e0['year']}/{e0['sheet_name']}) declares "
+                        f"event_leg_count={e0['event_leg_count']} but only 1 posting was found."
+                    )
                 continue
             tid_disp = entries[0]["normalized_tx_id"]
-            if len(entries) != 2:
-                locs = ", ".join(
-                    f"{e['account_id']} ({e['year']}/{e['sheet_name']})" for e in entries
+            has_mleg = any(e.get("event_leg_count") is not None for e in entries)
+            if len(entries) != 2 or has_mleg:
+                # Multi-leg events require explicit, symmetric, consistent mleg metadata on EVERY posting.
+                all_mleg = all(e.get("event_leg_count") == len(entries) for e in entries)
+                same_year = len({e["year"] for e in entries}) == 1
+                acc_ids = [str(e["account_id"]).strip().upper() for e in entries]
+                distinct_accs = len(set(acc_ids)) == len(entries)
+                expected_accs = sorted(acc_ids)
+                accs_match = all(
+                    sorted(str(a).strip().upper() for a in (e.get("event_account_ids") or [])) == expected_accs
+                    for e in entries
                 )
-                conflicts.append(
-                    f"Duplicate Transaction ID '{tid_disp}' appears {len(entries)} times across "
-                    f"canonical Excel workbooks: {locs}."
+                roles = [(e.get("event_leg_role") or "").strip().lower() for e in entries]
+                valid_roles = all(r in ("source", "destination", "fee") for r in roles)
+                has_src = any(r == "source" and e.get("flow_direction") == "outgoing" for r, e in zip(roles, entries))
+                has_dst = any(r == "destination" and e.get("flow_direction") == "incoming" for r, e in zip(roles, entries))
+                types_ok = all(
+                    (
+                        (e.get("tx_type") in TRANSFER_TRANSACTION_TYPES)
+                        if r in ("source", "destination")
+                        else (e.get("tx_type") == "financial_charge" or e.get("tx_type") in TRANSFER_TRANSACTION_TYPES)
+                    )
+                    for r, e in zip(roles, entries)
                 )
+                flows_ok = all(
+                    (e.get("flow_direction") == "incoming" if r == "destination" else e.get("flow_direction") == "outgoing")
+                    for r, e in zip(roles, entries)
+                )
+                if not (all_mleg and same_year and distinct_accs and accs_match and valid_roles and has_src and has_dst and types_ok and flows_ok):
+                    locs = ", ".join(
+                        f"{e['account_id']} ({e['year']}/{e['sheet_name']}, type={e['tx_type'] or 'unknown'}, "
+                        f"flow={e['flow_direction']}, role={e.get('event_leg_role') or 'none'})"
+                        for e in entries
+                    )
+                    conflicts.append(
+                        f"Duplicate Transaction ID '{tid_disp}' appears {len(entries)} times across "
+                        f"canonical Excel workbooks without valid explicit multi-leg event metadata: {locs}."
+                    )
                 continue
 
             a, b = entries[0], entries[1]

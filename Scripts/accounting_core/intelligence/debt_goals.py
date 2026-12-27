@@ -87,6 +87,8 @@ _OBLIGATION_CATEGORY_LABEL = {
     "subscription_shared": "shared_subscription_receivable",
     "loan_receivable": "loan_lent",
     "deposit_recoverable": "refundable_deposit_paid",
+    "money_in_transit": "money_in_transit",
+    "refund_pending": "pending_refund",
     "payable_shared": "reimbursement_payable",
     "loan_payable": "loan_borrowed",
     "advance_held": "advance_held_for_others",

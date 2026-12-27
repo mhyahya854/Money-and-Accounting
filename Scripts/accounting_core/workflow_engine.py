@@ -25,7 +25,7 @@ Audit Round 2 upgrades (Sections 1, 3, 4, 5, 10, 11):
 from __future__ import annotations
 
 import hashlib
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -40,6 +40,8 @@ from .approvals import (
 from .categories import CategoryCatalog
 from .constants import (
     CLOSED_OBLIGATION_STATUSES,
+    DECLINED_PAYMENT_STATUSES,
+    IN_TRANSIT_TRANSACTION_TYPES,
     TRANSFER_TRANSACTION_TYPES,
     is_date_canonical,
 )
@@ -98,8 +100,14 @@ from .recovery import (
 from .registry import AccountRegistry, CanonicalIntegrityError
 from .settlements import apply_settlement_to_obligation, find_all_obligations
 from .sync_master import synchronize_master_workbook
-from .transfers import validate_transfer_pair
-from .travel import _resolve_verified_utc, lookup_travel_location_verified, validate_utc_offset
+from .transfers import validate_multi_leg_event, validate_transfer_pair
+from .travel import (
+    _parse_iso_aware_to_utc,
+    _resolve_verified_utc,
+    lookup_travel_location_verified,
+    resolve_tzinfo,
+    validate_utc_offset,
+)
 
 
 def _collect_html_evidence_hashes(
@@ -358,6 +366,9 @@ def reconcile_evidence_filenames(
             sequence=seq_idx,
             evidence_type=ev.evidence_type,
             extension=src_p.suffix,
+            time_precision=tx.time_precision,
+            local_time_range_start=tx.local_time_range_start,
+            local_time_range_end=tx.local_time_range_end,
         )
         reconciled.append((ev, src_p))
     tx.evidence = [ev for ev, _ in reconciled]
@@ -397,6 +408,115 @@ def get_account_prior_year_closing_balance(
     return None, None
 
 
+def _parse_bank_timestamp_to_utc(
+    bank_timestamp: Optional[str], bank_timezone: Optional[str]
+) -> Optional[datetime]:
+    """Resolve an explicit bank timestamp (with offset or `bank_timezone`) to UTC, or None."""
+    if not bank_timestamp:
+        return None
+    aware = _parse_iso_aware_to_utc(bank_timestamp)
+    if aware is not None:
+        return aware
+    tzinfo = resolve_tzinfo(bank_timezone, bank_timezone)
+    if tzinfo is None:
+        return None
+    try:
+        dt_naive = datetime.fromisoformat(str(bank_timestamp).strip())
+    except ValueError:
+        return None
+    if dt_naive.tzinfo is not None:
+        return dt_naive.astimezone(timezone.utc)
+    return dt_naive.replace(tzinfo=tzinfo).astimezone(timezone.utc)
+
+
+def check_cutoff_date_uncertainty(
+    tx: TransactionRecord, canonical_start_date: Optional[date]
+) -> Optional[Dict[str, Any]]:
+    """Return a structured pending-review hold if date/timezone uncertainty spans `canonical_start_date`."""
+    if canonical_start_date is None:
+        return None
+
+    if tx.local_date_uncertain:
+        return {
+            "status": "PENDING_CUTOFF_REVIEW",
+            "spans_canonical_cutoff": True,
+            "canonical_start_date": canonical_start_date.isoformat(),
+            "reason": (
+                f"Transaction '{tx.transaction_id}' has an uncertain local accounting date near canonical "
+                f"cutoff {canonical_start_date.isoformat()}. Left for review until the verified local "
+                "accounting date is established (must not commit or consume a canonical ID)."
+            ),
+        }
+
+    if tx.local_date_range_start is not None or tx.local_date_range_end is not None:
+        r_start = tx.local_date_range_start or tx.local_date
+        r_end = tx.local_date_range_end or tx.local_date
+        if r_start > r_end:
+            return {
+                "status": "PENDING_CUTOFF_REVIEW",
+                "spans_canonical_cutoff": True,
+                "canonical_start_date": canonical_start_date.isoformat(),
+                "reason": (
+                    f"Invalid local date range: start ({r_start.isoformat()}) > end ({r_end.isoformat()})."
+                ),
+            }
+        if r_start < canonical_start_date <= r_end:
+            return {
+                "status": "PENDING_CUTOFF_REVIEW",
+                "spans_canonical_cutoff": True,
+                "canonical_start_date": canonical_start_date.isoformat(),
+                "candidate_date_range": [r_start.isoformat(), r_end.isoformat()],
+                "reason": (
+                    f"Date uncertainty range [{r_start.isoformat()} .. {r_end.isoformat()}] spans the "
+                    f"canonical accounting cutoff ({canonical_start_date.isoformat()}). Left for review "
+                    "until the verified local accounting date is established."
+                ),
+            }
+
+    if tx.bank_timestamp and not (tx.local_timezone or tx.utc_offset):
+        bank_utc = _parse_bank_timestamp_to_utc(tx.bank_timestamp, tx.bank_timezone)
+        if bank_utc is not None:
+            min_local_d = (bank_utc + timedelta(hours=-12)).date()
+            max_local_d = (bank_utc + timedelta(hours=14)).date()
+            if min_local_d < canonical_start_date <= max_local_d:
+                return {
+                    "status": "PENDING_CUTOFF_REVIEW",
+                    "spans_canonical_cutoff": True,
+                    "canonical_start_date": canonical_start_date.isoformat(),
+                    "bank_timestamp": tx.bank_timestamp,
+                    "possible_local_date_range": [min_local_d.isoformat(), max_local_d.isoformat()],
+                    "reason": (
+                        f"Bank timestamp '{tx.bank_timestamp}' lacks a verified physical local timezone/offset "
+                        f"and possible local dates [{min_local_d.isoformat()} .. {max_local_d.isoformat()}] "
+                        f"span canonical cutoff {canonical_start_date.isoformat()}. Left for review until "
+                        "the verified local accounting date is established."
+                    ),
+                }
+    return None
+
+
+def _is_provably_earlier_than(
+    new_tx: TransactionRecord,
+    new_utc: Optional[datetime],
+    ex_date: date,
+    ex_time: Optional[time],
+    ex_tp: str,
+    ex_tr_start: Optional[time],
+    ex_utc: Optional[datetime],
+) -> bool:
+    """Return True strictly when `new_tx` provably precedes an existing committed transaction."""
+    if new_utc is not None and ex_utc is not None:
+        return new_utc < ex_utc
+    if new_tx.local_date != ex_date:
+        return new_tx.local_date < ex_date
+    ex_earliest = (
+        ex_time
+        if (ex_tp == "exact" and ex_time is not None)
+        else (ex_tr_start if (ex_tp == "time_range" and ex_tr_start is not None) else time(0, 0, 0))
+    )
+    return new_tx.latest_possible_time() < ex_earliest
+
+
 def check_chronological_order_for_account(
     paths: ProjectPaths,
     account: AccountRecord,
@@ -421,7 +541,6 @@ def check_chronological_order_for_account(
         local_timezone=tx.local_timezone,
         utc_offset=tx.utc_offset,
     )
-    tx_naive = datetime.combine(tx.local_date, tx.local_time)
 
     wb_tx_pairs: List[Tuple[Path, List[TransactionRecord]]] = []
     cached_latest_entries: List[Tuple[Path, Dict[str, Any]]] = []
@@ -460,24 +579,26 @@ def check_chronological_order_for_account(
     later_txs: List[Dict[str, Any]] = []
     for wb_path, lt in cached_latest_entries:
         ex_dt = date.fromisoformat(lt["local_date"])
-        ex_tm = time.fromisoformat(lt["local_time"])
+        ex_tp = str(lt.get("time_precision") or "exact")
+        ex_tm = time.fromisoformat(lt["local_time"]) if lt.get("local_time") else None
+        ex_tr_s = (
+            time.fromisoformat(lt["local_time_range_start"])
+            if lt.get("local_time_range_start")
+            else None
+        )
         ex_utc = _resolve_verified_utc(
             local_date_val=ex_dt,
             local_time_val=ex_tm,
             local_timezone=lt.get("local_timezone"),
             utc_offset=lt.get("utc_offset"),
         )
-        is_earlier = (
-            tx_utc < ex_utc
-            if (tx_utc is not None and ex_utc is not None)
-            else tx_naive < datetime.combine(ex_dt, ex_tm)
-        )
-        if is_earlier:
+        if _is_provably_earlier_than(tx, tx_utc, ex_dt, ex_tm, ex_tp, ex_tr_s, ex_utc):
             later_txs.append(
                 {
                     "transaction_id": lt["transaction_id"],
                     "local_date": lt["local_date"],
-                    "local_time": lt["local_time"],
+                    "local_time": lt.get("local_time"),
+                    "time_precision": ex_tp,
                     "income_cycle": lt["income_cycle"],
                     "balance_before": lt["balance_before"],
                     "balance_after": lt["balance_after"],
@@ -492,16 +613,15 @@ def check_chronological_order_for_account(
                 local_timezone=ex.local_timezone,
                 utc_offset=ex.utc_offset,
             )
-            if tx_utc is not None and ex_utc is not None:
-                is_earlier = tx_utc < ex_utc
-            else:
-                is_earlier = tx_naive < datetime.combine(ex.local_date, ex.local_time)
-            if is_earlier:
+            if _is_provably_earlier_than(
+                tx, tx_utc, ex.local_date, ex.local_time, ex.time_precision, ex.local_time_range_start, ex_utc
+            ):
                 later_txs.append(
                     {
                         "transaction_id": ex.transaction_id,
                         "local_date": ex.local_date.isoformat(),
-                        "local_time": ex.local_time.strftime("%H:%M:%S"),
+                        "local_time": ex.observed_time_iso(),
+                        "time_precision": ex.time_precision,
                         "income_cycle": ex.income_cycle,
                         "balance_before": str(quantize_money(ex.balance_before)),
                         "balance_after": str(quantize_money(ex.balance_after)),
@@ -512,6 +632,8 @@ def check_chronological_order_for_account(
     if not later_txs:
         return None
 
+    tx_time_label = tx.observed_time_display() or f"[{tx.time_precision}]"
+    latest_time_label = later_txs[-1].get("local_time") or f"[{later_txs[-1].get('time_precision', 'date_only')}]"
     return {
         "status": "PENDING_HISTORICAL_RECONCILIATION",
         "out_of_order_detected": True,
@@ -519,14 +641,15 @@ def check_chronological_order_for_account(
         "account_display": account.display_name,
         "transaction_id": tx.transaction_id,
         "actual_local_date": tx.local_date.isoformat(),
-        "actual_local_time": tx.local_time.strftime("%H:%M:%S"),
+        "actual_local_time": tx.observed_time_iso(),
+        "time_precision": tx.time_precision,
         "conflicting_later_transactions": later_txs,
         "reason": (
             f"Late-discovered / out-of-order transaction '{tx.transaction_id}' dated "
-            f"{tx.local_date.isoformat()} {tx.local_time.strftime('%H:%M:%S')} precedes "
+            f"{tx.local_date.isoformat()} {tx_time_label} precedes "
             f"{len(later_txs)} already-committed transaction(s) on {account.display_name} "
             f"(latest: Tx {later_txs[-1]['transaction_id']} on {later_txs[-1]['local_date']} "
-            f"{later_txs[-1]['local_time']}). Refusing to silently append into the wrong historical "
+            f"{latest_time_label}). Refusing to silently append into the wrong historical "
             "balance sequence; transaction retains its actual date and permanent ID pending owner "
             "historical balance-reconciliation policy."
         ),
@@ -662,6 +785,8 @@ def build_accounting_preview(
     *,
     counterparty_tx: Optional[TransactionRecord] = None,
     counterparty_opening_balance: Optional[Decimal] = None,
+    additional_legs: Optional[List[TransactionRecord]] = None,
+    additional_opening_balances: Optional[Dict[str, Decimal]] = None,
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
@@ -697,14 +822,28 @@ def build_accounting_preview(
             f"{acc.display_name} is denominated in '{acc.currency}'."
         )
 
+    declined_rejected = False
+    pay_st = str(tx.payment_status or "").strip().lower()
+    if pay_st in DECLINED_PAYMENT_STATUSES:
+        declined_rejected = True
+        report.add_error(
+            f"Declined/failed payment (payment_status='{pay_st}') produces no posted cash movement "
+            "or spending and must NOT be committed or consume a canonical transaction number."
+        )
+
     if not tx.country or not tx.country.strip():
         report.add_error("Physical transaction country is unknown/blank. Explicit verification required.")
     if not tx.income_cycle or not tx.income_cycle.strip() or "Uninitialized" in tx.income_cycle:
         report.add_error("Income cycle is unknown/uninitialized. Confirm an explicit income cycle.")
     if tx.local_date is None:
         report.add_error("Local transaction date is unknown. Explicit verification required.")
-    if tx.local_time is None:
-        report.add_error("Local transaction time is unknown. Explicit verification required.")
+    if tx.time_precision == "exact" and tx.local_time is None:
+        report.add_error("Local transaction time is unknown. Explicit verification required (or specify time_precision='date_only'/'time_range').")
+    elif tx.time_precision == "time_range":
+        if tx.local_time_range_start is None or tx.local_time_range_end is None:
+            report.add_error("time_precision='time_range' requires both local_time_range_start and local_time_range_end.")
+        elif tx.local_time_range_start > tx.local_time_range_end:
+            report.add_error("local_time_range_start must not exceed local_time_range_end.")
     if tx.utc_offset:
         try:
             validate_utc_offset(tx.utc_offset)
@@ -715,6 +854,12 @@ def build_accounting_preview(
             validate_utc_offset(counterparty_tx.utc_offset)
         except ValueError as exc:
             report.add_error(f"Counterparty {exc}")
+    for add_leg in (additional_legs or []):
+        if add_leg.utc_offset:
+            try:
+                validate_utc_offset(add_leg.utc_offset)
+            except ValueError as exc:
+                report.add_error(f"Additional leg ({add_leg.account_id}) {exc}")
 
     # Single canonical scan shared across ID validation, chronology, duplicate evidence, and obligations
     scan = (
@@ -733,11 +878,17 @@ def build_accounting_preview(
     if compat["canonical_start_date"] is not None:
         canonical_start_date = date.fromisoformat(compat["canonical_start_date"])
 
+    pending_cutoff_review = check_cutoff_date_uncertainty(tx, canonical_start_date)
+    if pending_cutoff_review is not None:
+        report.add_error(pending_cutoff_review["reason"])
+
     if tx.local_date is not None and canonical_start_date is not None:
         if not is_date_canonical(tx.local_date, canonical_start_date):
             tx.is_canonical = False
             if counterparty_tx is not None:
                 counterparty_tx.is_canonical = False
+            for add_leg in (additional_legs or []):
+                add_leg.is_canonical = False
             if parse_canonical_tx_number(tx.transaction_id) is not None:
                 report.add_error(
                     f"Historical transaction dated {tx.local_date} (< {canonical_start_date}) "
@@ -747,6 +898,8 @@ def build_accounting_preview(
             tx.is_canonical = True
             if counterparty_tx is not None:
                 counterparty_tx.is_canonical = True
+            for add_leg in (additional_legs or []):
+                add_leg.is_canonical = True
 
     if start_new_income_cycle:
         if tx.transaction_type != "income_regular_allowance":
@@ -786,7 +939,22 @@ def build_accounting_preview(
                 report.add_error(str(exc))
 
     cp_acc = registry.get_account(counterparty_tx.account_id) if counterparty_tx is not None else None
-    if tx.transaction_type in TRANSFER_TRANSACTION_TYPES or counterparty_tx is not None:
+    all_event_legs: List[TransactionRecord] = [tx]
+    if counterparty_tx is not None:
+        all_event_legs.append(counterparty_tx)
+    if additional_legs:
+        all_event_legs.extend(additional_legs)
+    is_multi_leg = len(all_event_legs) > 2 or any(l.event_leg_count is not None for l in all_event_legs)
+    if is_multi_leg:
+        all_accs_map = {a.account_id: a for a in registry.list_accounts(include_closed=True)}
+        for ml_err in validate_multi_leg_event(
+            all_event_legs,
+            accounts_by_id=all_accs_map,
+            require_active_accounts=True,
+            require_exchange_rate=True,
+        ):
+            report.add_error(ml_err)
+    elif tx.transaction_type in TRANSFER_TRANSACTION_TYPES or counterparty_tx is not None:
         for tr_err in validate_transfer_pair(
             tx,
             counterparty_tx,
@@ -818,6 +986,30 @@ def build_accounting_preview(
             "actual_account_movement": f"{quantize_money(counterparty_tx.verified_total):.2f} {counterparty_tx.currency}",
             "balance_after": f"{quantize_money(counterparty_tx.balance_after):.2f} {counterparty_tx.currency}",
         }
+
+    additional_leg_summaries: List[Dict[str, Any]] = []
+    add_open_map = additional_opening_balances or {}
+    for add_leg in (additional_legs or []):
+        add_acc = registry.get_account(add_leg.account_id)
+        if add_acc is None:
+            report.add_error(f"Additional leg account '{add_leg.account_id}' not found in Account Registry.")
+            continue
+        _, add_ooo = _validate_leg_preview(
+            paths, catalog, add_acc, add_leg, add_open_map.get(add_acc.account_id), report,
+            is_counterparty=True, canonical_start_date=canonical_start_date, _canonical_scan=scan,
+        )
+        if add_ooo is not None and pending_resolution is None:
+            pending_resolution = add_ooo
+        additional_leg_summaries.append(
+            {
+                "account": f"{add_acc.account_id} — {add_acc.display_name} ({add_acc.currency})",
+                "role": add_leg.event_leg_role,
+                "flow_direction": add_leg.flow_direction,
+                "balance_before": f"{quantize_money(add_leg.balance_before):.2f} {add_leg.currency}",
+                "actual_account_movement": f"{quantize_money(add_leg.verified_total):.2f} {add_leg.currency}",
+                "balance_after": f"{quantize_money(add_leg.balance_after):.2f} {add_leg.currency}",
+            }
+        )
 
     if source_evidence_files:
         try:
@@ -864,10 +1056,119 @@ def build_accounting_preview(
             o for o in all_obs_preview
             if o["obligation"].status not in CLOSED_OBLIGATION_STATUSES
         ]
+        if tx.transaction_type == "purchase":
+            dep_items_sum = quantize_money(
+                sum(
+                    (
+                        quantize_money(it.final_price)
+                        for it in tx.items
+                        if (it.category or "").strip() == "Refundable Deposits"
+                        and (it.subcategory or "").strip() == "Deposit Paid"
+                    ),
+                    ZERO,
+                )
+            )
+            dep_obs_sum = quantize_money(
+                sum(
+                    (
+                        quantize_money(ob.original_amount)
+                        for ob in tx.obligations
+                        if ob.obligation_type == "deposit_recoverable"
+                        and ob.currency.upper() == tx.currency.upper()
+                    ),
+                    ZERO,
+                )
+            )
+            if dep_items_sum > ZERO and dep_obs_sum == ZERO:
+                report.add_error(
+                    f"Transaction includes Refundable Deposits / Deposit Paid item(s) totaling "
+                    f"{dep_items_sum:.2f} {tx.currency} without a matching 'deposit_recoverable' obligation."
+                )
+            elif dep_items_sum > ZERO and dep_obs_sum != dep_items_sum:
+                report.add_error(
+                    f"Refundable Deposits / Deposit Paid item total ({dep_items_sum:.2f} {tx.currency}) "
+                    f"does not match 'deposit_recoverable' obligation total ({dep_obs_sum:.2f} {tx.currency})."
+                )
+
+        if tx.transaction_type == "money_in_transit_sent":
+            if tx.flow_direction != "outgoing":
+                report.add_error(
+                    f"Transaction type 'money_in_transit_sent' must have flow_direction='outgoing', got '{tx.flow_direction}'."
+                )
+            transit_obs = [
+                ob for ob in tx.obligations
+                if ob.obligation_type == "money_in_transit" and ob.currency.upper() == tx.currency.upper()
+            ]
+            if not transit_obs:
+                report.add_error(
+                    "Transaction type 'money_in_transit_sent' requires an explicit 'money_in_transit' "
+                    "obligation recording ONLY the owner's verified amount in transit."
+                )
+            else:
+                transit_sum = quantize_money(sum((quantize_money(o.original_amount) for o in transit_obs), ZERO))
+                if transit_sum != quantize_money(tx.verified_total):
+                    report.add_error(
+                        f"Money-in-transit obligation total ({transit_sum:.2f} {tx.currency}) must match "
+                        f"verified amount sent ({quantize_money(tx.verified_total):.2f} {tx.currency}); "
+                        "do not record an unowned intermediary account's full balance."
+                    )
+
+        if tx.transaction_type == "money_in_transit_received":
+            if tx.flow_direction != "incoming":
+                report.add_error(
+                    f"Transaction type 'money_in_transit_received' must have flow_direction='incoming', got '{tx.flow_direction}'."
+                )
+            if not settlement_targets:
+                report.add_error(
+                    "Transaction type 'money_in_transit_received' must link via settlement_targets "
+                    "to an open 'money_in_transit' obligation from the deposit event."
+                )
+
+        if tx.transaction_type == "refund_pending":
+            if tx.flow_direction != "non_monetary":
+                report.add_error(
+                    f"Transaction type 'refund_pending' must have flow_direction='non_monetary', got '{tx.flow_direction}'."
+                )
+            if not tx.related_transaction_ids:
+                report.add_error(
+                    "Transaction type 'refund_pending' must reference the original purchase transaction ID in related_transaction_ids."
+                )
+            pend_obs = [
+                ob for ob in tx.obligations
+                if ob.obligation_type == "refund_pending" and ob.currency.upper() == tx.currency.upper()
+            ]
+            if not pend_obs:
+                report.add_error(
+                    "Transaction type 'refund_pending' requires an explicit 'refund_pending' obligation "
+                    "matching the expected refund amount."
+                )
+            else:
+                pend_sum = quantize_money(sum((quantize_money(o.original_amount) for o in pend_obs), ZERO))
+                if pend_sum != quantize_money(tx.verified_total):
+                    report.add_error(
+                        f"Pending refund obligation total ({pend_sum:.2f} {tx.currency}) must match "
+                        f"expected refund amount ({quantize_money(tx.verified_total):.2f} {tx.currency})."
+                    )
+
+        if tx.bank_recipient_name and not tx.attribution_confirmed:
+            if tx.transaction_type in (
+                *IN_TRANSIT_TRANSACTION_TYPES,
+                "shared_payment_repayment_paid",
+                "loan_repayment_paid",
+                "shared_payment_reimbursement",
+                "loan_repayment_received",
+                "deposit_returned",
+            ):
+                report.add_error(
+                    f"Displayed bank recipient name '{tx.bank_recipient_name}' alone is insufficient attribution. "
+                    "Explicitly verify the economic counterparty/purpose and confirm attribution (`attribution_confirmed=True`)."
+                )
+
         if settlement_targets:
             applied_by_ob: Dict[Tuple[str, str], Decimal] = {}
             seen_target_events: set[Tuple[str, str, str]] = set()
             norm_cur_tx_id = normalize_tx_id(tx.transaction_id)
+            total_settled_this_tx = ZERO
             for st in settlement_targets:
                 is_forf = bool(st.get("is_forfeiture", False))
                 is_wo = bool(st.get("is_write_off", False))
@@ -931,6 +1232,27 @@ def build_accounting_preview(
                         f"Settlement currency mismatch for {ob_id}: obligation is {ob_obj.currency}, "
                         f"settlement transaction is {tx.currency}."
                     )
+                if tx.transaction_type == "money_in_transit_received" and ob_obj.obligation_type != "money_in_transit":
+                    report.add_error(
+                        f"Transaction 'money_in_transit_received' can only settle 'money_in_transit' obligations, "
+                        f"got '{ob_obj.obligation_type}' on {ob_id}."
+                    )
+                if tx.transaction_type == "shared_payment_repayment_paid" and ob_obj.obligation_type != "payable_shared":
+                    report.add_error(
+                        f"Transaction 'shared_payment_repayment_paid' must settle a 'payable_shared' obligation, "
+                        f"got '{ob_obj.obligation_type}' on {ob_id}."
+                    )
+                if tx.transaction_type == "loan_repayment_paid" and ob_obj.obligation_type != "loan_payable":
+                    report.add_error(
+                        f"Transaction 'loan_repayment_paid' must settle a 'loan_payable' obligation, "
+                        f"got '{ob_obj.obligation_type}' on {ob_id}."
+                    )
+                if tx.transaction_type in ("refund_full", "refund_partial") and ob_obj.obligation_type != "refund_pending":
+                    report.add_error(
+                        f"Posted refund '{tx.transaction_type}' can only settle 'refund_pending' obligations, "
+                        f"got '{ob_obj.obligation_type}' on {ob_id}."
+                    )
+                total_settled_this_tx = quantize_money(total_settled_this_tx + amt)
                 key = (orig_tid, ob_id)
                 applied_by_ob[key] = quantize_money(applied_by_ob.get(key, ZERO) + amt)
                 if applied_by_ob[key] > ob_obj.remaining_amount:
@@ -938,6 +1260,14 @@ def build_accounting_preview(
                         f"Settlement amount ({applied_by_ob[key]:.2f} {ob_obj.currency}) exceeds "
                         f"remaining balance ({ob_obj.remaining_amount:.2f} {ob_obj.currency}) on {ob_id}."
                     )
+            if (
+                tx.transaction_type == "money_in_transit_received"
+                and total_settled_this_tx != quantize_money(tx.verified_total)
+            ):
+                report.add_error(
+                    f"Money-in-transit arrival total ({quantize_money(tx.verified_total):.2f} {tx.currency}) "
+                    f"must equal sum of settled in-transit amounts ({total_settled_this_tx:.2f} {tx.currency})."
+                )
     except Exception as exc:
         report.add_error(
             f"Cannot scan canonical obligations across account workbooks: {type(exc).__name__}: {exc}"
@@ -990,7 +1320,20 @@ def build_accounting_preview(
         "start_new_income_cycle": start_new_income_cycle,
         "flow_direction": tx.flow_direction,
         "local_date": tx.local_date.isoformat(),
-        "local_time": tx.local_time.strftime("%H:%M:%S"),
+        "local_time": tx.observed_time_iso(),
+        "time_precision": tx.time_precision,
+        **(
+            {
+                "local_time_range_start": tx.local_time_range_start.strftime("%H:%M:%S"),
+                "local_time_range_end": tx.local_time_range_end.strftime("%H:%M:%S"),
+            }
+            if (
+                tx.time_precision == "time_range"
+                and tx.local_time_range_start is not None
+                and tx.local_time_range_end is not None
+            )
+            else {}
+        ),
         "country": tx.country,
         "local_timezone": tx.local_timezone,
         "utc_offset": tx.utc_offset,
@@ -1015,9 +1358,12 @@ def build_accounting_preview(
         "total_tax": math_report.checks.get("calculated_tax"),
         "balance_after": f"{quantize_money(tx.balance_after):.2f} {tx.currency}",
         "counterparty_leg": cp_preview_summary,
+        **({"additional_legs": additional_leg_summaries} if additional_leg_summaries else {}),
         "new_obligations": [o.to_dict() for o in tx.obligations],
         "existing_open_obligations": outstanding_summary,
         "pending_resolution": pending_resolution,
+        **({"pending_cutoff_review": pending_cutoff_review} if pending_cutoff_review is not None else {}),
+        **({"declined_payment_rejected": True} if declined_rejected else {}),
         "travel_hint": (
             {
                 "country": travel_hint.country,
@@ -1175,6 +1521,7 @@ def _plan_and_start_commit_session(
     tx: TransactionRecord,
     *,
     counterparty_tx: Optional[TransactionRecord],
+    additional_leg_specs: Optional[List[Tuple[TransactionRecord, AccountRecord, Path, Path, Optional[Decimal]]]] = None,
     settlement_targets: Optional[List[Dict[str, Any]]],
     start_new_income_cycle: bool,
     source_evidence_files: List[Tuple[EvidenceItem, Path]],
@@ -1184,11 +1531,13 @@ def _plan_and_start_commit_session(
     cp_wb_path: Optional[Path],
     cp_ev_dir: Optional[Path],
     pre_scan: Dict[str, Any],
-) -> Tuple[TemporaryRollbackSession, set[int], Optional[Path], List[Path], List[Path], Path, Optional[Path], Path]:
+) -> Tuple[TemporaryRollbackSession, set[int], Optional[Path], List[Path], List[Path], Path, Optional[Path], List[Path], Path]:
     """Build complete pre-mutation target plan and start the crash-safe rollback session."""
     affected_master_years = {tx.year}
     if counterparty_tx is not None:
         affected_master_years.add(counterparty_tx.year)
+    for add_tx, _, _, _, _ in (additional_leg_specs or []):
+        affected_master_years.add(add_tx.year)
 
     settlement_snapshot_paths: List[Path] = []
     settlement_planned_created_jsons: List[Path] = []
@@ -1260,6 +1609,15 @@ def _plan_and_start_commit_session(
                 ],
                 cycle_provision_new_dirs,
             )
+    for add_tx, add_acc, add_wb_p, _, _ in (additional_leg_specs or []):
+        if not add_wb_p.exists():
+            _collect_new_dirs(
+                [
+                    paths.account_evidence_dir(add_acc.relative_folder, add_tx.year),
+                    paths.account_statements_dir(add_acc.relative_folder, add_tx.year),
+                ],
+                cycle_provision_new_dirs,
+            )
     for m_year in sorted(affected_master_years):
         m_wb = paths.master_workbook(m_year)
         if not m_wb.exists():
@@ -1268,6 +1626,8 @@ def _plan_and_start_commit_session(
         skip_ids = {tx.account_id}
         if counterparty_tx is not None:
             skip_ids.add(counterparty_tx.account_id)
+        for add_tx, _, _, _, _ in (additional_leg_specs or []):
+            skip_ids.add(add_tx.account_id)
         for other_acc in registry.list_accounts(include_closed=False):
             if other_acc.account_id not in skip_ids:
                 o_wb = paths.account_workbook(other_acc.relative_folder, tx.year)
@@ -1288,6 +1648,10 @@ def _plan_and_start_commit_session(
         if (counterparty_tx is not None and cp_ev_dir is not None)
         else None
     )
+    planned_additional_jsons = [
+        transaction_json_path(add_ev_dir, add_tx)
+        for add_tx, _, _, add_ev_dir, _ in (additional_leg_specs or [])
+    ]
     appr_path = approval_file_path(paths, commit_approval_id)
 
     session = TemporaryRollbackSession(paths, tx.transaction_id, tx.account_id)
@@ -1295,6 +1659,7 @@ def _plan_and_start_commit_session(
         extra_meta={
             "account_id": tx.account_id,
             "counterparty_account_id": counterparty_tx.account_id if counterparty_tx else None,
+            "additional_account_ids": [add_tx.account_id for add_tx, _, _, _, _ in (additional_leg_specs or [])],
             "year": tx.year,
             "affected_master_years": sorted(affected_master_years),
             "settlement_target_obligations": [
@@ -1324,6 +1689,7 @@ def _plan_and_start_commit_session(
         settlement_snapshot_paths,
         planned_primary_json,
         planned_cp_json,
+        planned_additional_jsons,
         appr_path,
     )
 
@@ -1339,9 +1705,11 @@ def commit_transaction(
     commit_approval_id: Optional[str] = None,
     deletion_approval_id: Optional[str] = None,
     counterparty_tx: Optional[TransactionRecord] = None,
+    additional_legs: Optional[List[TransactionRecord]] = None,
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
     opening_balance_if_uninitialized: Optional[Decimal] = None,
     counterparty_opening_balance: Optional[Decimal] = None,
+    additional_opening_balances: Optional[Dict[str, Decimal]] = None,
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
     operator_mode: str = "manual",
@@ -1369,6 +1737,10 @@ def commit_transaction(
     if counterparty_tx is not None:
         counterparty_tx.transaction_id = normalize_tx_id(counterparty_tx.transaction_id)
         assign_item_ids(counterparty_tx.transaction_id, counterparty_tx.items)
+    additional_legs_list: List[TransactionRecord] = list(additional_legs or [])
+    for add_leg in additional_legs_list:
+        add_leg.transaction_id = normalize_tx_id(add_leg.transaction_id)
+        assign_item_ids(add_leg.transaction_id, add_leg.items)
 
     # Reconcile standardized filenames to final approved transaction details while keeping original_filename
     source_evidence_files = reconcile_evidence_filenames(tx, source_evidence_files)
@@ -1387,9 +1759,11 @@ def commit_transaction(
         "tx": tx,
         "source_evidence_files": source_evidence_files,
         "counterparty_tx": counterparty_tx,
+        "additional_legs": additional_legs_list or None,
         "settlement_targets": settlement_targets,
         "opening_balance_if_uninitialized": opening_balance_if_uninitialized,
         "counterparty_opening_balance": counterparty_opening_balance,
+        "additional_opening_balances": additional_opening_balances,
         "start_new_income_cycle": start_new_income_cycle,
         "previous_income_cycle": previous_income_cycle,
     }
@@ -1452,6 +1826,8 @@ def commit_transaction(
             opening_balance_if_uninitialized=opening_balance_if_uninitialized,
             counterparty_tx=counterparty_tx,
             counterparty_opening_balance=counterparty_opening_balance,
+            additional_legs=additional_legs_list or None,
+            additional_opening_balances=additional_opening_balances,
             settlement_targets=settlement_targets,
             start_new_income_cycle=start_new_income_cycle,
             previous_income_cycle=previous_income_cycle,
@@ -1478,6 +1854,20 @@ def commit_transaction(
             if (cp_acc and counterparty_tx)
             else None
         )
+        add_open_map = additional_opening_balances or {}
+        additional_leg_specs: List[Tuple[TransactionRecord, AccountRecord, Path, Path, Optional[Decimal]]] = []
+        for add_leg in additional_legs_list:
+            add_acc = registry.get_account(add_leg.account_id)
+            assert add_acc is not None
+            additional_leg_specs.append(
+                (
+                    add_leg,
+                    add_acc,
+                    paths.account_workbook(add_acc.relative_folder, add_leg.year),
+                    paths.account_evidence_dir(add_acc.relative_folder, add_leg.year),
+                    add_open_map.get(add_acc.account_id),
+                )
+            )
 
         (
             session,
@@ -1487,12 +1877,14 @@ def commit_transaction(
             settlement_snapshot_paths,
             planned_primary_json,
             planned_cp_json,
+            planned_additional_jsons,
             appr_path,
         ) = _plan_and_start_commit_session(
             paths,
             registry,
             tx,
             counterparty_tx=counterparty_tx,
+            additional_leg_specs=additional_leg_specs,
             settlement_targets=settlement_targets,
             start_new_income_cycle=start_new_income_cycle,
             source_evidence_files=source_evidence_files,
@@ -1510,6 +1902,8 @@ def commit_transaction(
             session.snapshot_existing_file(wb_path)
             if cp_wb_path is not None:
                 session.snapshot_existing_file(cp_wb_path)
+            for _, _, add_wb_p, _, _ in additional_leg_specs:
+                session.snapshot_existing_file(add_wb_p)
             for c_wb in cycle_provision_workbooks:
                 session.snapshot_existing_file(c_wb)
             for s_path in settlement_snapshot_paths:
@@ -1528,6 +1922,8 @@ def commit_transaction(
             session.register_planned_created_file(planned_primary_json)
             if planned_cp_json is not None:
                 session.register_planned_created_file(planned_cp_json)
+            for add_jp in planned_additional_jsons:
+                session.register_planned_created_file(add_jp)
 
             session.update_stage("STAGED")
             _emit_step("STAGED")
@@ -1538,6 +1934,7 @@ def commit_transaction(
             final_html_path: Optional[Path] = None
             proof_link_primary: Optional[str] = None
             proof_link_cp: Optional[str] = None
+            proof_links_additional: Dict[str, Optional[str]] = {}
 
             if source_evidence_files and planned_html_path is not None:
                 final_html_path = planned_html_path
@@ -1575,6 +1972,12 @@ def commit_transaction(
                     counterparty_tx.html_proof_sha256 = staged_sha
                     counterparty_tx.canonical_evidence_account_id = tx.account_id
                     proof_link_cp = paths.relative_hyperlink(cp_wb_path, final_html_path)
+                for add_leg, _, add_wb_p, _, _ in additional_leg_specs:
+                    add_leg.evidence = updated_ev
+                    add_leg.html_proof_relative_path = tx.html_proof_relative_path
+                    add_leg.html_proof_sha256 = staged_sha
+                    add_leg.canonical_evidence_account_id = tx.account_id
+                    proof_links_additional[add_leg.account_id] = paths.relative_hyperlink(add_wb_p, final_html_path)
 
                 session.update_stage("HTML_GENERATED")
                 _emit_step("HTML_GENERATED")
@@ -1593,6 +1996,8 @@ def commit_transaction(
             }
             if counterparty_tx is not None:
                 counterparty_tx.owner_approval = dict(tx.owner_approval)
+            for add_leg, _, _, _, _ in additional_leg_specs:
+                add_leg.owner_approval = dict(tx.owner_approval)
 
             # 3. Update canonical primary account Excel workbook atomically
             if not wb_path.exists():
@@ -1601,6 +2006,10 @@ def commit_transaction(
             if cp_acc is not None and counterparty_tx is not None and cp_wb_path is not None and not cp_wb_path.exists():
                 paths.account_evidence_dir(cp_acc.relative_folder, counterparty_tx.year).mkdir(parents=True, exist_ok=True)
                 paths.account_statements_dir(cp_acc.relative_folder, counterparty_tx.year).mkdir(parents=True, exist_ok=True)
+            for add_leg, add_acc, add_wb_p, _, _ in additional_leg_specs:
+                if not add_wb_p.exists():
+                    paths.account_evidence_dir(add_acc.relative_folder, add_leg.year).mkdir(parents=True, exist_ok=True)
+                    paths.account_statements_dir(add_acc.relative_folder, add_leg.year).mkdir(parents=True, exist_ok=True)
             verified_lo_shas: set[Tuple[Path, str]] = set()
             eff_prev_cycle = previous_income_cycle or registry.get_state("Current Active Income Cycle") or None
             carry_sheet = (
@@ -1630,7 +2039,7 @@ def commit_transaction(
                     status="COMMITTED",
                     source_fingerprint=ev_fp,
                     local_date_str=tx.local_date.isoformat(),
-                    local_time_str=tx.local_time.strftime("%H:%M:%S"),
+                    local_time_str=tx.observed_time_display(),
                     original_filenames=[ev.original_filename for ev, _ in source_evidence_files],
                     canonical_txs=pre_scan["occurrences"],
                 )
@@ -1642,7 +2051,7 @@ def commit_transaction(
             if simulate_interrupt_at_stage in ("PRIMARY_COMMITTED", "COMMITTED"):
                 raise InterruptedError(f"Simulated interruption at {simulate_interrupt_at_stage}.")
 
-            # 4. Update counterparty canonical workbook if transfer/FX
+            # 4. Update counterparty & any additional multi-leg canonical workbooks atomically
             if counterparty_tx is not None and cp_acc is not None and cp_wb_path is not None:
                 verified_lo_shas.add(
                     _write_account_leg_workbook(
@@ -1661,12 +2070,38 @@ def commit_transaction(
                 if simulate_interrupt_at_stage == "COUNTERPARTY_COMMITTED":
                     raise InterruptedError("Simulated interruption at COUNTERPARTY_COMMITTED.")
 
+            additional_wb_rels: List[str] = []
+            for add_idx, (add_leg, add_acc, add_wb_p, _, add_open) in enumerate(additional_leg_specs):
+                verified_lo_shas.add(
+                    _write_account_leg_workbook(
+                        add_wb_p,
+                        add_acc,
+                        add_leg,
+                        opening_balance=add_open,
+                        carry_sheet=carry_sheet,
+                        proof_link=proof_links_additional.get(add_leg.account_id),
+                        draw_connections=False,
+                        error_label=f"Additional leg ({add_acc.account_id})",
+                        on_after_save=(lambda i=add_idx: _emit_step(f"AFTER_ADDITIONAL_LEG_{i}_WB")),
+                    )
+                )
+                additional_wb_rels.append(paths.to_relative_posix(add_wb_p))
+                stage_tok = f"ADDITIONAL_LEG_{add_idx}_COMMITTED"
+                if simulate_interrupt_at_stage == stage_tok:
+                    raise InterruptedError(f"Simulated interruption at {stage_tok}.")
+            if additional_leg_specs:
+                session.update_stage("COUNTERPARTY_COMMITTED")
+                if simulate_interrupt_at_stage == "COUNTERPARTY_COMMITTED":
+                    raise InterruptedError("Simulated interruption at COUNTERPARTY_COMMITTED.")
+
             # 4b. Provision confirmed new income cycle consistently across ALL other active accounts (Section 10)
             provisioned_cycle_accounts: List[str] = []
             if start_new_income_cycle:
                 skip_ids = {tx.account_id}
                 if counterparty_tx is not None:
                     skip_ids.add(counterparty_tx.account_id)
+                for add_leg, _, _, _, _ in additional_leg_specs:
+                    skip_ids.add(add_leg.account_id)
                 provisioned_cycle_accounts = _provision_new_income_cycle_across_accounts(
                     paths,
                     registry,
@@ -1708,6 +2143,11 @@ def commit_transaction(
             if counterparty_tx is not None and cp_ev_dir is not None:
                 cp_json_path = write_transaction_json(cp_ev_dir, counterparty_tx)
                 _emit_step("AFTER_CP_JSON")
+            additional_json_rels: List[str] = []
+            for add_idx, (add_leg, _, _, add_ev_dir, _) in enumerate(additional_leg_specs):
+                add_jp = write_transaction_json(add_ev_dir, add_leg)
+                additional_json_rels.append(paths.to_relative_posix(add_jp))
+                _emit_step(f"AFTER_ADDITIONAL_LEG_{add_idx}_JSON")
 
             session.update_stage("JSON_WRITTEN")
             if simulate_interrupt_at_stage == "JSON_WRITTEN":
@@ -1810,6 +2250,7 @@ def commit_transaction(
                 "html_proof_sha256": tx.html_proof_sha256,
                 "counterparty_workbook": paths.to_relative_posix(cp_wb_path) if cp_wb_path else None,
                 "counterparty_json": paths.to_relative_posix(cp_json_path) if cp_json_path else None,
+                **({"additional_workbooks": additional_wb_rels, "additional_jsons": additional_json_rels} if additional_leg_specs else {}),
                 "provisioned_cycle_accounts": provisioned_cycle_accounts,
                 "settlement_updates": settlement_results,
                 "master_sync": master_sync_res,

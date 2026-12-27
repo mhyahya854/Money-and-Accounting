@@ -73,10 +73,12 @@ class RawEvidenceCandidate:
     def effective_time(self) -> Optional[time]:
         if self.standardized_info:
             t = self.standardized_info["time"]
-            try:
-                return time(int(t[0:2]), int(t[2:4]), int(t[4:6]))
-            except ValueError:
-                pass
+            if len(t) == 6 and t.isdigit():
+                try:
+                    return time(int(t[0:2]), int(t[2:4]), int(t[4:6]))
+                except ValueError:
+                    pass
+            return None
         return self.parsed.local_time if self.parsed else None
 
     @property

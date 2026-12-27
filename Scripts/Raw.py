@@ -18,7 +18,7 @@ import argparse
 import hashlib
 import json
 import sys
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -65,7 +65,10 @@ from accounting_core.recovery import (  # noqa: E402
     assert_no_unresolved_recovery_state,
 )
 from accounting_core.registry import AccountRegistry, CanonicalIntegrityError  # noqa: E402
-from accounting_core.travel import lookup_travel_location_verified  # noqa: E402
+from accounting_core.travel import (  # noqa: E402
+    _resolve_verified_utc,
+    lookup_travel_location_verified,
+)
 from accounting_core.workflow_engine import collect_existing_evidence_hashes  # noqa: E402
 
 METADATA_FILENAME = ".raw_metadata.json"
@@ -101,6 +104,39 @@ def _load_raw_metadata(raw_dir: Path) -> Dict[str, Any]:
 def _save_raw_metadata(raw_dir: Path, metadata: Dict[str, Any]) -> None:
     metadata["updated_at"] = datetime.now().isoformat(timespec="seconds")
     atomic_write_json(raw_dir / METADATA_FILENAME, metadata)
+
+
+def _parse_filename_time_opt(t_raw: str) -> Optional[time]:
+    if len(t_raw) == 6 and t_raw.isdigit():
+        return time(int(t_raw[0:2]), int(t_raw[2:4]), int(t_raw[4:6]))
+    return None
+
+
+def _check_cutoff_uncertainty_raw(
+    parsed: ParsedEvidenceInfo,
+    canonical_start_date: date,
+) -> Optional[str]:
+    """Leave bank-origin evidence for review if local accounting date uncertainty spans canonical cutoff."""
+    if parsed.local_date is None or parsed.local_time is None:
+        return None
+    if parsed.is_bank_origin_timestamp and (parsed.detected_utc_offset or parsed.detected_timezone):
+        utc_dt = _resolve_verified_utc(
+            local_date_val=parsed.local_date,
+            local_time_val=parsed.local_time,
+            local_timezone=parsed.detected_timezone,
+            utc_offset=parsed.detected_utc_offset,
+        )
+        if utc_dt is not None:
+            min_d = (utc_dt + timedelta(hours=-12)).date()
+            max_d = (utc_dt + timedelta(hours=14)).date()
+            if min_d < canonical_start_date <= max_d:
+                return (
+                    f"Bank-origin timestamp {parsed.local_date.isoformat()} "
+                    f"{parsed.local_time.strftime('%H:%M:%S')} ({parsed.detected_timezone or parsed.detected_utc_offset}) "
+                    f"spans canonical cutoff {canonical_start_date.isoformat()} across possible local dates "
+                    f"[{min_d.isoformat()} .. {max_d.isoformat()}]. Left for review until local accounting date is established."
+                )
+    return None
 
 
 def _check_foreign_bank_timestamp_conflict(
@@ -221,8 +257,7 @@ def _classify_raw_entry(
             if parsed.local_date is None and pf:
                 parsed.local_date = date.fromisoformat(pf["date"])
             if parsed.local_time is None and pf:
-                t_s = pf["time"]
-                parsed.local_time = time(int(t_s[0:2]), int(t_s[2:4]), int(t_s[4:6]))
+                parsed.local_time = _parse_filename_time_opt(pf["time"])
             if not parsed.evidence_type and pf:
                 parsed.evidence_type = pf["ev_type"]
             if parsed.local_date is not None and not is_date_canonical(parsed.local_date, canonical_start_date):
@@ -356,6 +391,11 @@ def _classify_raw_entry(
         )
 
     pending_reasons: List[str] = []
+    if parsed.is_declined:
+        pending_reasons.append(
+            f"declined/failed payment ('{parsed.declined_reason or 'declined'}') — "
+            "produces no posted movement and must not consume a canonical ID"
+        )
     if not ocr_res.is_complete:
         pending_reasons.append(
             f"incomplete PDF OCR ({len(ocr_res.processed_pages)}/{ocr_res.total_pages} pages)"
@@ -377,6 +417,10 @@ def _classify_raw_entry(
     if tz_conflict:
         parsed.timestamp_requires_local_verification = True
         pending_reasons.append(tz_conflict)
+    cutoff_unc = _check_cutoff_uncertainty_raw(parsed, canonical_start_date)
+    if cutoff_unc:
+        parsed.timestamp_requires_local_verification = True
+        pending_reasons.append(cutoff_unc)
 
     if pending_reasons:
         reason_str = "Left pending for verification: " + "; ".join(pending_reasons)
@@ -449,12 +493,26 @@ def _rename_group_files(
         rep_std = existing_std[0].standardized_info
         tx_date = date.fromisoformat(rep_std["date"])
         t_raw = rep_std["time"]
-        tx_time = time(int(t_raw[0:2]), int(t_raw[2:4]), int(t_raw[4:6]))
+        tx_time = _parse_filename_time_opt(t_raw)
+        tx_tp = "exact" if tx_time is not None else ("time_range" if "-" in t_raw else "date_only")
+        tx_tr_start = (
+            time(int(t_raw[0:2]), int(t_raw[2:4]), int(t_raw[4:6]))
+            if tx_tp == "time_range"
+            else None
+        )
+        tx_tr_end = (
+            time(int(t_raw[7:9]), int(t_raw[9:11]), int(t_raw[11:13]))
+            if tx_tp == "time_range"
+            else None
+        )
         next_seq = max(int(c.standardized_info["seq"]) for c in existing_std) + 1
     else:
         rep = grp.candidates[0]
         tx_date = rep.effective_date
         tx_time = rep.effective_time
+        tx_tp = "exact" if tx_time is not None else "date_only"
+        tx_tr_start = None
+        tx_tr_end = None
         if not is_date_canonical(tx_date, canonical_start_date):
             names = ", ".join(c.file_path.name for c in unrenamed)
             summary["pending_verification"].append(
@@ -480,7 +538,7 @@ def _rename_group_files(
                     account_id=acc.account_id,
                     source_fingerprint=group_fp,
                     local_date_str=tx_date.isoformat(),
-                    local_time_str=tx_time.strftime("%H:%M:%S"),
+                    local_time_str=tx_time.strftime("%H:%M:%S") if tx_time is not None else "",
                     original_filenames=orig_names,
                     canonical_txs=canonical_txs,
                 )
@@ -519,6 +577,9 @@ def _rename_group_files(
             sequence=next_seq,
             evidence_type=ev_type,
             extension=src_path.suffix,
+            time_precision=tx_tp,
+            local_time_range_start=tx_tr_start,
+            local_time_range_end=tx_tr_end,
         )
         next_seq += 1
         dest_path = raw_dir / new_name

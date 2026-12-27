@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -145,20 +145,25 @@ def _sort_transactions_chronologically(
             "cannot be guaranteed without verified timezone metadata (no timestamps were invented)."
         )
 
-    def _sort_key(pair: Tuple[int, TransactionRecord]) -> Tuple[datetime, int, int, str, str]:
+    def _sort_key(pair: Tuple[int, TransactionRecord]) -> Tuple[datetime, int, int, time, int, str, str]:
         idx, tx = pair
         utc_dt = utc_map[idx]
         if utc_dt is not None:
             cmp_dt = utc_dt.replace(tzinfo=None)
             tz_rank = 0
+            prec_rank = 0
+            end_tie = time.min
         else:
-            # Never invent/mutate a UTC timestamp on `tx`; fall back cleanly to local wall time
-            cmp_dt = datetime.combine(tx.local_date, tx.local_time)
+            # Never invent/mutate an observed timestamp on `tx`; use internal stable ordering rule.
+            ord_start, prec_rank, end_tie = tx.ordering_time_key()
+            cmp_dt = datetime.combine(tx.local_date, ord_start)
             tz_rank = 1
         num_id = parse_canonical_tx_number(tx.transaction_id)
         return (
             cmp_dt,
             tz_rank,
+            prec_rank,
+            end_tie,
             num_id if num_id is not None else 10**9,
             tx.transaction_id,
             tx.account_id,

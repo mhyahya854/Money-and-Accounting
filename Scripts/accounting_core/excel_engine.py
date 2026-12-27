@@ -1150,8 +1150,16 @@ def _write_tx_item_rows(
         else:
             proof_c.font = _F_9_MUTED
 
-        t_c = ws.cell(r2, 3, tx.local_time)
-        t_c.number_format, t_c.alignment, t_c.font = TIME_FMT, _AL_CENTER, _F_9_SLATE
+        t_c = ws.cell(r2, 3)
+        if tx.time_precision == "exact" and tx.local_time is not None:
+            t_c.value = tx.local_time
+            t_c.number_format, t_c.alignment, t_c.font = TIME_FMT, _AL_CENTER, _F_9_SLATE
+        elif tx.time_precision == "time_range":
+            set_text_cell(ws, r2, 3, tx.observed_time_human())
+            t_c.alignment, t_c.font = _AL_CENTER, _F_9_SLATE
+        else:
+            t_c.value = None
+            t_c.alignment, t_c.font = _AL_CENTER, _F_9_SLATE
 
         c_sub = set_text_cell(ws, r2, 5, item.subcategory)
         c_sub.alignment, c_sub.font = _AL_LEFT, _F_9_MUTED
@@ -1202,8 +1210,16 @@ def _write_tx_total_rows(
     td = ws.cell(tr1, 3, tx.local_date)
     td.number_format, td.font, td.alignment = DATE_FMT, _F_10_BOLD_DARK, _AL_CENTER
 
-    tt = ws.cell(tr2, 3, tx.local_time)
-    tt.number_format, tt.font, tt.alignment = TIME_FMT, _F_9_BOLD_SLATE, _AL_CENTER
+    tt = ws.cell(tr2, 3)
+    if tx.time_precision == "exact" and tx.local_time is not None:
+        tt.value = tx.local_time
+        tt.number_format, tt.font, tt.alignment = TIME_FMT, _F_9_BOLD_SLATE, _AL_CENTER
+    elif tx.time_precision == "time_range":
+        set_text_cell(ws, tr2, 3, tx.observed_time_human())
+        tt.font, tt.alignment = _F_9_BOLD_SLATE, _AL_CENTER
+    else:
+        tt.value = None
+        tt.font, tt.alignment = _F_9_BOLD_SLATE, _AL_CENTER
 
     tc = set_text_cell(ws, tr3, 3, tx.country)
     tc.font, tc.alignment = _F_10_BOLD_COUNTRY, _AL_CENTER
@@ -1309,6 +1325,26 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
     if tx.counterparty_account_id:
         cp_amt_s = f"{quantize_money(tx.counterparty_amount):.2f}" if tx.counterparty_amount is not None else ""
         j_parts.append(f"cp={tx.counterparty_account_id}|{tx.counterparty_account_display or ''}|{cp_amt_s}|{tx.counterparty_currency or ''}")
+    if tx.exchange_rate is not None and not (tx.purchase_currency and tx.purchase_amount is not None):
+        j_parts.append(f"rate={tx.exchange_rate}")
+    if tx.event_leg_count is not None:
+        ev_accs_s = ",".join(sorted(str(a).strip() for a in (tx.event_account_ids or []) if str(a).strip()))
+        j_parts.append(f"mleg={tx.event_leg_count}|{tx.event_leg_role or ''}|{ev_accs_s}")
+    if tx.bank_recipient_name:
+        j_parts.append(f"rcpt={tx.bank_recipient_name}")
+    if tx.attribution_confirmed:
+        j_parts.append("attr=confirmed")
+    if tx.time_precision == "date_only":
+        j_parts.append("tp=date_only")
+    elif (
+        tx.time_precision == "time_range"
+        and tx.local_time_range_start is not None
+        and tx.local_time_range_end is not None
+    ):
+        j_parts.append(
+            f"tp=time_range|{tx.local_time_range_start.strftime('%H:%M:%S')}|"
+            f"{tx.local_time_range_end.strftime('%H:%M:%S')}"
+        )
     if tx.local_timezone:
         j_parts.append(f"tz={tx.local_timezone}")
     if tx.utc_offset:
@@ -1814,6 +1850,8 @@ def _infer_tx_type(category: str, subcategory: str, flow: str) -> str:
             return "deposit_received"
         return "deposit_paid"
     if cat == "refunds":
+        if "pending" in sub:
+            return "refund_pending"
         return "refund_partial" if "partial" in sub else "refund_full"
     if cat == "gifts":
         if "physical" in sub:
@@ -1995,6 +2033,14 @@ def _parse_meta_row(
         "cp_acc_disp": None,
         "cp_amt": None,
         "cp_ccy": None,
+        "event_leg_count": None,
+        "event_leg_role": None,
+        "event_account_ids": [],
+        "bank_recipient_name": None,
+        "attribution_confirmed": False,
+        "time_precision": "exact",
+        "local_time_range_start": None,
+        "local_time_range_end": None,
         "local_tz": None,
         "utc_off": None,
         "bank_ts": None,
@@ -2066,6 +2112,31 @@ def _parse_meta_row(
                 meta["cp_amt"] = quantize_money(segs[2])
             if len(segs) >= 4 and segs[3]:
                 meta["cp_ccy"] = segs[3]
+        elif p.startswith("rate="):
+            raw_r = p[5:].strip()
+            if raw_r and meta["exch_rate"] is None:
+                meta["exch_rate"] = to_decimal(raw_r)
+        elif p.startswith("mleg="):
+            m_segs = p[5:].split("|")
+            if len(m_segs) >= 1 and m_segs[0].strip().isdigit():
+                meta["event_leg_count"] = int(m_segs[0].strip())
+            if len(m_segs) >= 2 and m_segs[1].strip():
+                meta["event_leg_role"] = m_segs[1].strip().lower()
+            if len(m_segs) >= 3 and m_segs[2].strip():
+                meta["event_account_ids"] = [a.strip() for a in m_segs[2].split(",") if a.strip()]
+        elif p.startswith("rcpt="):
+            meta["bank_recipient_name"] = p[5:].strip() or None
+        elif p.startswith("attr="):
+            meta["attribution_confirmed"] = p[5:].strip().lower() in ("confirmed", "true", "yes", "1")
+        elif p.startswith("tp="):
+            tp_segs = p[3:].split("|")
+            tp_kind = tp_segs[0].strip().lower() if tp_segs else "exact"
+            if tp_kind == "date_only":
+                meta["time_precision"] = "date_only"
+            elif tp_kind == "time_range" and len(tp_segs) >= 3:
+                meta["time_precision"] = "time_range"
+                meta["local_time_range_start"] = time.fromisoformat(tp_segs[1].strip())
+                meta["local_time_range_end"] = time.fromisoformat(tp_segs[2].strip())
         elif p.startswith("tz="):
             meta["local_tz"] = p[3:].strip() or None
         elif p.startswith("utc="):
@@ -2273,6 +2344,9 @@ def tx_record_to_canonical_occurrence(
         "tx_type": tx.transaction_type,
         "flow_direction": tx.flow_direction,
         "counterparty_account_id": tx.counterparty_account_id,
+        "event_leg_count": tx.event_leg_count,
+        "event_leg_role": tx.event_leg_role,
+        "event_account_ids": list(tx.event_account_ids),
         "workbook_rel": workbook_rel,
         "local_date": tx.local_date.isoformat() if tx.local_date else None,
         "stored_is_canonical": tx.is_canonical,
@@ -2497,11 +2571,26 @@ def parse_canonical_workbook(
                     ob_rec.refresh_status()
                     obligations.append(ob_rec)
 
-                if local_dt is None or local_tm is None:
+                time_precision = str(meta.get("time_precision") or "exact")
+                tr_start = meta.get("local_time_range_start")
+                tr_end = meta.get("local_time_range_end")
+                if local_dt is None:
                     raise ValueError(
                         f"Canonical Excel transaction '{tx_id}' in {workbook_path.name} sheet '{sheet_name}' "
-                        f"is missing a valid date ({local_dt}) or time ({local_tm})."
+                        f"is missing a valid date ({local_dt})."
                     )
+                if time_precision == "exact" and local_tm is None:
+                    raise ValueError(
+                        f"Canonical Excel transaction '{tx_id}' in {workbook_path.name} sheet '{sheet_name}' "
+                        f"is missing a valid time ({local_tm})."
+                    )
+                if time_precision == "time_range" and (tr_start is None or tr_end is None):
+                    raise ValueError(
+                        f"Canonical Excel transaction '{tx_id}' in {workbook_path.name} sheet '{sheet_name}' "
+                        "has time_precision='time_range' without valid start/end bounds."
+                    )
+                if time_precision != "exact":
+                    local_tm = None
 
                 meta_appr_id = meta.get("appr_id")
                 stored_historical = (
@@ -2531,6 +2620,9 @@ def parse_canonical_workbook(
                         primary_subcategory=primary_sub,
                         local_date=local_dt,
                         local_time=local_tm,
+                        time_precision=time_precision,
+                        local_time_range_start=tr_start,
+                        local_time_range_end=tr_end,
                         country=country,
                         income_cycle=cycle_heading,
                         items=items,
@@ -2546,6 +2638,8 @@ def parse_canonical_workbook(
                         merchant=merchant,
                         receipt_number=receipt_no,
                         bank_reference=bank_ref,
+                        bank_recipient_name=meta.get("bank_recipient_name"),
+                        attribution_confirmed=bool(meta.get("attribution_confirmed", False)),
                         receipt_subtotal=meta.get("receipt_sub"),
                         receipt_tax_total=meta.get("receipt_tax"),
                         receipt_final_total=meta.get("receipt_final"),
@@ -2559,6 +2653,9 @@ def parse_canonical_workbook(
                         counterparty_account_display=meta.get("cp_acc_disp"),
                         counterparty_currency=meta.get("cp_ccy"),
                         counterparty_amount=meta.get("cp_amt"),
+                        event_leg_count=meta.get("event_leg_count"),
+                        event_leg_role=meta.get("event_leg_role"),
+                        event_account_ids=list(meta.get("event_account_ids") or []),
                         related_transaction_ids=list(meta.get("related_ids", [])),
                         obligations=obligations,
                         evidence=_parse_proof_labels_to_evidence(proof_text, proof_link),
@@ -2616,6 +2713,14 @@ def read_canonical_workbook_summary(
                 tx_date_val = ws.cell(total_row, 3).value if total_row else None
                 tx_time_val = ws.cell(total_row + 1, 3).value if total_row else None
                 tx_country = ws.cell(total_row + 2, 3).value if total_row else None
+                blk_meta = (
+                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"])
+                    if blk.get("meta_row") is not None
+                    else {}
+                )
+                blk_tp = str(blk_meta.get("time_precision") or "exact")
+                blk_tr_start = blk_meta.get("local_time_range_start")
+                blk_tr_end = blk_meta.get("local_time_range_end")
 
                 obs: List[Dict[str, Any]] = [
                     {
@@ -2646,6 +2751,14 @@ def read_canonical_workbook_summary(
                             else str(tx_date_val or "")
                         ),
                         "local_time": (
+                            tx_time_val.strftime("%H:%M:%S")
+                            if blk_tp == "exact" and isinstance(tx_time_val, (time, datetime))
+                            else (None if blk_tp != "exact" else str(tx_time_val or ""))
+                        ),
+                        "time_precision": blk_tp,
+                        "local_time_range_start": blk_tr_start.strftime("%H:%M:%S") if blk_tr_start else None,
+                        "local_time_range_end": blk_tr_end.strftime("%H:%M:%S") if blk_tr_end else None,
+                        "local_time_display": (
                             tx_time_val.strftime("%H:%M:%S")
                             if isinstance(tx_time_val, (time, datetime))
                             else str(tx_time_val or "")
@@ -2842,7 +2955,22 @@ def parse_master_workbook(
                         "transaction_type": tx_type,
                         "flow_direction": flow_direction,
                         "local_date": local_dt.isoformat() if local_dt else "",
-                        "local_time": local_tm.strftime("%H:%M:%S") if local_tm else "",
+                        "local_time": (
+                            local_tm.strftime("%H:%M:%S")
+                            if meta.get("time_precision", "exact") == "exact" and local_tm is not None
+                            else ""
+                        ),
+                        "time_precision": str(meta.get("time_precision") or "exact"),
+                        "local_time_range_start": (
+                            meta["local_time_range_start"].strftime("%H:%M:%S")
+                            if meta.get("local_time_range_start") is not None
+                            else None
+                        ),
+                        "local_time_range_end": (
+                            meta["local_time_range_end"].strftime("%H:%M:%S")
+                            if meta.get("local_time_range_end") is not None
+                            else None
+                        ),
                         "country": country,
                         "primary_category": primary_cat,
                         "primary_subcategory": primary_sub,

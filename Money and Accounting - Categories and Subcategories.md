@@ -33,9 +33,9 @@ This document is the single authoritative classification list for the Money and 
 | 15 | Gifts | Approved | Monetary Gift, Physical Gift, Gifted Purchase |
 | 16 | Shared Payments | Approved | Advance, Reimbursement, Settlement |
 | 17 | Loans | Approved | Lent, Borrowed, Repayment |
-| 18 | Transfers | Approved | Internal Transfer, Currency Exchange, Cash Withdrawal, Cash Deposit |
+| 18 | Transfers | Approved | Internal Transfer, Currency Exchange, Cash Withdrawal, Cash Deposit, Money in Transit |
 | 19 | Financial Charges | Approved | Bank Fees, Conversion Fees |
-| 20 | Refunds | Approved | Full Refund, Partial Refund |
+| 20 | Refunds | Approved | Full Refund, Partial Refund, Pending Refund |
 | 21 | Refundable Deposits | **Provisional — Pending Review** | Deposit Paid, Deposit Returned, Deposit Forfeited, Deposit Received |
 
 ---
@@ -207,6 +207,7 @@ Movements of the owner's own funds between owned accounts or currencies (neither
 - **Currency Exchange**: Conversion between two owned currency balances (for example, USD to EUR or EUR to JPY), preserving verified exchange rate and exact debited/credited amounts.
 - **Cash Withdrawal**: ATM or teller withdrawal moving money from a bank account to a Physical Cash currency balance.
 - **Cash Deposit**: Depositing Physical Cash into an owned bank account.
+- **Money in Transit**: Owner's verified funds temporarily routed through an unowned or mixed-use intermediary account before arrival in an owned account (neither income nor expenditure; intermediary balances are excluded from owner balances and spendable cash).
 
 ### Financial Charges
 
@@ -221,6 +222,7 @@ Reversals of prior purchases (reduces original expenditure; not ordinary new inc
 
 - **Full Refund**: Complete refund of a previously recorded transaction, linked back to the original transaction ID.
 - **Partial Refund**: Partial refund of an order or specific purchased item(s), linked back to the original transaction or item ID.
+- **Pending Refund**: Expected refund not yet posted to an account (non-monetary tracking obligation; makes no change to available cash or posted spending until verified and posted).
 
 ### Refundable Deposits
 
