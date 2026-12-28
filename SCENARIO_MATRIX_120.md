@@ -170,3 +170,49 @@ Legend: **Batch** = `Baseline` (already covered) | `A` | `B` | `C` | `D`. **Curr
 | 118 | Folder moved to another drive/OS; absolute proof links | Verify restored links & report exact unopenable proofs | Cross-drive `os.path.relpath` fails; Linux treats `C:\` as relative; no link audit/repair tool | `partially covered` | D | — | `covered end to end` (`recovery.py::audit_and_repair_proof_links` + `Transaction.py` CLI `repair-proof-links`, `test_batch_d_contracts_forecasts_recovery.py`) |
 | 119 | Currency has 0 minor units (JPY) or 3 decimals (KWD) | Apply right precision across posting, allocations, Excel, JSON, reports | `0.01` / `:.2f` / `#,##0.00` hardcoded across `money.py`, `excel_engine.py`, `models.py`, `intelligence/` | `confirmed gap` | D | GnuCash, hledger | `covered end to end` (`money.py::ISO4217_MINOR_UNITS`/`quantize_money`/`currency_number_format` threaded across `excel_engine.py`, `models.py`, `json_records.py`, `html_proof.py`, `approvals.py`, `intelligence/`, `test_batch_d_contracts_forecasts_recovery.py`) |
 | 120 | Original lost, leaving embedded proof + derived JSON | Verify offline extraction/restoration & disclose what recovers | `extract_embedded_files` works, but no CLI restore/disclosure command or JSON->Excel rebuild | `partially covered` | D | — | `covered end to end` (`recovery.py::recover_from_proof_and_json` + `Transaction.py` CLI `recover-from-proof`, `test_batch_d_contracts_forecasts_recovery.py`) |
+
+---
+
+## 4. Final Verified Delivery Summary (`5d684ff75ab2e32a392e023c59c46544be073b0c`)
+
+### 4.1 Final Status Across All 120 Scenarios (`001–120`)
+
+| Final Status | Count | Breakdown |
+|---|---:|---|
+| `covered end to end` | **120** | `8` Baseline (`003, 023, 101, 103, 104, 109, 110, 111`) + `14` Batch A (`001, 002, 004–010, 034, 091, 096, 114, 115`) + `35` Batch B (`011–022, 024–033, 035–040, 050, 092, 095, 099, 100`) + `43` Batch C (`041–049, 051–070, 081–090, 093, 094, 097, 098`) + `20` Batch D (`071–080, 102, 105–108, 112, 113, 116–120`) |
+| `partially covered` | **0** | — |
+| `confirmed gap` | **0** | — |
+| `blocked (engine)` | **0** | *(See Section 4.4 for explicit per-contract/per-event owner accounting-policy confirmations retained by design.)* |
+
+### 4.2 Reviewable Commit Chain & Changed Files
+
+- Baseline: `67fd17260cd7ac32c5ae79600a7ca6aca986606d` (`206/206` baseline tests passing)
+- Batch A: `394f412` — Statement reconciliation, CSV mapping, overlapping imports, late corrections, and evidence revisions (`001, 002, 004–010, 034, 091, 096, 114, 115`)
+- Batch B: `1ff1e82` — Pending holds, refunds, disputes, transfers, posted corrections, and DST ambiguity (`011–022, 024–033, 035–040, 050, 092, 095, 099, 100`)
+- Batch C: `7d07bfc` — Credit cards, overdrafts, BNPL, loans, deposits, shared splits, payroll, rewards, and joint ownership (`041–049, 051–070, 081–090, 093, 094, 097, 098`)
+- Batch D: `d7d813b` — Recurring contracts, forecasts, ISO-4217 precision, retries, sync conflicts, open-file locks, stale registry, proof portability & offline extraction (`071–080, 102, 105–108, 112, 113, 116–120`)
+- Final Candidate SHA: **`5d684ff75ab2e32a392e023c59c46544be073b0c`** (`5d684ff`) — Fixed misplaced duplicate credit-card guard in `analyze_savings_goals` (`debt_goals.py`) and added isolated Batch A–D lifecycle verification checks to `Scripts/Tests/stress_test_800k.py`.
+- Zero new runtime dependencies added; both pre-existing Ponytail `shortcut:` markers preserved (`Scripts/accounting_core/intelligence/anomalies.py:63`, `Scripts/accounting_core/registry.py:170`).
+
+### 4.3 Exact Test & 800,000-Event Workload Verification
+
+- **Full Functional Test Suite (`223 / 223` tests passing across all 23 test files under `Scripts/Tests/`):**
+  - Baseline `67fd1726`: `206 passed, 0 failed, 0 skipped`
+  - Post-Batch A (`394f412`): `211 passed, 0 failed`
+  - Post-Batch B (`1ff1e82`): `215 passed, 0 failed`
+  - Post-Batch C (`7d07bfc`): `219 passed, 0 failed`
+  - Post-Batch D + cross-batch regression fixes (`d7d813b` -> `5d684ff`): **`223 passed, 0 failed, 0 skipped`** (`41` Core & Audits + `56` Reliability, Acceptance & Intel + `109` Intelligence Refinement/Adaptation + `17` Batches A–D; `22/22` debt & savings-goals tests re-verified directly on `5d684ff`).
+- **800,000-Event / 30-Year Isolated Stress Workload on exact code SHA `5d684ff75ab2e32a392e023c59c46544be073b0c`:**
+  - Command:
+    `& "Scripts\PaddleOCR Dependencies\Windows Dependencies\.venv\Scripts\python.exe" Scripts\Tests\stress_test_800k.py --count 800000 --years 30 --workdir "$env:TEMP\ma_stress_800k_final" --sync-master-mode representative --run-ocr-evidence --report-json "<scratch>/stress_800k_final_report.json"`
+  - Outcome: **`exit 0` (`ok: true`)** in **`4,176.736s` (`1h 09m 37s`)**; isolated temp workdir deleted immediately afterward.
+  - Exhaustive checks: `800,000` distinct transactions, `860,054` ledger legs (including `11,976` explicit 3-leg multi-currency events / `35,928` legs), `330` account-year workbooks (`525.34 MB`), `6,946,320` account Excel formulas (`0` formula errors, `0` semantic errors, `0` ID gaps, `0` duplicate IDs, `11/11` exact closing balances), `800,000` reservation rows across `29` yearly archives (`773,336`) + active registry (`26,664`), all `10` intelligence features in `146.944s` (`5,444.3 tx/s`, cent-exact MYR/PKR/SAR spending reconciliation), `8.418s` JSON/HTML-SVG/XLSX export (`peak RSS 6,569.0 MB`, `1,369.61 MB` disk across `370` files).
+  - Sampled/representative checks: Master sync on `[2027, 2042, 2056]` (`563,904` Master formulas, `0` errors), deep semantic audit on `[2027, 2042, 2056]`, 3 reservation archive lookups (`01`: `4,215.32 ms`, `400000`: `2,236.4 ms`, `800000`: `36.72 ms`), real offline PP-OCR (`3/3 ok`, `15.558s`), LibreOffice Calc `26.8.3.1` (`1,479` formulas on `A002/2056`, `5.609s`), `25` derived-cache SHA-256 checks, atomic interruption rollback SHA-256 restore (`0.068s`), and isolated **Batch A–D representative lifecycle checks** (`12.031s`, all 6 green: CSV reconciliation & overlap dedup, pending hold -> capture, payroll deduction & weighted/multi-payer splits, idempotent retry, 0-dp JPY & 3-dp KWD precision with Master sync & canonical verification, offline HTML proof+JSON extraction with byte-exact SHA-256).
+
+### 4.4 Explicit Owner Accounting-Policy Decisions & Environment Limits
+
+- **Owner policy confirmations intentionally enforced at runtime (not silently assumed):**
+  - `086` (*Customer prepayment cancellation*): Engine validates and enforces held funds vs earned revenue vs returned cash, requiring an explicit owner-confirmed `cancellation_policy` per contract before reclassifying retained deposits as earned revenue.
+  - Configurable owner policy choices also remain explicit on: `025` (store-credit expiration / restricted-credit treatment), `027` (provisional chargeback spending offset vs suspense until final), `038` (keeping intermediary FX fee breakdown `"unknown"` when unverified), `040` (when to write off unrecovered wrong-recipient transfers), `054` (capitalized interest expense timing vs liability-only accretion), `059` (insurance deductible classification), `088` (cashback classified separately from POS discount vs net expense offset), and `089` (gift-card breakage/expiry recognition).
+- **Protected workbooks & live data safety:** All **15 / 15** local development workbooks and blank templates verified byte-for-byte SHA-256 unchanged after every batch and after the 800,000-event run. Live ledger migration and real evidence deletion remain outside this implementation phase.
+- **Environment limits (disclosed honestly):** Verified on **Windows x64 + Python 3.11.9 `.venv` + LibreOffice Calc `26.8.3.1` + local offline `PP-OCR` / `PaddleOCR-VL-1.8-0.9B`**. Native Microsoft Excel execution, booted CachyOS Linux execution, and physical power-loss durability beyond userspace fault injection were not exercised on this workstation.
