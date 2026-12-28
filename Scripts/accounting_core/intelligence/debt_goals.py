@@ -2473,18 +2473,6 @@ def analyze_savings_goals(
     for g in resolved_goals:
         goals_by_ccy[g.currency].append(g)
 
-    # Surface Credit Card liabilities/credit balances & Bank overdrafts distinctly per currency (041-046, 049)
-    acct_snap = dataset.currency_balance_snapshot(active_only=True, as_of_date=eff_as_of)
-    for s_ccy, s_info in acct_snap.items():
-        if ccy_filter and s_ccy != ccy_filter:
-            continue
-        if (
-            s_info.get("credit_card_liability", D_ZERO) > D_ZERO
-            or s_info.get("credit_card_credit_balance", D_ZERO) > D_ZERO
-            or s_info.get("bank_overdraft_liability", D_ZERO) > D_ZERO
-        ):
-            _ensure_ccy(s_ccy)
-
     currencies_out: Dict[str, Any] = {}
     charts_out: Dict[str, Any] = {}
 

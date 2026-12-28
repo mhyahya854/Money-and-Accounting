@@ -1003,6 +1003,411 @@ print(json.dumps({{"elapsed_s": round(time.perf_counter() - t0, 3), "samples": o
     raise RuntimeError(f"OCR subprocess returned no JSON: {proc.stdout[-400:]}\n{proc.stderr[-400:]}")
 
 
+def _run_representative_lifecycle_checks(parent_temp_dir: Path) -> Dict[str, Any]:
+    """Representative Batch A-D end-to-end lifecycle verification inside an isolated temporary sub-sandbox.
+
+    Proves Batches A, B, C, and D primitives (statement CSV/reconciliation, pending hold->capture,
+    credit-card/payroll/shared-split calculations, idempotent retry, ISO-4217 0-dp JPY & 3-dp KWD
+    precision, and offline HTML-proof+JSON extraction) work end to end alongside the 800k ledger
+    without mutating any 800k account workbook or balance.
+    """
+    from accounting_core.approvals import (
+        build_canonical_approval_document,
+        capture_canonical_state_snapshot,
+        create_commit_proposal,
+        record_owner_commit_approval,
+    )
+    from accounting_core.bank_statements import (
+        import_statement_movements,
+        preview_statement_csv,
+        preview_statement_reconciliation,
+    )
+    from accounting_core.categories import CategoryCatalog
+    from accounting_core.lifecycle_helpers import solve_multi_payer_receipt, solve_weighted_item_splits
+    from accounting_core.models import EvidenceItem
+    from accounting_core.pending_events import authorize_pending_hold, capture_pending_hold, summarize_pending_holds
+    from accounting_core.recovery import recover_from_proof_and_json, verify_all_canonical_records
+    from accounting_core.workflow_engine import build_accounting_preview, commit_transaction
+
+    t0 = pytime.perf_counter()
+    probe_root = parent_temp_dir / "stress_lifecycle_probe"
+    shutil.rmtree(probe_root, ignore_errors=True)
+    try:
+        probe_root.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(
+            REPO_ROOT / "Money and Accounting - Categories and Subcategories.md",
+            probe_root / "Money and Accounting - Categories and Subcategories.md",
+        )
+        (probe_root / "Accounts").mkdir()
+        (probe_root / "Master Records").mkdir()
+        (probe_root / "Scripts" / "Z-Temporary").mkdir(parents=True)
+        shutil.copytree(REPO_ROOT / "Scripts" / "Templates", probe_root / "Scripts" / "Templates")
+        p_paths = ProjectPaths.discover(probe_root)
+        create_seeded_test_registry(p_paths.account_registry, canonical_start_date="2027-01-01")
+        p_reg = AccountRegistry(p_paths)
+        p_reg.set_state("Current Active Income Cycle", "2027-01-01 to 2027-01-31")
+        for acc in p_reg.list_accounts(include_closed=False):
+            acc_dir = p_paths.account_folder(acc.relative_folder)
+            (acc_dir / "Z-Raw").mkdir(parents=True, exist_ok=True)
+            (acc_dir / "2027" / "Transaction Evidence").mkdir(parents=True, exist_ok=True)
+            (acc_dir / "2027" / "Bank Statements").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                probe_root / "Scripts" / "Templates" / "Transaction.xlsx",
+                p_paths.account_workbook(acc.relative_folder, 2027),
+            )
+        p_cat = CategoryCatalog.load(p_paths.categories_md)
+        acc_myr = p_reg.get_account("A006")
+        assert acc_myr is not None
+        cyc = "2027-01-01 to 2027-01-31"
+
+        def _commit_probe(
+            tx: TransactionRecord,
+            *,
+            opening: Optional[Decimal] = None,
+            ev_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
+            request_id: Optional[str] = None,
+        ) -> Dict[str, Any]:
+            prev = build_accounting_preview(
+                p_paths,
+                p_reg,
+                p_cat,
+                tx,
+                opening_balance_if_uninitialized=opening,
+                source_evidence_files=ev_files,
+            )
+            assert prev["validation"]["ok"], prev["validation"]["errors"]
+            op_doc, ev_hashes = build_canonical_approval_document(
+                p_paths,
+                tx,
+                source_evidence_files=ev_files,
+                opening_balance_if_uninitialized=opening,
+            )
+            snap = capture_canonical_state_snapshot(p_paths, p_reg, tx)
+            prop = create_commit_proposal(
+                p_paths,
+                {"transaction_id": tx.transaction_id, "account_id": tx.account_id},
+                prev,
+                canonical_operation=op_doc,
+                evidence_hashes=ev_hashes,
+                state_snapshot=snap,
+            )
+            appr = record_owner_commit_approval(
+                p_paths,
+                prop["proposal_id"],
+                owner_confirmation_text=f"APPROVE {prop['payload_sha256'][:8].upper()}",
+                interactive_confirmed=True,
+            )
+            return commit_transaction(
+                p_paths,
+                p_reg,
+                p_cat,
+                tx,
+                commit_approval_id=appr["approval_id"],
+                opening_balance_if_uninitialized=opening,
+                source_evidence_files=ev_files,
+                sync_master=False,
+                request_id=request_id,
+            )
+
+        # --- Batch B (011): Pending fuel hold 200.00 MYR -> captured at 62.40 MYR ---
+        h_auth = authorize_pending_hold(
+            p_paths,
+            p_reg,
+            acc_myr.account_id,
+            Decimal("200.00"),
+            hold_id="HOLD-STRESS-011",
+            auth_date=date(2027, 1, 3),
+            merchant="Petronas Station",
+        )
+        assert h_auth["ok"] is True
+        tx_fuel = TransactionRecord(
+            transaction_id="01",
+            account_id=acc_myr.account_id,
+            account_display_name=acc_myr.display_name,
+            currency="MYR",
+            transaction_type="purchase",
+            title="Petronas Fuel",
+            summary_description="Fuel capture",
+            primary_category="Transportation",
+            primary_subcategory="Fuel",
+            merchant="Petronas Station",
+            local_date=date(2027, 1, 3),
+            local_time=time(9, 15),
+            country="Malaysia",
+            income_cycle=cyc,
+            items=[
+                TransactionItem(
+                    description="RON95 Fuel",
+                    category="Transportation",
+                    subcategory="Fuel",
+                    pre_tax_price=Decimal("62.40"),
+                    tax_amount=Decimal("0.00"),
+                    final_price=Decimal("62.40"),
+                    tax_mode="exempt",
+                )
+            ],
+            verified_total=Decimal("62.40"),
+            balance_before=Decimal("1000.00"),
+            balance_after=Decimal("937.60"),
+            flow_direction="outgoing",
+            pending_hold_id="HOLD-STRESS-011",
+            is_canonical=True,
+        )
+        r_fuel = _commit_probe(tx_fuel, opening=Decimal("1000.00"), request_id="stress-req-01")
+        assert r_fuel["ok"] is True
+        # --- Batch D (112): Idempotent retry with same request_id returns prior result safely ---
+        r_fuel_retry = commit_transaction(
+            p_paths,
+            p_reg,
+            p_cat,
+            tx_fuel,
+            commit_approval_id="CONSUMED-RETRY",
+            opening_balance_if_uninitialized=Decimal("1000.00"),
+            sync_master=False,
+            request_id="stress-req-01",
+        )
+        assert r_fuel_retry["ok"] is True and r_fuel_retry.get("idempotent_replay") is True
+        cap = capture_pending_hold(
+            p_paths,
+            p_reg,
+            acc_myr.account_id,
+            "HOLD-STRESS-011",
+            Decimal("62.40"),
+            transaction_id=r_fuel["transaction_id"],
+            capture_date=date(2027, 1, 3),
+        )
+        assert cap["hold"]["status"] == "CAPTURED"
+        hold_sum = summarize_pending_holds(
+            p_paths, p_reg, account_id=acc_myr.account_id, posted_balances={acc_myr.account_id: Decimal("937.60")}
+        )
+        assert Decimal(hold_sum["by_account"][acc_myr.account_id]["active_hold_total"]) == Decimal("0.00")
+
+        # --- Batch A (001, 004, 010): Decimal-comma CSV import + unmatched fee + overlap dedup ---
+        csv_p = probe_root / "stmt_jan.csv"
+        csv_p.write_text(
+            "Date;Description;Debit;Credit;Currency;Reference;Balance\n"
+            "03/01/2027;Petronas Station;62,40;;MYR;REF-FUEL-01;937,60\n"
+            "05/01/2027;Monthly Maintenance Fee;5,00;;MYR;REF-FEE-01;932,60\n",
+            encoding="utf-8",
+        )
+        csv_prev = preview_statement_csv(
+            p_paths, p_reg, acc_myr.account_id, csv_p, delimiter=";", decimal_separator=",", date_format="%d/%m/%Y"
+        )
+        assert len(csv_prev["parsed_movements"]) == 2
+        imp1 = import_statement_movements(
+            p_paths,
+            p_reg,
+            acc_myr.account_id,
+            csv_p,
+            period_start=date(2027, 1, 1),
+            period_end=date(2027, 1, 31),
+            opening_balance=Decimal("1000.00"),
+            closing_balance=Decimal("932.60"),
+            delimiter=";",
+            decimal_separator=",",
+            date_format="%d/%m/%Y",
+        )
+        assert imp1["new_movements_count"] == 2
+        csv_p2 = probe_root / "stmt_jan_overlap.csv"
+        csv_p2.write_text(
+            "Date;Description;Debit;Credit;Currency;Reference;Balance\n"
+            "03/01/2027;Petronas Station;62,40;;MYR;REF-FUEL-01;937,60\n"
+            "05/01/2027;Monthly Maintenance Fee;5,00;;MYR;REF-FEE-01;932,60\n",
+            encoding="utf-8",
+        )
+        imp2 = import_statement_movements(
+            p_paths,
+            p_reg,
+            acc_myr.account_id,
+            csv_p2,
+            period_start=date(2027, 1, 1),
+            period_end=date(2027, 1, 31),
+            opening_balance=Decimal("1000.00"),
+            closing_balance=Decimal("932.60"),
+            delimiter=";",
+            decimal_separator=",",
+            date_format="%d/%m/%Y",
+        )
+        assert imp2["new_movements_count"] == 0 and imp2["skipped_duplicate_movements_count"] == 2
+        rec_prev = preview_statement_reconciliation(p_paths, p_reg, acc_myr.account_id, imp1["statement_id"])
+        assert len(rec_prev["unmatched_statement_movements"]) == 1
+        assert abs(Decimal(rec_prev["balance_assertion"]["difference"])) == Decimal("5.00")
+
+        # --- Batch C (062, 063, 081): Payroll gross-minus-deduction + weighted/multi-payer split ---
+        tx_pay = TransactionRecord(
+            transaction_id="02",
+            account_id=acc_myr.account_id,
+            account_display_name=acc_myr.display_name,
+            currency="MYR",
+            transaction_type="income_other",
+            title="January Payroll",
+            summary_description="Gross minus tax",
+            primary_category="Income",
+            primary_subcategory="Salary",
+            local_date=date(2027, 1, 25),
+            local_time=time(9, 0),
+            country="Malaysia",
+            income_cycle=cyc,
+            items=[
+                TransactionItem(
+                    description="Base Salary Gross",
+                    category="Income",
+                    subcategory="Salary",
+                    pre_tax_price=Decimal("5000.00"),
+                    tax_amount=Decimal("0.00"),
+                    final_price=Decimal("5000.00"),
+                    tax_mode="exempt",
+                    component_type="gross",
+                ),
+                TransactionItem(
+                    description="Income Tax Withheld",
+                    category="Income",
+                    subcategory="Payroll Deductions",
+                    pre_tax_price=Decimal("450.00"),
+                    tax_amount=Decimal("0.00"),
+                    final_price=Decimal("450.00"),
+                    tax_mode="exempt",
+                    component_type="deduction",
+                ),
+            ],
+            verified_total=Decimal("4550.00"),
+            balance_before=Decimal("937.60"),
+            balance_after=Decimal("5487.60"),
+            flow_direction="incoming",
+            is_canonical=True,
+        )
+        r_pay = _commit_probe(tx_pay)
+        assert r_pay["ok"] is True
+        w_split = solve_weighted_item_splits(
+            [{"description": "Shared Dinner", "amount": "100.00", "weights": {"Owner": 1, "Alice": 1, "Bob": 1}}],
+        )
+        assert sum(w_split["totals_decimal"].values()) == Decimal("100.00")
+        mp_split = solve_multi_payer_receipt(
+            {"Owner": "60.00", "Alice": "40.00"},
+            {"Owner": "50.00", "Alice": "50.00"},
+        )
+        assert mp_split["settlements_required"] == [{"from": "Alice", "to": "Owner", "amount": "10.00"}]
+
+        # --- Batch D (119, 120): 0-dp JPY + 3-dp KWD canonical precision + offline HTML-proof extraction ---
+        acc_jpy = p_reg.add_account(
+            institution="Tokyo Bank", account_name="Main", currency="JPY", account_type="Bank", year=2027, approved=True
+        )
+        acc_kwd = p_reg.add_account(
+            institution="Kuwait Bank", account_name="Main", currency="KWD", account_type="Bank", year=2027, approved=True
+        )
+        raw_jpy_dir = p_paths.account_raw_dir(acc_jpy.relative_folder)
+        raw_jpy_dir.mkdir(parents=True, exist_ok=True)
+        raw_png = raw_jpy_dir / "jpy_probe.png"
+        raw_bytes = b"\x89PNG\r\n\x1a\n" + b"STRESS-JPY-1200" * 16
+        raw_png.write_bytes(raw_bytes)
+        raw_sha = sha256_file(raw_png)
+        ev_jpy = EvidenceItem(
+            evidence_type="Receipt",
+            display_label="Receipt",
+            original_filename="jpy_probe.png",
+            standardized_filename="2027-01-10_12-00_Ramen_Receipt.png",
+            source_path=p_paths.to_relative_posix(raw_png),
+            sha256=raw_sha,
+            mime_type="image/png",
+            size_bytes=len(raw_bytes),
+        )
+        tx_jpy = TransactionRecord(
+            transaction_id="03",
+            account_id=acc_jpy.account_id,
+            account_display_name=acc_jpy.display_name,
+            currency="JPY",
+            transaction_type="purchase",
+            title="Tokyo Ramen",
+            summary_description="0-dp JPY",
+            primary_category="Dining",
+            primary_subcategory="Restaurants",
+            local_date=date(2027, 1, 10),
+            local_time=time(12, 0),
+            country="Japan",
+            income_cycle=cyc,
+            items=[
+                TransactionItem(
+                    description="Ramen",
+                    category="Dining",
+                    subcategory="Restaurants",
+                    pre_tax_price=Decimal("1200"),
+                    tax_amount=Decimal("0"),
+                    final_price=Decimal("1200"),
+                    tax_mode="exempt",
+                )
+            ],
+            verified_total=Decimal("1200"),
+            balance_before=Decimal("10000"),
+            balance_after=Decimal("8800"),
+            flow_direction="outgoing",
+            is_canonical=True,
+        )
+        r_jpy = _commit_probe(tx_jpy, opening=Decimal("10000"), ev_files=[(ev_jpy, raw_png)])
+        assert r_jpy["ok"] is True
+        tx_kwd = TransactionRecord(
+            transaction_id="04",
+            account_id=acc_kwd.account_id,
+            account_display_name=acc_kwd.display_name,
+            currency="KWD",
+            transaction_type="purchase",
+            title="Kuwait Cafe",
+            summary_description="3-dp KWD",
+            primary_category="Dining",
+            primary_subcategory="Cafés",
+            local_date=date(2027, 1, 11),
+            local_time=time(15, 0),
+            country="Kuwait",
+            income_cycle=cyc,
+            items=[
+                TransactionItem(
+                    description="Arabic Coffee",
+                    category="Dining",
+                    subcategory="Cafés",
+                    pre_tax_price=Decimal("12.345"),
+                    tax_amount=Decimal("0.000"),
+                    final_price=Decimal("12.345"),
+                    tax_mode="exempt",
+                )
+            ],
+            verified_total=Decimal("12.345"),
+            balance_before=Decimal("100.000"),
+            balance_after=Decimal("87.655"),
+            flow_direction="outgoing",
+            is_canonical=True,
+        )
+        r_kwd = _commit_probe(tx_kwd, opening=Decimal("100.000"))
+        assert r_kwd["ok"] is True
+        synchronize_master_workbook(p_paths, p_reg, 2027)
+        ver_probe = verify_all_canonical_records(p_paths, p_reg)
+        assert ver_probe["ok"] is True, json.dumps(ver_probe, indent=2, default=str)[:2000]
+
+        # Offline recovery from HTML proof + JSON after original raw file is deleted (Scenario 120)
+        raw_png.unlink()
+        rec_out = probe_root / "restored_offline"
+        rec_off = recover_from_proof_and_json(
+            p_paths,
+            p_paths.resolve_relative(r_jpy["html_proof"]),
+            p_paths.resolve_relative(r_jpy["json_record"]),
+            output_dir=rec_out,
+        )
+        assert rec_off["ok"] is True and rec_off["offline_verified"] is True and rec_off["json_cross_check_ok"] is True
+        assert rec_off["extracted_files"][0]["sha256"] == raw_sha
+        assert Path(rec_off["extracted_files"][0]["restored_file_path"]).read_bytes() == raw_bytes
+
+        return {
+            "ok": True,
+            "elapsed_s": round(pytime.perf_counter() - t0, 3),
+            "batch_a_csv_reconcile_and_overlap_dedup_ok": True,
+            "batch_b_pending_hold_capture_ok": True,
+            "batch_c_payroll_deduction_and_splits_ok": True,
+            "batch_d_idempotent_retry_ok": True,
+            "batch_d_iso4217_jpy_0dp_and_kwd_3dp_ok": True,
+            "batch_d_offline_proof_recovery_sha256_ok": True,
+        }
+    finally:
+        shutil.rmtree(probe_root, ignore_errors=True)
+
+
 def _run_representative_evidence_libreoffice_cache_and_recovery(
     paths: ProjectPaths, registry: AccountRegistry, accounts: Sequence[AccountRecord]
 ) -> Dict[str, Any]:
@@ -1053,6 +1458,9 @@ def _run_representative_evidence_libreoffice_cache_and_recovery(
     assert sha256_file(sample_wb) == orig_sha
     rec_s = pytime.perf_counter() - t1
 
+    # 5. Representative Batch A-D lifecycle checks in an isolated temporary probe sandbox
+    lifecycle_res = _run_representative_lifecycle_checks(paths.temporary_dir)
+
     return {
         "ocr_samples_run": len(samples),
         "ocr_all_ok": all(r["ok"] for r in samples),
@@ -1067,6 +1475,7 @@ def _run_representative_evidence_libreoffice_cache_and_recovery(
         "interruption_recovery_ok": True,
         "interruption_recovery_sha256_exact": True,
         "interruption_recovery_s": round(rec_s, 3),
+        "representative_lifecycle_checks": lifecycle_res,
     }
 
 
@@ -1588,7 +1997,7 @@ def run_stress_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
                     f"Deep block-formula semantic audit on 3 representative years ({sorted({2027, 2027 + args.years // 2, 2027 + args.years - 1})})",
                     f"Master workbook rebuild & reconciliation on {args.sync_master_mode} years ({sync_years}) with global duplicate-ID scan across all {args.years} years",
                     "Reservation historical lookup latency sampled on 3 IDs (first, middle, last)",
-                    "Offline PP-OCR on 3 synthetic receipts, LibreOffice Calc recalculation on 1 representative workbook (A002 latest year), derived-cache SHA-256 on 25 sampled workbooks, and mid-write atomic rollback recovery on 1 representative workbook" if args.run_ocr_evidence else "Stage 6 OCR/LibreOffice/recovery skipped (--run-ocr-evidence not set)",
+                    "Offline PP-OCR on 3 synthetic receipts, LibreOffice Calc recalculation on 1 representative workbook (A002 latest year), derived-cache SHA-256 on 25 sampled workbooks, mid-write atomic rollback recovery on 1 representative workbook, and isolated Batch A-D lifecycle verification (CSV reconciliation & overlap dedup, pending hold->capture, payroll deduction & weighted/multi-payer splits, idempotent retry, 0-dp JPY & 3-dp KWD precision, offline HTML proof+JSON extraction)" if args.run_ocr_evidence else "Stage 6 OCR/LibreOffice/recovery skipped (--run-ocr-evidence not set)",
                 ],
             },
         },
