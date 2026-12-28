@@ -157,6 +157,12 @@ EVIDENCE_TYPES = {
         "filename_token": "PaymentConfirmation",
         "priority": 25,
     },
+    "PushNotification": {
+        "menu": 9,
+        "display": "Push Notification",
+        "filename_token": "PushNotification",
+        "priority": 28,
+    },
     "BankStatement": {
         "menu": 6,
         "display": "Bank Statement",
@@ -186,6 +192,7 @@ EVIDENCE_MENU_ORDER = [
     "BankStatement",
     "AdditionalProof",
     "Unrelated",
+    "PushNotification",
 ]
 
 # Section 14 Stage 4 & Section 22 transaction classifications

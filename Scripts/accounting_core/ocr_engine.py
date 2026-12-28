@@ -597,7 +597,8 @@ RECEIPT_NO_RE = re.compile(
     re.IGNORECASE,
 )
 BANK_REF_RE = re.compile(
-    r"(?:ref(?:erence)?\s*(?:no|#|id)|transaction\s*(?:id|ref)|auth(?:orization)?\s*code)\s*[:\-]?\s*([A-Za-z0-9\-]{5,})",
+    r"(?:\bref(?:erence)?(?:\s*(?:no\.?|#|id))?\s*[:\-]|\bref(?:erence)?\s+(?:no\.?|#|id)\s*[:\-]?|"
+    r"\btransaction\s*(?:id|ref)\s*[:\-]?|\bauth(?:orization)?\s*code\s*[:\-]?)\s*([A-Za-z0-9\-]{5,})",
     re.IGNORECASE,
 )
 BANK_RECIPIENT_RE = re.compile(
@@ -717,6 +718,10 @@ def _classify_evidence_type(lower: str, info: ParsedEvidenceInfo) -> None:
     if any(k in lower for k in ("statement of account", "account statement", "opening balance", "closing balance", "statement period")):
         info.evidence_type = "BankStatement"
         info.confidence = "high"
+    elif any(k in lower for k in ("push notification", "app notification", "notification:", "tap to view")):
+        info.evidence_type = "PushNotification"
+        info.confidence = "high"
+        info.is_bank_origin_timestamp = True
     elif any(k in lower for k in ("sms", "alert:", "your card ending", "debited from your", "spent at", "otp")):
         info.evidence_type = "SMS"
         info.confidence = "high"

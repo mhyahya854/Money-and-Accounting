@@ -3025,20 +3025,41 @@ class AccountRegistry:
         new_display_name: Optional[str] = None,
         approved: bool = False,
         *,
+        new_institution: Optional[str] = None,
+        external_account_aliases: Optional[List[str]] = None,
+        effective_date: Optional[str] = None,
         simulate_interrupt_stage: Optional[str] = None,
     ) -> AccountRecord:
-        """Rename account metadata while preserving permanent Account ID and folder history."""
+        """Rename account or record bank-merger institution/alias changes while preserving permanent Account ID."""
         if not approved:
             raise PermissionError("Owner approval is required before renaming an account.")
         clean_name = _validate_safe_path_segment("New account name", new_account_name)
+        clean_inst = (
+            _validate_safe_path_segment("New institution", new_institution)
+            if new_institution is not None and str(new_institution).strip()
+            else None
+        )
+        eff_dt = effective_date or date.today().isoformat()
+        clean_aliases = [str(a).strip() for a in (external_account_aliases or []) if str(a).strip()]
 
         def _apply_rename(ws, row_idx: int) -> None:
+            old_inst = str(ws.cell(row=row_idx, column=2).value or "").strip()
             old_name = str(ws.cell(row=row_idx, column=3).value or "")
+            note_parts: List[str] = []
+            if clean_inst and clean_inst != old_inst:
+                set_text_cell(ws, row_idx, 2, clean_inst)
+                if old_inst:
+                    note_parts.append(f"[FormerInst: {old_inst}]")
+                note_parts.append(f"Institution changed from '{old_inst}' to '{clean_inst}' on {eff_dt}")
             set_text_cell(ws, row_idx, 3, clean_name)
             if new_display_name:
                 set_text_cell(ws, row_idx, 4, new_display_name.strip())
+            if old_name != clean_name:
+                note_parts.append(f"Renamed from '{old_name}' on {eff_dt}")
+            if clean_aliases:
+                note_parts.append(f"[Aliases: {', '.join(clean_aliases)}]")
             existing_note = str(ws.cell(row=row_idx, column=12).value or "").strip()
-            extra = f"Renamed from '{old_name}' on {date.today().isoformat()}"
+            extra = "; ".join(note_parts) if note_parts else f"Updated metadata on {eff_dt}"
             set_text_cell(ws, row_idx, 12, f"{existing_note}; {extra}".strip("; "))
 
         return self._mutate_account_row(

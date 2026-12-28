@@ -170,6 +170,7 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         "utc_offset": tx.utc_offset,
         "bank_timestamp": tx.bank_timestamp,
         "bank_timezone": tx.bank_timezone,
+        **({"posting_date": tx.posting_date.isoformat()} if tx.posting_date is not None else {}),
         "gps_coordinates": tx.gps_coordinates,
         "location_name": tx.location_name,
         "merchant": tx.merchant,
@@ -837,6 +838,74 @@ def verify_master_overwrite_approval(
     if approval.get("current_master_sha256") != current_master_sha256:
         raise PermissionError(
             "APPROVAL INVALIDATED: Master workbook changed again after overwrite approval was granted."
+        )
+    return approval
+
+
+def record_owner_statement_reconciliation_approval(
+    paths: ProjectPaths,
+    *,
+    account_id: str,
+    statement_id: str,
+    reconciliation_plan: Dict[str, Any],
+    owner_confirmation_text: str,
+    interactive_confirmed: bool = False,
+) -> Dict[str, Any]:
+    """Persist explicit owner approval bound via SHA-256 to a statement reconciliation plan."""
+    plan_sha = str(reconciliation_plan.get("plan_sha256") or canonical_payload_digest(reconciliation_plan))
+    expected_phrase = f"RECONCILE {plan_sha[:8].upper()}"
+    _require_interactive_phrase(
+        interactive_confirmed,
+        owner_confirmation_text,
+        expected_phrase,
+        non_interactive_msg="Statement reconciliation approval MUST be granted interactively by the owner.",
+        mismatch_label="Statement reconciliation confirmation",
+    )
+    approval_id = f"APPR-RECON-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    approval = {
+        "approval_id": approval_id,
+        "action_type": "statement_reconciliation",
+        "account_id": str(account_id).strip().upper(),
+        "statement_id": str(statement_id).strip(),
+        "plan_sha256": plan_sha,
+        "approved_at": datetime.now().isoformat(timespec="seconds"),
+        "approved_by_mode": "interactive_owner",
+        "confirmation_token": expected_phrase,
+        "used": False,
+    }
+    atomic_write_json(approval_file_path(paths, approval_id), approval)
+    return approval
+
+
+def verify_statement_reconciliation_approval(
+    paths: ProjectPaths,
+    approval_id: str,
+    *,
+    account_id: str,
+    statement_id: str,
+    reconciliation_plan: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Verify persisted owner approval matches the exact statement reconciliation plan."""
+    approval = _load_typed_approval(
+        paths,
+        approval_id,
+        "statement_reconciliation",
+        missing_msg=f"Statement reconciliation approval '{approval_id}' not found.",
+        wrong_type_msg=f"Approval '{approval_id}' is not a statement_reconciliation approval.",
+        consumed_msg=f"Statement reconciliation approval '{approval_id}' has already been consumed.",
+    )
+    if str(approval.get("account_id") or "").upper() != str(account_id).strip().upper():
+        raise PermissionError(
+            f"Approval '{approval_id}' is bound to account '{approval.get('account_id')}', not '{account_id}'."
+        )
+    if str(approval.get("statement_id") or "") != str(statement_id).strip():
+        raise PermissionError(
+            f"Approval '{approval_id}' is bound to statement '{approval.get('statement_id')}', not '{statement_id}'."
+        )
+    plan_sha = str(reconciliation_plan.get("plan_sha256") or canonical_payload_digest(reconciliation_plan))
+    if approval.get("plan_sha256") != plan_sha:
+        raise PermissionError(
+            "APPROVAL INVALIDATED: Statement reconciliation plan or canonical ledger state changed after owner approval."
         )
     return approval
 

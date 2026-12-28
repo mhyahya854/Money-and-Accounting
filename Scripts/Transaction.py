@@ -65,11 +65,16 @@ from accounting_core.approvals import (  # noqa: E402
     record_owner_commit_approval,
     record_owner_deletion_approval,
     record_owner_master_overwrite_approval,
+    record_owner_statement_reconciliation_approval,
     verify_commit_approval,
 )
 from accounting_core.bank_statements import (  # noqa: E402
+    apply_statement_reconciliation,
     finalize_bank_statement,
+    import_statement_movements,
     inspect_bank_statement,
+    preview_statement_csv,
+    preview_statement_reconciliation,
 )
 from accounting_core.categories import CategoryCatalog  # noqa: E402
 from accounting_core.constants import (  # noqa: E402
@@ -182,6 +187,8 @@ from accounting_core.workflow_engine import (  # noqa: E402
     commit_transaction,
     get_account_prior_year_closing_balance,
     reconcile_evidence_filenames,
+    reconcile_late_discovered_transaction,
+    record_evidence_revision,
     stage_pending_out_of_order_resolution,
 )
 
@@ -896,6 +903,11 @@ def build_transaction_from_payload(
         if payload.get("local_date_range_end")
         else None
     )
+    posting_dt = (
+        date.fromisoformat(str(payload["posting_date"]))
+        if payload.get("posting_date")
+        else None
+    )
     local_date_uncertain = bool(payload.get("local_date_uncertain", False))
     payment_status = (
         str(payload["payment_status"]).strip().lower()
@@ -1190,6 +1202,7 @@ def build_transaction_from_payload(
         primary_category=str(payload.get("primary_category") or items[0].category),
         primary_subcategory=str(payload.get("primary_subcategory") or items[0].subcategory),
         local_date=local_dt,
+        posting_date=posting_dt,
         local_time=local_tm,
         time_precision=time_precision,
         local_time_range_start=tr_start,
@@ -4455,7 +4468,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
         return {"ok": True, "approval": appr}
 
     if cmd == "inspect-statement":
-        src = paths.resolve_relative(args.statement_file)
+        src = Path(args.statement_file) if Path(args.statement_file).is_absolute() else paths.resolve_relative(args.statement_file)
         insp = inspect_bank_statement(
             paths,
             registry,
@@ -4465,6 +4478,151 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             period_end_override=date.fromisoformat(args.period_end) if args.period_end else None,
         )
         return {"ok": True, "inspection": insp.to_dict()}
+
+    if cmd == "preview-statement-csv":
+        if not args.account_id or not args.statement_file:
+            raise ValueError("Provide '--account-id' and '--statement-file' for preview-statement-csv.")
+        src = Path(args.statement_file) if Path(args.statement_file).is_absolute() else paths.resolve_relative(args.statement_file)
+        col_map = json.loads(args.column_mapping) if args.column_mapping else None
+        res = preview_statement_csv(
+            paths,
+            registry,
+            args.account_id,
+            src,
+            delimiter=args.delimiter,
+            decimal_separator=args.decimal_separator or ".",
+            thousands_separator=args.thousands_separator,
+            date_format=args.date_format,
+            column_mapping=col_map,
+            opening_balance=quantize_money(args.opening_balance) if args.opening_balance is not None else None,
+            closing_balance=quantize_money(args.closing_balance) if args.closing_balance is not None else None,
+        )
+        return {"ok": True, **res}
+
+    if cmd == "import-statement-movements":
+        if not args.account_id or not args.statement_file or not args.period_start or not args.period_end:
+            raise ValueError(
+                "Provide '--account-id', '--statement-file', '--period-start', and '--period-end' "
+                "for import-statement-movements."
+            )
+        src = Path(args.statement_file) if Path(args.statement_file).is_absolute() else paths.resolve_relative(args.statement_file)
+        col_map = json.loads(args.column_mapping) if args.column_mapping else None
+        res = import_statement_movements(
+            paths,
+            registry,
+            args.account_id,
+            src,
+            period_start=date.fromisoformat(args.period_start),
+            period_end=date.fromisoformat(args.period_end),
+            opening_balance=quantize_money(args.opening_balance) if args.opening_balance is not None else None,
+            closing_balance=quantize_money(args.closing_balance) if args.closing_balance is not None else None,
+            delimiter=args.delimiter,
+            decimal_separator=args.decimal_separator or ".",
+            thousands_separator=args.thousands_separator,
+            date_format=args.date_format,
+            column_mapping=col_map,
+            supersedes_statement_id=args.supersedes_statement_id,
+        )
+        return {"ok": True, **res}
+
+    if cmd == "preview-reconciliation":
+        if not args.account_id or not args.statement_id:
+            raise ValueError("Provide '--account-id' and '--statement-id' for preview-reconciliation.")
+        explicit_allocs = None
+        if args.allocations_file:
+            explicit_allocs = json.loads(Path(args.allocations_file).read_text(encoding="utf-8"))
+        plan = preview_statement_reconciliation(
+            paths,
+            registry,
+            args.account_id,
+            args.statement_id,
+            explicit_allocations=explicit_allocs,
+        )
+        return {"ok": True, **plan}
+
+    if cmd == "owner-approve-reconciliation":
+        if not args.account_id or not args.statement_id:
+            raise ValueError("Provide '--account-id' and '--statement-id' for owner-approve-reconciliation.")
+        explicit_allocs = None
+        if args.allocations_file:
+            explicit_allocs = json.loads(Path(args.allocations_file).read_text(encoding="utf-8"))
+        plan = preview_statement_reconciliation(
+            paths,
+            registry,
+            args.account_id,
+            args.statement_id,
+            explicit_allocations=explicit_allocs,
+        )
+        phrase = f"RECONCILE {plan['plan_sha256'][:8].upper()}"
+        print(f"Statement {args.statement_id} ({args.account_id}) reconciliation plan SHA-256: {plan['plan_sha256']}")
+        print(f"Matched: {len(plan['matched'])}, Unmatched statement: {len(plan['unmatched_statement_movements'])}, Unmatched ledger: {len(plan['unmatched_ledger_txs'])}")
+        print(f"Type exactly '{phrase}' to approve this reconciliation plan:")
+        conf = input("> ").strip()
+        appr = record_owner_statement_reconciliation_approval(
+            paths,
+            account_id=args.account_id,
+            statement_id=args.statement_id,
+            reconciliation_plan=plan,
+            owner_confirmation_text=conf,
+            interactive_confirmed=True,
+        )
+        return {"ok": True, "approval": appr, "plan_sha256": plan["plan_sha256"]}
+
+    if cmd == "apply-reconciliation":
+        if not args.account_id or not args.statement_id or not args.approval_id:
+            raise ValueError("Provide '--account-id', '--statement-id', and '--approval-id' for apply-reconciliation.")
+        explicit_allocs = None
+        if args.allocations_file:
+            explicit_allocs = json.loads(Path(args.allocations_file).read_text(encoding="utf-8"))
+        plan = preview_statement_reconciliation(
+            paths,
+            registry,
+            args.account_id,
+            args.statement_id,
+            explicit_allocations=explicit_allocs,
+        )
+        return apply_statement_reconciliation(
+            paths,
+            registry,
+            args.account_id,
+            args.statement_id,
+            plan,
+            approval_id=args.approval_id,
+            certify_reconciled=bool(args.certify_reconciled),
+        )
+
+    if cmd == "reconcile-late-tx":
+        if not args.payload:
+            raise ValueError("Provide '--payload <json>' for reconcile-late-tx.")
+        payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
+        tx, ev_pairs, _, _, _ = build_transaction_from_payload(paths, registry, payload)
+        return reconcile_late_discovered_transaction(
+            paths,
+            registry,
+            catalog,
+            tx,
+            approved=bool(args.approve),
+            reason=args.reason or "",
+            source_evidence_files=ev_pairs,
+        )
+
+    if cmd == "record-evidence-revision":
+        if not args.tx_id or not args.account_id or not args.year or not args.statement_file:
+            raise ValueError(
+                "Provide '--tx-id', '--account-id', '--year', and '--statement-file <revised_evidence_path>' "
+                "for record-evidence-revision."
+            )
+        src = Path(args.statement_file) if Path(args.statement_file).is_absolute() else paths.resolve_relative(args.statement_file)
+        return record_evidence_revision(
+            paths,
+            registry,
+            transaction_id=args.tx_id,
+            account_id=args.account_id,
+            year=int(args.year),
+            revised_file_path=src,
+            note=args.reason or "",
+            approved=bool(args.approve),
+        )
 
     if cmd == "verify":
         if args.tx_id:
@@ -4539,11 +4697,19 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             rec = registry.reactivate_account(account_id=args.account_id, approved=bool(args.approve))
             return {"ok": True, "account": rec.to_dict()}
         if action == "rename":
+            aliases = (
+                [a.strip() for a in str(args.external_aliases).split(",") if a.strip()]
+                if args.external_aliases
+                else None
+            )
             rec = registry.rename_account(
                 account_id=args.account_id,
                 new_account_name=args.account_name,
                 new_display_name=args.display_name,
                 approved=bool(args.approve),
+                new_institution=args.new_institution,
+                external_account_aliases=aliases,
+                effective_date=args.effective_date,
             )
             return {"ok": True, "account": rec.to_dict()}
         raise ValueError(f"Unsupported account action: {action}")
@@ -4838,6 +5004,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "resume-cleanup",
             "owner-approve-master-overwrite",
             "inspect-statement",
+            "preview-statement-csv",
+            "import-statement-movements",
+            "preview-reconciliation",
+            "owner-approve-reconciliation",
+            "apply-reconciliation",
+            "reconcile-late-tx",
+            "record-evidence-revision",
             "verify",
             "sync-master",
             "recover",
@@ -4862,6 +5035,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rollback", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--statement-file", default=None)
+    p.add_argument("--statement-id", default=None, help="Persisted bank statement ID for reconciliation commands.")
+    p.add_argument("--supersedes-statement-id", default=None, help="Prior statement ID replaced by a revised statement.")
+    p.add_argument("--delimiter", default=None, help="Optional CSV delimiter override (e.g. ',' or ';').")
+    p.add_argument("--decimal-separator", default=".", help="Optional CSV decimal separator ('.' or ',').")
+    p.add_argument("--thousands-separator", default=None, help="Optional CSV thousands separator.")
+    p.add_argument("--date-format", default=None, help="Optional explicit CSV date format (e.g. '%%Y-%%m-%%d' or '%%d/%%m/%%Y').")
+    p.add_argument("--column-mapping", default=None, help="Optional JSON object overriding CSV column names.")
+    p.add_argument("--opening-balance", default=None, help="Optional statement opening balance.")
+    p.add_argument("--closing-balance", default=None, help="Optional statement closing balance.")
+    p.add_argument("--allocations-file", default=None, help="Optional JSON file containing explicit reconciliation allocations.")
+    p.add_argument("--certify-reconciled", action="store_true", help="Certify period checkpoint RECONCILED when applying statement reconciliation.")
     p.add_argument("--period-start", default=None)
     p.add_argument("--period-end", default=None)
     p.add_argument(
@@ -4871,6 +5055,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--account-id", default=None)
     p.add_argument("--institution", default=None)
+    p.add_argument("--new-institution", default=None, help="New institution name during a bank merger rename.")
+    p.add_argument("--external-aliases", default=None, help="Comma-separated former/new external account identifiers preserved across a merger.")
     p.add_argument("--account-name", default=None)
     p.add_argument("--display-name", default=None)
     p.add_argument("--currency", default=None)

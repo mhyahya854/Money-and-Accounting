@@ -54,6 +54,7 @@ from .excel_engine import (
     ensure_cycle_worksheet,
     get_latest_account_balance,
     parse_canonical_workbook,
+    rebuild_sheet_with_transactions,
     resolve_cycle_sheet_name,
     sanitize_sheet_title,
     verify_transaction_math,
@@ -67,6 +68,9 @@ from .html_proof import (
     verify_html_proof,
 )
 from .json_records import (
+    find_json_for_tx_id,
+    index_transaction_jsons_in_dir,
+    merge_and_sync_json_from_excel,
     serialize_transaction,
     transaction_json_path,
     write_transaction_json,
@@ -83,6 +87,7 @@ from .numbering import (
 )
 from .paths import (
     ProjectPaths,
+    atomic_copy_file,
     atomic_replace_file,
     atomic_write_json,
     discover_account_workbooks,
@@ -775,6 +780,474 @@ def _validate_leg_preview(
     return math_report, ooo_conflict
 
 
+def check_reference_conflicts_with_committed(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    tx: TransactionRecord,
+    *,
+    _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Flag same-account committed transactions sharing `bank_reference` or `receipt_number` (Scenario 115),
+    while permitting cross-account reuse (Scenario 005) and explicitly linked transactions (Scenario 034).
+    """
+    bref = str(tx.bank_reference or "").strip().lower()
+    rno = str(tx.receipt_number or "").strip().lower()
+    if not bref and not rno:
+        return []
+
+    linked_ids = {normalize_tx_id(x) for x in (tx.related_transaction_ids or []) if str(x).strip()}
+    cur_tid = normalize_tx_id(tx.transaction_id) if tx.transaction_id else ""
+    acc_up = tx.account_id.strip().upper()
+    ccy_up = tx.currency.strip().upper()
+
+    scan = (
+        _pre_scanned_workbooks
+        if _pre_scanned_workbooks is not None
+        else scan_canonical_workbooks(paths, registry, use_derived_cache=True)
+    )
+    acc_entries = scan.get("by_account", {}).get(tx.account_id, [])
+    conflicts: List[str] = []
+    for entry in acc_entries:
+        txs = entry.get("txs")
+        if txs is None and entry.get("workbook_path") is not None:
+            acc_obj = entry.get("account") or registry.get_account(tx.account_id)
+            if acc_obj is not None:
+                txs, _ = parse_canonical_workbook(
+                    entry["workbook_path"], acc_obj, project_root=paths.root
+                )
+        for ex in txs or []:
+            ex_tid = normalize_tx_id(ex.transaction_id)
+            if ex_tid == cur_tid or ex_tid in linked_ids:
+                continue
+            if ex.account_id.strip().upper() != acc_up or ex.currency.strip().upper() != ccy_up:
+                continue
+            if bref and ex.bank_reference and ex.bank_reference.strip().lower() == bref:
+                conflicts.append(
+                    f"Duplicate/edited evidence review required: bank_reference '{tx.bank_reference}' "
+                    f"already exists on committed Tx {ex.transaction_id} ({tx.account_id}, {ex.local_date}). "
+                    "Attach as an evidence revision (`record_evidence_revision`), link via related_transaction_ids, "
+                    "or explicitly confirm `allow_revised_evidence_match=True`."
+                )
+            if rno and ex.receipt_number and ex.receipt_number.strip().lower() == rno:
+                conflicts.append(
+                    f"Duplicate/edited evidence review required: receipt_number '{tx.receipt_number}' "
+                    f"already exists on committed Tx {ex.transaction_id} ({tx.account_id}, {ex.local_date}). "
+                    "Attach as an evidence revision (`record_evidence_revision`) or confirm `allow_revised_evidence_match=True`."
+                )
+    return conflicts
+
+
+def record_evidence_revision(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    *,
+    transaction_id: str,
+    account_id: str,
+    year: int,
+    revised_file_path: Path,
+    note: str = "",
+    approved: bool = False,
+) -> Dict[str, Any]:
+    """Preserve an edited/rescanned evidence version alongside a committed transaction WITHOUT
+    mutating its finalized immutable HTML proof (Scenario 115).
+    """
+    if not approved:
+        raise PermissionError("Explicit owner approval (`approved=True`) is required to archive an evidence revision.")
+    acc = registry.get_account(account_id)
+    if acc is None:
+        raise ValueError(f"Unknown account_id: {account_id}")
+    if not revised_file_path.exists() or not revised_file_path.is_file():
+        raise FileNotFoundError(f"Revised evidence file not found: {revised_file_path}")
+
+    norm_tid = normalize_tx_id(transaction_id)
+    with ExecutionLock(paths.temporary_dir, owner_script="workflow_engine.py", wait_timeout=5.0):
+        assert_no_unresolved_recovery_state(paths, operation=f"record evidence revision for Tx {norm_tid}")
+        registry.assert_ledger_compatible(operation=f"record evidence revision for Tx {norm_tid}")
+
+        wb_path = paths.account_workbook(acc.relative_folder, year)
+        ev_dir = paths.account_evidence_dir(acc.relative_folder, year)
+        if not wb_path.exists():
+            raise FileNotFoundError(f"Canonical workbook not found: {wb_path}")
+        canonical_start = registry.get_canonical_start_date()
+        wb_txs, _ = parse_canonical_workbook(
+            wb_path, acc, project_root=paths.root, canonical_start_date=canonical_start
+        )
+        tx = next((t for t in wb_txs if normalize_tx_id(t.transaction_id) == norm_tid), None)
+        if tx is None:
+            raise KeyError(f"Transaction '{norm_tid}' not found in {wb_path}.")
+
+        merged_tx, _ = merge_and_sync_json_from_excel(paths, ev_dir, tx, write_updated_json=False)
+        html_before_sha: Optional[str] = None
+        if merged_tx.html_proof_relative_path:
+            hp = paths.resolve_relative(merged_tx.html_proof_relative_path)
+            if hp.exists():
+                html_before_sha = sha256_file(hp)
+
+        rev_sha = sha256_file(revised_file_path)
+        for existing_ev in merged_tx.evidence:
+            if existing_ev.sha256 == rev_sha:
+                raise ValueError(
+                    f"File '{revised_file_path.name}' is byte-identical to original embedded evidence "
+                    f"'{existing_ev.original_filename}' (SHA-256 {rev_sha[:12]}...)."
+                )
+        for existing_rev in merged_tx.evidence_revisions:
+            if existing_rev.get("sha256") == rev_sha:
+                return {
+                    "ok": True,
+                    "already_recorded": True,
+                    "transaction_id": norm_tid,
+                    "revision": existing_rev,
+                    "original_html_unchanged": True,
+                }
+
+        rev_dir = ev_dir / "Revisions"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        rev_num = len(merged_tx.evidence_revisions) + 1
+        ext = revised_file_path.suffix.lower() or ".bin"
+        archived_name = f"{norm_tid}_rev{rev_num:02d}_{rev_sha[:8]}{ext}"
+        archived_path = rev_dir / archived_name
+        atomic_copy_file(revised_file_path, archived_path)
+
+        rev_entry = {
+            "revision_number": rev_num,
+            "original_filename": revised_file_path.name,
+            "archived_relative_path": paths.to_relative_posix(archived_path),
+            "sha256": rev_sha,
+            "size_bytes": archived_path.stat().st_size,
+            "bank_reference": merged_tx.bank_reference,
+            "receipt_number": merged_tx.receipt_number,
+            "note": note or "Reviewed alternate/edited evidence version",
+            "recorded_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        merged_tx.evidence_revisions.append(rev_entry)
+        json_path = write_transaction_json(ev_dir, merged_tx)
+
+        html_unchanged = True
+        if html_before_sha is not None and merged_tx.html_proof_relative_path:
+            hp = paths.resolve_relative(merged_tx.html_proof_relative_path)
+            html_unchanged = hp.exists() and sha256_file(hp) == html_before_sha
+
+        return {
+            "ok": True,
+            "already_recorded": False,
+            "transaction_id": norm_tid,
+            "account_id": acc.account_id,
+            "revision": rev_entry,
+            "json_record": paths.to_relative_posix(json_path),
+            "original_html_sha256": html_before_sha,
+            "original_html_unchanged": html_unchanged,
+        }
+
+
+def reconcile_late_discovered_transaction(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    catalog: CategoryCatalog,
+    tx: TransactionRecord,
+    *,
+    approved: bool = False,
+    reason: str = "",
+    source_evidence_files: Optional[List[Tuple[EvidenceItem, Path]]] = None,
+    sync_master: bool = True,
+    simulate_interrupt_at_stage: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Controlled chronological insertion of a late-discovered transaction (Scenario 091).
+
+    Inserts `tx` at its true historical local date with its permanent next canonical ID,
+    recalculates every downstream transaction's running balances atomically across sheets/years
+    on the account, updates derived JSON sidecars and Master workbooks, and marks affected
+    reconciled statement checkpoints as `NEEDS_REVERIFICATION`.
+    """
+    if not approved:
+        raise PermissionError(
+            "Explicit owner approval (`approved=True`) is required for controlled late-transaction reconciliation."
+        )
+    from .bank_statements import (
+        STATEMENT_REGISTRY_FILENAME,
+        find_affected_reconciliation_checkpoints,
+        mark_checkpoints_needs_reverification,
+    )
+
+    source_evidence_files = list(source_evidence_files or [])
+    tx.transaction_id = normalize_tx_id(tx.transaction_id)
+    assign_item_ids(tx.transaction_id, tx.items)
+    source_evidence_files = reconcile_evidence_filenames(tx, source_evidence_files)
+
+    with ExecutionLock(paths.temporary_dir, owner_script="workflow_engine.py", wait_timeout=5.0):
+        assert_no_unresolved_recovery_state(paths, operation=f"late reconciliation for Tx {tx.transaction_id}")
+        registry.assert_ledger_compatible(operation=f"late reconciliation for Tx {tx.transaction_id}")
+
+        acc = registry.get_account(tx.account_id)
+        if acc is None:
+            raise ValueError(f"Unknown account_id: {tx.account_id}")
+        if acc.currency.upper() != tx.currency.upper():
+            raise ValueError(f"Currency mismatch: tx={tx.currency} vs account={acc.currency}.")
+        ok_cat, msg_cat = catalog.validate(tx.primary_category, tx.primary_subcategory)
+        if not ok_cat:
+            raise ValueError(f"Primary classification error: {msg_cat}")
+        for it in tx.items:
+            ok_i, msg_i = catalog.validate(it.category, it.subcategory)
+            if not ok_i:
+                raise ValueError(f"Item '{it.description}' classification error: {msg_i}")
+
+        pre_scan = scan_canonical_workbooks(paths, registry, use_derived_cache=True)
+        if pre_scan["errors"]:
+            raise CanonicalIntegrityError("; ".join(pre_scan["errors"]), errors=pre_scan["errors"])
+        canonical_start = registry.get_canonical_start_date()
+        cutoff_hold = check_cutoff_date_uncertainty(tx, canonical_start)
+        if cutoff_hold is not None:
+            raise ValueError(cutoff_hold["reason"])
+        tx.is_canonical = is_date_canonical(tx.local_date, canonical_start)
+        if tx.is_canonical:
+            registry.validate_tx_id_for_commit(
+                tx.transaction_id,
+                account_id=tx.account_id,
+                transaction_type=tx.transaction_type,
+                local_date=tx.local_date,
+                canonical_txs=pre_scan["occurrences"],
+            )
+
+        # Gather all workbooks for this account in year >= tx.year
+        discovered_wbs, wb_errs = discover_account_workbooks(paths, [acc])
+        if wb_errs:
+            raise CanonicalIntegrityError("; ".join(wb_errs), errors=wb_errs)
+        target_wbs = [(yr, wb_p) for _, yr, _, wb_p in sorted(discovered_wbs, key=lambda x: x[1]) if yr >= tx.year]
+        primary_wb = paths.account_workbook(acc.relative_folder, tx.year)
+        if not any(yr == tx.year for yr, _ in target_wbs):
+            target_wbs.insert(0, (tx.year, primary_wb))
+
+        ev_dir = paths.account_evidence_dir(acc.relative_folder, tx.year)
+        planned_html = html_proof_path(ev_dir, tx) if source_evidence_files else None
+        planned_json = transaction_json_path(ev_dir, tx)
+        acc_dir = paths.account_folder(acc.relative_folder)
+        stmt_reg_path = acc_dir / STATEMENT_REGISTRY_FILENAME
+        affected_years = sorted({yr for yr, _ in target_wbs})
+
+        # Pre-load existing JSONs for snapshot
+        existing_jsons: List[Path] = []
+        for yr in affected_years:
+            yd = paths.account_evidence_dir(acc.relative_folder, yr)
+            if yd.exists():
+                existing_jsons.extend(sorted(yd.glob("*.json")))
+
+        session = TemporaryRollbackSession(paths, tx.transaction_id, tx.account_id)
+        session.start(
+            extra_meta={
+                "account_id": tx.account_id,
+                "year": tx.year,
+                "affected_master_years": affected_years,
+                "income_cycle": tx.income_cycle,
+                "late_reconciliation_reason": reason,
+                "late_reconciliation_rewrites_account_id": tx.account_id,
+            }
+        )
+        try:
+            session.snapshot_existing_file(paths.account_registry)
+            if stmt_reg_path.exists():
+                session.snapshot_existing_file(stmt_reg_path)
+            for _, wb_p in target_wbs:
+                session.snapshot_existing_file(wb_p)
+            for jp in existing_jsons:
+                session.snapshot_existing_file(jp)
+            for m_yr in affected_years:
+                session.snapshot_existing_file(paths.master_workbook(m_yr))
+            if planned_html is not None:
+                session.register_planned_created_file(planned_html, is_html_proof=True)
+            session.register_planned_created_file(planned_json)
+            session.update_stage("STAGED")
+
+            proof_link_new: Optional[str] = None
+            if source_evidence_files and planned_html is not None:
+                staged_html = session.session_dir / planned_html.name
+                _, staged_sha, updated_ev = build_html_proof(
+                    tx, source_evidence_files, staged_html, allow_staging_overwrite=True
+                )
+                atomic_replace_file(staged_html, planned_html)
+                tx.evidence = updated_ev
+                tx.html_proof_relative_path = paths.to_relative_posix(planned_html)
+                tx.html_proof_sha256 = staged_sha
+                tx.canonical_evidence_account_id = tx.account_id
+                proof_link_new = paths.relative_hyperlink(primary_wb, planned_html)
+
+            # Rebuild chronological order & recalculate running balances across affected years/sheets
+            running_carry: Optional[Decimal] = None
+            modified_txs_by_year: Dict[int, List[TransactionRecord]] = {}
+            for yr, wb_p in target_wbs:
+                y_ev_dir = paths.account_evidence_dir(acc.relative_folder, yr)
+                json_idx = index_transaction_jsons_in_dir(y_ev_dir)
+                existing_txs: List[TransactionRecord] = []
+                if wb_p.exists():
+                    raw_txs, _ = parse_canonical_workbook(
+                        wb_p, acc, project_root=paths.root, canonical_start_date=canonical_start
+                    )
+                    for et in raw_txs:
+                        merged_et, _ = merge_and_sync_json_from_excel(
+                            paths, y_ev_dir, et, write_updated_json=False, _json_index=json_idx
+                        )
+                        existing_txs.append(merged_et)
+                if yr == tx.year:
+                    existing_txs.append(tx)
+
+                # Group by income_cycle preserving sheet order
+                wb_obj = openpyxl.load_workbook(wb_p, data_only=False) if wb_p.exists() else None
+                sheet_order: List[str] = []
+                sheet_opening: Dict[str, Optional[Decimal]] = {}
+                sheet_carry: Dict[str, Optional[str]] = {}
+                try:
+                    if wb_obj is not None:
+                        for sn in wb_obj.sheetnames:
+                            b2 = str(wb_obj[sn]["B2"].value or "").strip() or sn
+                            if "Uninitialized" in b2:
+                                continue
+                            sheet_order.append(b2)
+                            h4 = wb_obj[sn]["H4"].value
+                            if isinstance(h4, str) and h4.startswith("=") and "!" in h4:
+                                raw_s = h4[1:].split("!", 1)[0]
+                                if raw_s.startswith("'") and raw_s.endswith("'"):
+                                    raw_s = raw_s[1:-1].replace("''", "'")
+                                sheet_carry[b2] = raw_s
+                                sheet_opening[b2] = None
+                            elif h4 is not None:
+                                sheet_opening[b2] = quantize_money(h4)
+                                sheet_carry[b2] = None
+                finally:
+                    if wb_obj is not None:
+                        wb_obj.close()
+
+                for t_item in existing_txs:
+                    if t_item.income_cycle not in sheet_order:
+                        sheet_order.append(t_item.income_cycle)
+
+                by_cycle: Dict[str, List[TransactionRecord]] = {c: [] for c in sheet_order}
+                for t_item in existing_txs:
+                    by_cycle.setdefault(t_item.income_cycle, []).append(t_item)
+
+                if not wb_p.exists():
+                    create_blank_account_workbook(
+                        wb_p, year=yr, account_display=acc.display_name, currency=acc.currency
+                    )
+                wb_edit = openpyxl.load_workbook(wb_p, data_only=False)
+                rebuilt_year_txs: List[TransactionRecord] = []
+                try:
+                    for cyc in sheet_order:
+                        cyc_txs = by_cycle.get(cyc) or []
+                        cyc_txs.sort(
+                            key=lambda t_obj: (
+                                t_obj.local_date,
+                                t_obj.ordering_time_key(),
+                                parse_canonical_tx_number(t_obj.transaction_id) or 0,
+                                t_obj.transaction_id,
+                            )
+                        )
+                        if running_carry is None:
+                            if sheet_opening.get(cyc) is not None:
+                                running_carry = sheet_opening[cyc]
+                            elif cyc_txs:
+                                running_carry = quantize_money(cyc_txs[0].balance_before)
+                        cyc_open = running_carry
+                        links: Dict[str, Optional[str]] = {}
+                        for t_obj in cyc_txs:
+                            assert running_carry is not None
+                            t_obj.balance_before = quantize_money(running_carry)
+                            amt = quantize_money(t_obj.verified_total)
+                            if t_obj.flow_direction == "outgoing":
+                                t_obj.balance_after = quantize_money(t_obj.balance_before - amt)
+                            elif t_obj.flow_direction == "incoming":
+                                t_obj.balance_after = quantize_money(t_obj.balance_before + amt)
+                            else:
+                                t_obj.balance_after = t_obj.balance_before
+                            m_chk = verify_transaction_math(t_obj)
+                            if not m_chk.ok:
+                                raise ValueError(
+                                    f"Math validation failed on Tx {t_obj.transaction_id} during late insert: {m_chk.errors}"
+                                )
+                            running_carry = t_obj.balance_after
+                            if t_obj.transaction_id == tx.transaction_id and proof_link_new:
+                                links[t_obj.transaction_id] = proof_link_new
+                            elif t_obj.html_proof_relative_path:
+                                links[t_obj.transaction_id] = paths.relative_hyperlink(
+                                    wb_p, paths.resolve_relative(t_obj.html_proof_relative_path)
+                                )
+                            else:
+                                links[t_obj.transaction_id] = None
+                            rebuilt_year_txs.append(t_obj)
+
+                        rebuild_sheet_with_transactions(
+                            wb=wb_edit,
+                            year=yr,
+                            cycle_title=cyc,
+                            account_display=acc.display_name,
+                            currency=acc.currency,
+                            transactions=cyc_txs,
+                            proof_hyperlinks=links,
+                            opening_balance=cyc_open if not sheet_carry.get(cyc) else None,
+                            carry_from_sheet=sheet_carry.get(cyc),
+                            is_master=False,
+                        )
+                    atomic_save_workbook(wb_edit, wb_p)
+                finally:
+                    wb_edit.close()
+
+                f_chk = validate_workbook_formulas(wb_p)
+                if not f_chk.ok:
+                    raise RuntimeError(f"Formula validation failed after late insert on {wb_p}: {f_chk.errors}")
+                modified_txs_by_year[yr] = rebuilt_year_txs
+
+            if tx.is_canonical:
+                registry.ensure_tx_id_registered(
+                    tx.transaction_id,
+                    tx.account_id,
+                    status="COMMITTED",
+                    source_fingerprint=_compute_evidence_fingerprint(tx.account_id, source_evidence_files),
+                    local_date_str=tx.local_date.isoformat(),
+                    local_time_str=tx.observed_time_display(),
+                    original_filenames=[ev.original_filename for ev, _ in source_evidence_files],
+                    canonical_txs=pre_scan["occurrences"],
+                )
+
+            session.update_stage("PRIMARY_COMMITTED")
+            if simulate_interrupt_at_stage == "PRIMARY_COMMITTED":
+                raise InterruptedError("Simulated interruption at PRIMARY_COMMITTED during late reconciliation.")
+
+            for yr, t_list in modified_txs_by_year.items():
+                y_ev_dir = paths.account_evidence_dir(acc.relative_folder, yr)
+                for t_obj in t_list:
+                    write_transaction_json(y_ev_dir, t_obj)
+            session.update_stage("JSON_WRITTEN")
+
+            affected_chks = mark_checkpoints_needs_reverification(
+                paths, registry, acc, tx.local_date, tx.transaction_id, reason=reason
+            )
+
+            if sync_master:
+                for m_yr in affected_years:
+                    synchronize_master_workbook(
+                        paths, registry, m_yr, regenerate_json_from_excel=False, active_session=session
+                    )
+            session.update_stage("SYNCHRONIZED")
+
+            final_v = verify_transaction_integrity(paths, registry, tx.transaction_id, check_master=sync_master)
+            if not final_v["ok"]:
+                raise RuntimeError(f"Post-late-insert verification failed: {final_v['errors']}")
+
+            session.update_stage("COMPLETED")
+            session.cleanup()
+            return {
+                "ok": True,
+                "transaction_id": tx.transaction_id,
+                "account_id": acc.account_id,
+                "affected_years": affected_years,
+                "affected_checkpoints": affected_chks,
+                "recalculated_balance_after": str(tx.balance_after),
+                "final_verification": final_v,
+            }
+        except InterruptedError:
+            raise
+        except Exception:
+            session.rollback()
+            raise
+
+
 def build_accounting_preview(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -790,6 +1263,7 @@ def build_accounting_preview(
     settlement_targets: Optional[List[Dict[str, Any]]] = None,
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
+    allow_revised_evidence_match: bool = False,
     _canonical_scan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Validate everything strictly (zero unsafe defaults, unresolved recovery enforcement,
@@ -1020,6 +1494,12 @@ def build_accounting_preview(
         except CanonicalIntegrityError as exc:
             for e in exc.errors:
                 report.add_error(e)
+
+    if not allow_revised_evidence_match:
+        for ref_err in check_reference_conflicts_with_committed(
+            paths, registry, tx, _pre_scanned_workbooks=scan
+        ):
+            report.add_error(ref_err)
 
     travel_hint = lookup_travel_location_verified(
         paths.journal_travel_timeline,
@@ -1714,6 +2194,7 @@ def commit_transaction(
     previous_income_cycle: Optional[str] = None,
     operator_mode: str = "manual",
     sync_master: bool = True,
+    allow_revised_evidence_match: bool = False,
     simulate_interrupt_at_stage: Optional[str] = None,
     on_mutation_step: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
@@ -1831,6 +2312,7 @@ def commit_transaction(
             settlement_targets=settlement_targets,
             start_new_income_cycle=start_new_income_cycle,
             previous_income_cycle=previous_income_cycle,
+            allow_revised_evidence_match=allow_revised_evidence_match,
             _canonical_scan=pre_scan,
         )
         if not locked_preview["validation"]["ok"]:

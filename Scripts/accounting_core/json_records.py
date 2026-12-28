@@ -65,6 +65,7 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
             "utc_offset": tx.utc_offset,
             "bank_timestamp": tx.bank_timestamp,
             "bank_timezone": tx.bank_timezone,
+            **({"posting_date": tx.posting_date.isoformat()} if tx.posting_date is not None else {}),
         },
         "location": {
             "country": tx.country,
@@ -131,6 +132,7 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
             "html_proof_relative_path": tx.html_proof_relative_path,
             "html_proof_sha256": tx.html_proof_sha256,
             "files": [ev.to_dict() for ev in tx.evidence],
+            **({"revisions": list(tx.evidence_revisions)} if tx.evidence_revisions else {}),
         },
         "ocr_verification": dict(tx.ocr_verification),
         "owner_approval": dict(tx.owner_approval),
@@ -207,6 +209,7 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         primary_subcategory=str(data["primary_subcategory"]),
         local_date=local_dt,
         local_time=local_tm,
+        posting_date=date.fromisoformat(str(ts["posting_date"])) if ts.get("posting_date") else None,
         time_precision=time_precision,
         local_time_range_start=tr_start,
         local_time_range_end=tr_end,
@@ -276,6 +279,7 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         related_transaction_ids=list(data.get("related_transaction_ids") or []),
         obligations=obligations,
         evidence=evidence_list,
+        evidence_revisions=list(ev_block.get("revisions") or []),
         html_proof_relative_path=ev_block.get("html_proof_relative_path"),
         html_proof_sha256=ev_block.get("html_proof_sha256"),
         canonical_evidence_account_id=trf.get("canonical_evidence_account_id"),
@@ -597,6 +601,8 @@ def merge_and_sync_json_from_excel(
         )
         if existing_json_tx.evidence:
             excel_tx.evidence = existing_json_tx.evidence
+        if existing_json_tx.evidence_revisions and not excel_tx.evidence_revisions:
+            excel_tx.evidence_revisions = list(existing_json_tx.evidence_revisions)
         if existing_json_tx.ocr_verification:
             excel_tx.ocr_verification = existing_json_tx.ocr_verification
         if existing_json_tx.owner_approval:

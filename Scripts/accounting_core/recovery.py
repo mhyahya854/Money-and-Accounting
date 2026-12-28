@@ -1763,9 +1763,35 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
         master_verified[year] = m_info
 
     # Evidence directory reconciliation: detect orphaned JSONs, orphaned HTML proofs, unexpected files,
-    # and duplicate embedded raw evidence across distinct transactions.
+    # evidence revision tampering/orphans, and duplicate embedded raw evidence across distinct transactions.
     evidence_errors: List[str] = []
     seen_embedded_sha: Dict[str, str] = {}
+    expected_revision_hashes: Dict[Path, str] = {}
+    for jp_res in sorted(expected_json_paths):
+        if not jp_res.exists():
+            continue
+        try:
+            j_data = json.loads(jp_res.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        ev_blk = j_data.get("evidence") if isinstance(j_data, dict) else None
+        revs = ev_blk.get("revisions") if isinstance(ev_blk, dict) else None
+        if isinstance(revs, list):
+            for rev in revs:
+                if not isinstance(rev, dict):
+                    continue
+                rel_p = rev.get("archived_relative_path") or rev.get("stored_relative_path")
+                rev_sha = str(rev.get("sha256") or "")
+                if rel_p:
+                    try:
+                        rp = paths.resolve_relative(str(rel_p)).resolve()
+                        expected_revision_hashes[rp] = rev_sha
+                    except ValueError:
+                        evidence_errors.append(
+                            f"Invalid evidence revision relative path '{rel_p}' in '{paths.to_relative_posix(jp_res)}'."
+                        )
+
+    seen_revision_paths: set[Path] = set()
     for acc in accounts:
         try:
             acc_dir = paths.account_folder(acc.relative_folder)
@@ -1781,6 +1807,30 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
                 if fp.name.startswith("."):
                     continue
                 if not fp.is_file():
+                    if fp.is_dir() and fp.name == "Revisions":
+                        for rfp in sorted(fp.iterdir()):
+                            if rfp.name.startswith("."):
+                                continue
+                            rfp_rel = paths.to_relative_posix(rfp)
+                            if not rfp.is_file():
+                                evidence_errors.append(
+                                    f"Unexpected nested subdirectory '{rfp_rel}' inside Transaction Evidence/Revisions."
+                                )
+                                continue
+                            rfp_res = rfp.resolve()
+                            seen_revision_paths.add(rfp_res)
+                            if rfp_res not in expected_revision_hashes:
+                                evidence_errors.append(
+                                    f"Orphaned/unreferenced evidence revision '{rfp_rel}' is not referenced by any committed transaction."
+                                )
+                            else:
+                                exp_sha = expected_revision_hashes[rfp_res]
+                                act_sha = sha256_file(rfp)
+                                if exp_sha and act_sha != exp_sha:
+                                    evidence_errors.append(
+                                        f"Evidence revision SHA-256 mismatch on '{rfp_rel}': expected {exp_sha[:12]}, got {act_sha[:12]}."
+                                    )
+                        continue
                     evidence_errors.append(
                         f"Unexpected subdirectory '{paths.to_relative_posix(fp)}' inside Transaction Evidence."
                     )
@@ -1801,6 +1851,12 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
                     evidence_errors.append(
                         f"Unexpected non-evidence file '{fp_rel}' found inside Transaction Evidence directory."
                     )
+
+    for exp_rev_p in sorted(expected_revision_hashes.keys()):
+        if exp_rev_p not in seen_revision_paths and not exp_rev_p.exists():
+            evidence_errors.append(
+                f"Missing referenced evidence revision file '{paths.to_relative_posix(exp_rev_p)}'."
+            )
 
     for html_res in sorted(expected_html_paths):
         if not html_res.exists():
@@ -2057,6 +2113,7 @@ def _recover_transaction_checkpoint(
     halted = False
 
     in_flight_ob_ids_by_tx: Dict[str, set[str]] = {}
+    late_rewrite_acc_id: Optional[str] = None
     if stage in (
         "PRIMARY_COMMITTED",
         "COUNTERPARTY_COMMITTED",
@@ -2070,7 +2127,11 @@ def _recover_transaction_checkpoint(
                 in_flight_ob_ids_by_tx.setdefault(normalize_tx_id(str(item["tx_id"])), set()).add(
                     str(item["obligation_id"])
                 )
+        raw_lra = (cp.get("meta") or {}).get("late_reconciliation_rewrites_account_id")
+        if raw_lra:
+            late_rewrite_acc_id = str(raw_lra)
 
+    deferred_late_rewrite_prior_tids: List[str] = []
     if interrupted_num is not None:
         earlier = [tid for num, tid in committed_nums if num is not None and num < interrupted_num]
         for prev_tid in reversed(earlier):
@@ -2091,6 +2152,9 @@ def _recover_transaction_checkpoint(
             if res["ok"]:
                 verified_anchor = prev_tid
                 break
+            if late_rewrite_acc_id and late_rewrite_acc_id in (res.get("accounts") or []):
+                deferred_late_rewrite_prior_tids.append(prev_tid)
+                continue
             corrupted_prior.append(prev_tid)
 
     tx_check = (
@@ -2241,8 +2305,20 @@ def _recover_transaction_checkpoint(
             action_result = rollback_from_checkpoint(paths, cp_file)
             if not action_result["ok"]:
                 halted = True
-            elif tx_id:
-                registry.mark_reservation_status(tx_id, "ROLLED_BACK_ID_RETIRED")
+            else:
+                if tx_id:
+                    registry.mark_reservation_status(tx_id, "ROLLED_BACK_ID_RETIRED")
+                for d_tid in deferred_late_rewrite_prior_tids:
+                    post_chk = verify_transaction_integrity(
+                        paths,
+                        registry,
+                        d_tid,
+                        check_master=True,
+                        _ignore_missing_year_dirs=ignore_missing_year_dirs,
+                    )
+                    if not post_chk["ok"]:
+                        corrupted_prior.append(d_tid)
+                        halted = True
     else:
         recommended_action = f"Corrupted or unrecognized checkpoint stage '{stage}'; manual inspection required."
         halted = True

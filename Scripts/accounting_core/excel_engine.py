@@ -1353,6 +1353,8 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
         j_parts.append(f"bank_ts={tx.bank_timestamp}")
     if tx.bank_timezone:
         j_parts.append(f"bank_tz={tx.bank_timezone}")
+    if tx.posting_date is not None:
+        j_parts.append(f"post_dt={tx.posting_date.isoformat()}")
     if tx.html_proof_sha256:
         j_parts.append(f"proof_sha={tx.html_proof_sha256}")
     if rel_str and tx.is_canonical is False:
@@ -2045,6 +2047,7 @@ def _parse_meta_row(
         "utc_off": None,
         "bank_ts": None,
         "bank_tz": None,
+        "posting_date": None,
         "proof_sha": None,
         "appr_id": None,
     }
@@ -2145,6 +2148,13 @@ def _parse_meta_row(
             meta["bank_ts"] = p[8:].strip() or None
         elif p.startswith("bank_tz="):
             meta["bank_tz"] = p[8:].strip() or None
+        elif p.startswith("post_dt="):
+            raw_pd = p[8:].strip()
+            if raw_pd:
+                try:
+                    meta["posting_date"] = date.fromisoformat(raw_pd)
+                except ValueError:
+                    pass
         elif p.startswith("proof_sha="):
             meta["proof_sha"] = p[10:].strip() or None
         elif p.startswith("canonical="):
@@ -2620,6 +2630,7 @@ def parse_canonical_workbook(
                         primary_subcategory=primary_sub,
                         local_date=local_dt,
                         local_time=local_tm,
+                        posting_date=meta.get("posting_date"),
                         time_precision=time_precision,
                         local_time_range_start=tr_start,
                         local_time_range_end=tr_end,

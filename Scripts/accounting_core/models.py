@@ -143,6 +143,28 @@ class AccountRecord:
     relative_folder: str = ""
     notes: str = ""
 
+    def known_institutions(self) -> List[str]:
+        """Return current and prior institution names recorded across bank mergers."""
+        names: List[str] = []
+        if self.institution:
+            names.append(self.institution)
+        for m in re.finditer(r"\[FormerInst:\s*([^\]]+)\]", self.notes or ""):
+            for tok in m.group(1).split(","):
+                t = tok.strip()
+                if t and t not in names:
+                    names.append(t)
+        return names
+
+    def known_external_identifiers(self) -> List[str]:
+        """Return external account numbers/IBANs/aliases recorded in registry notes."""
+        ids: List[str] = []
+        for m in re.finditer(r"\[Aliases:\s*([^\]]+)\]", self.notes or ""):
+            for tok in m.group(1).split(","):
+                t = tok.strip()
+                if t and t not in ids:
+                    ids.append(t)
+        return ids
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "account_id": self.account_id,
@@ -659,6 +681,7 @@ class TransactionRecord:
     local_date_range_start: Optional[date] = None
     local_date_range_end: Optional[date] = None
     local_date_uncertain: bool = False
+    posting_date: Optional[date] = None  # Bank settlement/posting date when distinct from purchase local_date
     local_timezone: Optional[str] = None
     utc_offset: Optional[str] = None
     bank_timestamp: Optional[str] = None
@@ -695,6 +718,7 @@ class TransactionRecord:
     obligations: List[ObligationRecord] = field(default_factory=list)
     # Evidence & verification metadata
     evidence: List[EvidenceItem] = field(default_factory=list)
+    evidence_revisions: List[Dict[str, Any]] = field(default_factory=list)
     html_proof_relative_path: Optional[str] = None
     html_proof_sha256: Optional[str] = None
     canonical_evidence_account_id: Optional[str] = None

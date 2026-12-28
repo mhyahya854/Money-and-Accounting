@@ -177,7 +177,11 @@ def _strong_match_reason(group: EvidenceGroup, cand: RawEvidenceCandidate) -> Op
             return f"reserved_tx_id:{group.reserved_tx_id}"
         return None  # Distinct reserved IDs must NEVER merge!
 
-    # Never merge two primary receipts automatically unless they explicitly share a receipt/bank ref
+    # NEVER auto-merge duplicate primary Receipt/Invoice files (even if bank_ref or receipt_no match)
+    # so an edited PDF with a new hash is flagged for explicit owner review instead of silently merged!
+    if _has_primary_receipt_collision(group, cand):
+        return None
+
     for existing in group.candidates:
         # 2. Exact Receipt Number match (must match currency & amount if known)
         if existing.receipt_number and cand.receipt_number:
@@ -190,10 +194,7 @@ def _strong_match_reason(group: EvidenceGroup, cand: RawEvidenceCandidate) -> Op
                 if not _currencies_conflict(existing.effective_currency, cand.effective_currency):
                     return f"bank_reference:{cand.bank_reference}"
 
-    # Below here, NEVER auto-merge duplicate primary evidence types (e.g. 2 Receipts or 2 BankScreenshots)
-    if _has_primary_receipt_collision(group, cand):
-        return None
-    if cand.evidence_type in ("BankScreenshot", "SMS", "PaymentConfirmation"):
+    if cand.evidence_type in ("BankScreenshot", "SMS", "PaymentConfirmation", "PushNotification"):
         if any(existing.evidence_type == cand.evidence_type for existing in group.candidates):
             return None
 
@@ -230,19 +231,28 @@ def _is_ambiguous_candidate(g1: EvidenceGroup, g2: EvidenceGroup) -> Optional[st
         return None
     for c1 in g1.candidates:
         for c2 in g2.candidates:
+            # Flag edited/revised primary receipts sharing a bank_reference or receipt_number with distinct hashes
+            if (
+                c1.evidence_type in ("Receipt", "Invoice")
+                and c2.evidence_type == c1.evidence_type
+                and c1.sha256 != c2.sha256
+            ):
+                if c1.bank_reference and c2.bank_reference and c1.bank_reference.lower() == c2.bank_reference.lower():
+                    return (
+                        f"Edited/alternate {c1.evidence_type} version review: distinct file hashes share "
+                        f"bank reference '{c1.bank_reference}' — confirm which version to keep or archive."
+                    )
+                if c1.receipt_number and c2.receipt_number and c1.receipt_number.lower() == c2.receipt_number.lower():
+                    return (
+                        f"Edited/alternate {c1.evidence_type} version review: distinct file hashes share "
+                        f"receipt number '{c1.receipt_number}' — confirm which version to keep or archive."
+                    )
+
             if c1.effective_date is None or c2.effective_date is None:
-                continue
-            if c1.effective_date != c2.effective_date:
                 continue
             if _currencies_conflict(c1.effective_currency, c2.effective_currency):
                 continue
-            if c1.effective_time is not None and c2.effective_time is not None:
-                dt1 = datetime.combine(c1.effective_date, c1.effective_time)
-                dt2 = datetime.combine(c2.effective_date, c2.effective_time)
-                delta = abs((dt1 - dt2).total_seconds())
-            else:
-                delta = None
-
+            day_gap = abs((c1.effective_date - c2.effective_date).days)
             same_amt = (
                 c1.effective_amount is not None
                 and c2.effective_amount is not None
@@ -250,21 +260,37 @@ def _is_ambiguous_candidate(g1: EvidenceGroup, g2: EvidenceGroup) -> Optional[st
             )
             complementary = c1.evidence_type != c2.evidence_type
 
-            if same_amt and delta is not None and delta <= 600:
-                if complementary:
+            if day_gap == 0:
+                if c1.effective_time is not None and c2.effective_time is not None:
+                    dt1 = datetime.combine(c1.effective_date, c1.effective_time)
+                    dt2 = datetime.combine(c2.effective_date, c2.effective_time)
+                    delta = abs((dt1 - dt2).total_seconds())
+                else:
+                    delta = None
+
+                if same_amt and delta is not None and delta <= 600:
+                    if complementary:
+                        return (
+                            f"Complementary evidence ({c1.evidence_type} & {c2.evidence_type}) with "
+                            f"matching amount ({c1.effective_amount}) within {int(delta)}s — confirm if same transaction."
+                        )
                     return (
-                        f"Complementary evidence ({c1.evidence_type} & {c2.evidence_type}) with "
-                        f"matching amount ({c1.effective_amount}) within {int(delta)}s — confirm if same transaction."
+                        f"Two separate {c1.evidence_type} files with identical amount ({c1.effective_amount}) "
+                        f"within {int(delta)}s — kept separate by default to prevent false merge."
                     )
-                return (
-                    f"Two separate {c1.evidence_type} files with identical amount ({c1.effective_amount}) "
-                    f"within {int(delta)}s — kept separate by default to prevent false merge."
-                )
-            if same_amt and complementary and delta is None:
-                return (
-                    f"Complementary evidence ({c1.evidence_type} & {c2.evidence_type}) on same date "
-                    f"with matching amount ({c1.effective_amount}) — confirm if same transaction."
-                )
+                if same_amt and complementary and delta is None:
+                    return (
+                        f"Complementary evidence ({c1.evidence_type} & {c2.evidence_type}) on same date "
+                        f"with matching amount ({c1.effective_amount}) — confirm if same transaction."
+                    )
+            elif 1 <= day_gap <= 7 and same_amt and complementary and not _merchants_conflict(c1.effective_merchant, c2.effective_merchant):
+                types_pair = {c1.evidence_type, c2.evidence_type}
+                if types_pair & {"Receipt", "Invoice"} and types_pair & {"BankScreenshot", "SMS", "PaymentConfirmation", "PushNotification"}:
+                    return (
+                        f"Possible posting-date lag ({day_gap}d) between {c1.evidence_type} ({c1.effective_date}) "
+                        f"and {c2.evidence_type} ({c2.effective_date}) for matching amount ({c1.effective_amount}) — "
+                        "confirm if same purchase with delayed bank posting date."
+                    )
     return None
 
 
