@@ -74,8 +74,8 @@ Every individual bank subaccount, e-wallet, multi-currency balance, and physical
   - Single unit / distinct items under Transaction `01`: `01.01`, `01.02`, `01.03`.
   - Multiple identical units of the same product: third level only when quantity > 1 (`01.02.01`, `01.02.02`).
   - The main transaction ID (`01`) appears on the **bold total row at the bottom** of the transaction table.
-- **Internal transfers** between owned accounts share the **same main Transaction ID** across both affected accounts.
-- **Repayments, reimbursements, refunds, and separate cash movements** occurring at different times receive **separate Transaction IDs**.
+- **Internal transfers & explicit multi-leg events** between owned accounts share the **same main Transaction ID** across all participating accounts (with explicit symmetric multi-leg metadata `event_leg_count`, `event_leg_role`, and `event_account_ids` for N-leg events such as multi-currency wallet reloads with separately evidenced `Financial Charges` fees; unrelated records sharing an ID remain strictly rejected).
+- **Repayments, reimbursements, refunds, money-in-transit arrivals, and separate cash movements** occurring at different times receive **separate Transaction IDs**.
 
 ---
 
@@ -117,8 +117,8 @@ Example:
 
 - **Country** = the country where the owner was **physically located** when the transaction occurred (not the bank's registration country).
 - Preserve all available fields in JSON: original bank timestamp, bank timezone, local transaction timestamp, local timezone, UTC offset, actual country, verified GPS coordinates, and verified location name.
-- **Excel display**: Actual local date (`DD/MM/YYYY`), actual local 12-hour time with `AM`/`PM` (`h:mm AM/PM`), and prominent Country text.
-- **Zero Unsafe Defaults**: Unknown dates (never `today`), unknown times (never `12:00:00`), unknown taxes (never `0.00` — explicitly distinguished among *verified amount*, *confirmed 0.00 / exempt*, *not applicable*, and *unknown*), uninitialized opening balances (never `0.00`), unknown physical countries, unknown exchange rates, and unknown income cycles are **never** silently fabricated.
+- **Excel display**: Actual local date (`DD/MM/YYYY`), actual local 12-hour time with `AM`/`PM` (`h:mm AM/PM`) when exact (blank cell for `date_only`, plain text range such as `2:00 PM - 4:30 PM` for `time_range`; filenames use `HHMMSS`, `HHMMSS-HHMMSS`, or `TIMEUNKNOWN`), and prominent Country text.
+- **Zero Unsafe Defaults & Cutoff Review**: Unknown dates (never `today`), unknown times (never `00:00:00`, `12:00:00`, or `23:59:59` as observed timestamps — internal ordering rules never appear as observed times), unknown taxes (never `0.00` — explicitly distinguished among *verified amount*, *confirmed 0.00 / exempt*, *not applicable*, and *unknown*), uninitialized opening balances (never `0.00`), unknown physical countries, unknown exchange rates, and unknown income cycles are **never** silently fabricated. If date or timezone uncertainty spans the ledger's `Canonical Accounting Start Date`, posting and raw reservation hold the item for review until its local accounting date is established.
 - Journal travel data (`../Travel/Location-Timeline.json`, read-only if present) may assist country/timezone verification, but verified transaction-specific evidence always overrides travel-history inference. Local timestamps are **never** treated as UTC unless explicitly verified as UTC; UTC conversion requires a verified timezone or UTC offset, and multi-country travel transition dates without a verified offset are flagged as ambiguous for owner confirmation.
 - Online purchases must never assume the merchant's physical location.
 - Authorization time, settlement time, and screenshot creation time must never be conflated. Unknown fields remain blank/`null` until verified.
@@ -232,10 +232,11 @@ Every item and the bottom transaction total occupies **three actual Excel rows**
 - **Unlimited partial repayments**: Tracked via structured settlement records and dynamically appended settlement ledger lines without pre-reserving blank rows.
 - **Loans**: Lent/borrowed principal and principal repayments are neither income nor expenditure.
 - **Gifts**: Monetary gifts adjust balance; non-monetary/physical gifts use grey non-monetary tables with zero balance change.
-- **Refundable Deposits**: Tracked as recoverable receivables (when paid) or repayable liabilities (when received). Returned deposits settle the obligation; forfeited deposits record the realized loss.
+- **Refundable Deposits**: Tracked as recoverable receivables (when paid, including when bundled inside a single bank debit alongside an expense such as rent so only the expense enters spending while the deposit tracks separately as `deposit_recoverable`) or repayable liabilities (when received). Returned deposits settle the obligation; forfeited deposits record the realized loss.
 - **Shared Subscriptions**: Each billing cycle is tracked independently with advance/post-payment friend contributions and partial settlement support.
-- **Refunds**: Linked to the original purchase/item and reduce net expenditure rather than creating ordinary income.
-- **Internal Transfers, ATM Withdrawals, Cash Deposits & Currency Conversions**: Neither income nor expenditure; conversion/bank fees are separately classified under `Financial Charges`.
+- **Pending vs Posted Refunds & Declined Payments**: An expected refund (`refund_pending`, non-monetary) makes zero change to available cash or posted spending until a verified `refund_full`/`refund_partial` is posted once, settling the pending obligation and linking to the original purchase/item(s) so unrefunded items and separate coupons remain spent. Declined or failed payment attempts are rejected with zero posted movement and zero canonical ID consumption.
+- **Money in Transit via Mixed-Use Accounts & Attribution**: Funds routed through an external/mixed-use intermediary account record only the owner's verified amount in transit (`money_in_transit_sent` / `money_in_transit_received` as linked events) and exclude the intermediary's unowned balance from owner balances and spendable cash. Displayed bank recipient names alone are insufficient economic attribution; settlements routed through an intermediary require explicit confirmed attribution.
+- **Internal Transfers, Multi-Leg Events, ATM Withdrawals, Cash Deposits & Currency Conversions**: Principal is neither income nor expenditure; separately evidenced conversion/bank fees are classified under `Financial Charges`.
 
 ---
 
