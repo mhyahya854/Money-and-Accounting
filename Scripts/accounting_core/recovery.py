@@ -1914,6 +1914,12 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
     if not stmt_res["ok"]:
         all_ok = False
 
+    from .pending_events import verify_pending_authorizations
+
+    pending_res = verify_pending_authorizations(paths, registry)
+    if not pending_res["ok"]:
+        all_ok = False
+
     return {
         "ok": all_ok,
         "transactions_verified": len(results),
@@ -1926,6 +1932,7 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
         "global_duplicate_id_conflicts": dup_conflicts,
         "results": results,
         "bank_statements_verification": stmt_res,
+        "pending_authorizations_verification": pending_res,
     }
 
 
@@ -2113,7 +2120,7 @@ def _recover_transaction_checkpoint(
     halted = False
 
     in_flight_ob_ids_by_tx: Dict[str, set[str]] = {}
-    late_rewrite_acc_id: Optional[str] = None
+    late_rewrite_acc_ids: set[str] = set()
     if stage in (
         "PRIMARY_COMMITTED",
         "COUNTERPARTY_COMMITTED",
@@ -2129,7 +2136,10 @@ def _recover_transaction_checkpoint(
                 )
         raw_lra = (cp.get("meta") or {}).get("late_reconciliation_rewrites_account_id")
         if raw_lra:
-            late_rewrite_acc_id = str(raw_lra)
+            late_rewrite_acc_ids.add(str(raw_lra))
+        for raw_a in (cp.get("meta") or {}).get("late_reconciliation_rewrites_account_ids") or []:
+            if raw_a:
+                late_rewrite_acc_ids.add(str(raw_a))
 
     deferred_late_rewrite_prior_tids: List[str] = []
     if interrupted_num is not None:
@@ -2152,7 +2162,7 @@ def _recover_transaction_checkpoint(
             if res["ok"]:
                 verified_anchor = prev_tid
                 break
-            if late_rewrite_acc_id and late_rewrite_acc_id in (res.get("accounts") or []):
+            if late_rewrite_acc_ids and any(aid in late_rewrite_acc_ids for aid in (res.get("accounts") or [])):
                 deferred_late_rewrite_prior_tids.append(prev_tid)
                 continue
             corrupted_prior.append(prev_tid)

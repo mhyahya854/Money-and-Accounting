@@ -165,8 +165,12 @@ def validate_transfer_pair(
                 f"(both are {out_ccy}). Use 'internal_transfer' for same-currency transfers."
             )
         rate = out_leg.exchange_rate if out_leg.exchange_rate is not None else in_leg.exchange_rate
+        unknown_fee_split = (
+            (out_leg.fee_breakdown_status or "").strip().lower() == "unknown"
+            or (in_leg.fee_breakdown_status or "").strip().lower() == "unknown"
+        )
         if rate is None or not rate.is_finite() or rate <= ZERO:
-            if require_exchange_rate or (rate is not None and not rate.is_finite()):
+            if not unknown_fee_split and (require_exchange_rate or (rate is not None and not rate.is_finite())):
                 errors.append(
                     "Currency exchange requires a verified finite positive exchange_rate "
                     f"(destination {in_ccy} per 1 unit of source {out_ccy})."
@@ -178,22 +182,30 @@ def validate_transfer_pair(
                         f"Exchange rate mismatch between transfer legs "
                         f"({out_leg.exchange_rate} vs {in_leg.exchange_rate})."
                     )
-            expected_in = quantize_money(out_amt * rate)
-            # Allow modest rounding tolerance for 4-6 decimal quoted bank FX rates
-            tolerance = max(Decimal("0.05"), quantize_money(in_amt * Decimal("0.002")))
-            if abs(in_amt - expected_in) > tolerance:
-                errors.append(
-                    f"Exchange rate inconsistency: {out_amt:.2f} {out_ccy} * {rate} = "
-                    f"{expected_in:.2f} {in_ccy}, which differs from credited amount "
-                    f"{in_amt:.2f} {in_ccy} by more than allowed rounding tolerance ({tolerance:.2f})."
-                )
+            if not unknown_fee_split:
+                expected_in = quantize_money(out_amt * rate)
+                # Allow modest rounding tolerance for 4-6 decimal quoted bank FX rates
+                tolerance = max(Decimal("0.05"), quantize_money(in_amt * Decimal("0.002")))
+                if abs(in_amt - expected_in) > tolerance:
+                    errors.append(
+                        f"Exchange rate inconsistency: {out_amt:.2f} {out_ccy} * {rate} = "
+                        f"{expected_in:.2f} {in_ccy}, which differs from credited amount "
+                        f"{in_amt:.2f} {in_ccy} by more than allowed rounding tolerance ({tolerance:.2f})."
+                    )
 
-    # 6. Date, year & cycle consistency
+    # 6. Date, year & cycle consistency (allow adjacent-day midnight sweep when explicitly flagged: Scenario 036)
     if out_leg.local_date != in_leg.local_date:
-        errors.append(
-            f"Transfer legs must share the same local transaction date "
-            f"({out_leg.local_date} vs {in_leg.local_date})."
+        is_valid_sweep = (
+            bool(out_leg.cross_date_sweep or in_leg.cross_date_sweep)
+            and abs((out_leg.local_date - in_leg.local_date).days) == 1
+            and out_leg.local_date.year == in_leg.local_date.year
+            and out_leg.income_cycle == in_leg.income_cycle
         )
+        if not is_valid_sweep:
+            errors.append(
+                f"Transfer legs must share the same local transaction date "
+                f"({out_leg.local_date} vs {in_leg.local_date})."
+            )
     if out_leg.income_cycle != in_leg.income_cycle:
         errors.append(
             f"Transfer legs must belong to the same income cycle "
@@ -274,6 +286,8 @@ def validate_multi_leg_event(
     sources: List[TransactionRecord] = []
     dests: List[TransactionRecord] = []
     fee_legs: List[TransactionRecord] = []
+    payment_legs: List[TransactionRecord] = []
+    refund_legs: List[TransactionRecord] = []
 
     expected_acc_set = sorted(str(l.account_id or "").strip().upper() for l in legs)
 
@@ -284,9 +298,16 @@ def validate_multi_leg_event(
                 f"{label}: Transaction ID '{leg.transaction_id}' does not match '{ref.transaction_id}'."
             )
         if leg.local_date != ref.local_date:
-            errors.append(
-                f"{label}: local_date ({leg.local_date}) does not match primary date ({ref.local_date})."
+            is_valid_sweep = (
+                bool(leg.cross_date_sweep or ref.cross_date_sweep)
+                and abs((leg.local_date - ref.local_date).days) == 1
+                and leg.local_date.year == ref.local_date.year
+                and leg.income_cycle == ref.income_cycle
             )
+            if not is_valid_sweep:
+                errors.append(
+                    f"{label}: local_date ({leg.local_date}) does not match primary date ({ref.local_date})."
+                )
         if leg.income_cycle != ref.income_cycle:
             errors.append(
                 f"{label}: income_cycle ('{leg.income_cycle}') does not match ('{ref.income_cycle}')."
@@ -384,6 +405,44 @@ def validate_multi_leg_event(
                     f"balance_before ({leg.balance_before:.2f}) - {amt:.2f} ({exp_after:.2f})."
                 )
             fee_legs.append(leg)
+        elif role == "payment":
+            if leg.flow_direction != "outgoing":
+                errors.append(f"{label}: split-tender payment leg must have flow_direction='outgoing', got '{leg.flow_direction}'.")
+            exp_after = quantize_money(leg.balance_before - amt)
+            if quantize_money(leg.balance_after) != exp_after:
+                errors.append(
+                    f"{label}: balance_after ({leg.balance_after:.2f}) != "
+                    f"balance_before ({leg.balance_before:.2f}) - {amt:.2f} ({exp_after:.2f})."
+                )
+            payment_legs.append(leg)
+        elif role == "refund":
+            if leg.transaction_type not in ("refund_full", "refund_partial"):
+                errors.append(
+                    f"{label}: split-tender refund leg must use 'refund_full' or 'refund_partial', got '{leg.transaction_type}'."
+                )
+            if leg.flow_direction != "incoming":
+                errors.append(f"{label}: split-tender refund leg must have flow_direction='incoming', got '{leg.flow_direction}'.")
+            exp_after = quantize_money(leg.balance_before + amt)
+            if quantize_money(leg.balance_after) != exp_after:
+                errors.append(
+                    f"{label}: balance_after ({leg.balance_after:.2f}) != "
+                    f"balance_before ({leg.balance_before:.2f}) + {amt:.2f} ({exp_after:.2f})."
+                )
+            refund_legs.append(leg)
+
+    # Split-tender purchase (role="payment") or split-tender refund (role="refund") (Scenario 026)
+    if payment_legs:
+        if sources or dests or refund_legs:
+            errors.append(f"Multi-leg event '{ref.transaction_id}' cannot mix 'payment' legs with transfer/refund legs.")
+        if len(payment_legs) < 2:
+            errors.append(f"Split-tender purchase '{ref.transaction_id}' requires at least 2 payment legs.")
+        return errors
+    if refund_legs:
+        if sources or dests or payment_legs or fee_legs:
+            errors.append(f"Multi-leg event '{ref.transaction_id}' cannot mix 'refund' legs with transfer/payment legs.")
+        if len(refund_legs) < 2:
+            errors.append(f"Split-tender refund '{ref.transaction_id}' requires at least 2 refund legs.")
+        return errors
 
     if not sources:
         errors.append(f"Multi-leg event '{ref.transaction_id}' requires at least one 'source' (outgoing) leg.")
@@ -393,12 +452,78 @@ def validate_multi_leg_event(
         return errors
 
     dest_ccys = {d.currency.upper() for d in dests}
-    if len(dest_ccys) != 1:
-        errors.append(
-            f"Multi-leg event '{ref.transaction_id}' destination legs must share one destination currency "
-            f"(got {sorted(dest_ccys)})."
-        )
+    # Scenario 035: One FX instruction delivering funds into 2+ destination currencies
+    if len(dest_ccys) > 1:
+        if len(sources) != 1:
+            errors.append(
+                f"Multi-leg event '{ref.transaction_id}' with multiple destination currencies ({sorted(dest_ccys)}) "
+                f"requires exactly 1 funding source leg (got {len(sources)})."
+            )
+            return errors
+        src = sources[0]
+        src_ccy = src.currency.upper()
+        src_amt = quantize_money(src.verified_total)
+        fee_sum = ZERO
+        transfer_sum = ZERO
+        for it in src.items:
+            cat = (it.category or "").strip()
+            fp = quantize_money(it.final_price)
+            if cat == "Financial Charges":
+                fee_sum = quantize_money(fee_sum + fp)
+            elif cat == "Transfers":
+                transfer_sum = quantize_money(transfer_sum + fp)
+            else:
+                errors.append(
+                    f"Source leg ({src.account_id}): item '{it.description}' uses unsupported category '{cat}'."
+                )
+        if quantize_money(transfer_sum + fee_sum) != src_amt:
+            errors.append(
+                f"Source leg ({src.account_id}): item totals ({transfer_sum + fee_sum:.2f} {src_ccy}) != verified_total ({src_amt:.2f} {src_ccy})."
+            )
+        alloc_src_total = ZERO
+        for d in dests:
+            d_ccy = d.currency.upper()
+            d_amt = quantize_money(d.verified_total)
+            if any((it.category or "").strip() != "Transfers" for it in d.items):
+                errors.append(f"Destination leg ({d.account_id}): all items must belong to category 'Transfers'.")
+            if d.counterparty_amount is None or quantize_money(d.counterparty_amount) <= ZERO:
+                errors.append(
+                    f"Destination leg ({d.account_id}): multi-currency FX destination requires explicit positive "
+                    f"source principal allocation in counterparty_amount ({src_ccy})."
+                )
+                continue
+            alloc_src = quantize_money(d.counterparty_amount)
+            alloc_src_total = quantize_money(alloc_src_total + alloc_src)
+            if d_ccy != src_ccy:
+                if d.transaction_type != "currency_exchange":
+                    errors.append(
+                        f"Destination leg ({d.account_id}): cross-currency delivery ({src_ccy} -> {d_ccy}) requires 'currency_exchange'."
+                    )
+                rate = d.exchange_rate
+                if rate is None or not rate.is_finite() or rate <= ZERO:
+                    if require_exchange_rate or (rate is not None and not rate.is_finite()):
+                        errors.append(
+                            f"Destination leg ({d.account_id}): requires finite positive exchange_rate ({d_ccy} per 1 {src_ccy})."
+                        )
+                elif (d.fee_breakdown_status or "").strip().lower() != "unknown":
+                    exp_d = quantize_money(alloc_src * rate)
+                    tol = max(Decimal("0.05"), quantize_money(d_amt * Decimal("0.002")))
+                    if abs(d_amt - exp_d) > tol:
+                        errors.append(
+                            f"Destination leg ({d.account_id}) FX inconsistency: {alloc_src:.2f} {src_ccy} * {rate} = "
+                            f"{exp_d:.2f} {d_ccy} vs credited {d_amt:.2f} {d_ccy}."
+                        )
+            elif alloc_src != d_amt:
+                errors.append(
+                    f"Destination leg ({d.account_id}): same-currency allocation ({alloc_src:.2f}) != credited ({d_amt:.2f})."
+                )
+        if not errors and alloc_src_total != transfer_sum:
+            errors.append(
+                f"CONSERVATION OF PRINCIPAL VIOLATION in multi-currency FX event '{ref.transaction_id}': "
+                f"allocated source principal ({alloc_src_total:.2f} {src_ccy}) != source transfer principal ({transfer_sum:.2f} {src_ccy})."
+            )
         return errors
+
     dest_ccy = next(iter(dest_ccys))
     dest_total = quantize_money(sum((quantize_money(d.verified_total) for d in dests), ZERO))
     for d in dests:
@@ -501,7 +626,71 @@ def validate_multi_leg_event(
 
 
 def _consolidate_multi_leg_for_master(legs: List[TransactionRecord]) -> TransactionRecord:
-    """Consolidate a validated multi-leg event into one canonical Master record anchored on the primary destination leg."""
+    """Consolidate a validated multi-leg event into one canonical Master record."""
+    payment_legs = sorted((l for l in legs if l.event_leg_role == "payment"), key=lambda x: x.account_id)
+    refund_legs = sorted((l for l in legs if l.event_leg_role == "refund"), key=lambda x: x.account_id)
+    if payment_legs or refund_legs:
+        active = payment_legs or refund_legs
+        anchor = active[0]
+        role_lbl = "Split Payment" if payment_legs else "Split Refund"
+        sign = "-" if payment_legs else "+"
+        parts = [f"{l.account_display_name} ({sign}{quantize_money(l.verified_total):.2f} {l.currency})" for l in active]
+        other_notes = [
+            f"{l.account_display_name}: {sign}{quantize_money(l.verified_total):.2f} {l.currency} "
+            f"(Bal: {quantize_money(l.balance_after):.2f} {l.currency})"
+            for l in active[1:]
+        ]
+        detail_note = " | ".join(other_notes)
+        items: List[TransactionItem] = []
+        for idx, it in enumerate(anchor.items):
+            cloned = TransactionItem.from_dict(it.to_dict())
+            if idx == 0 and detail_note:
+                cloned.note = f"{cloned.note} | {detail_note}".strip(" |") if cloned.note else detail_note
+            items.append(cloned)
+        all_related = sorted({rid for l in active for rid in l.related_transaction_ids})
+        all_obs = [ob for l in active for ob in l.obligations]
+        proof_leg = next((l for l in active if l.html_proof_relative_path), anchor)
+        return TransactionRecord(
+            transaction_id=anchor.transaction_id,
+            account_id=anchor.account_id,
+            account_display_name=" + ".join(l.account_display_name for l in active),
+            currency=anchor.currency,
+            transaction_type=anchor.transaction_type,
+            title=anchor.title,
+            summary_description=f"{role_lbl}: {' + '.join(parts)}",
+            primary_category=anchor.primary_category,
+            primary_subcategory=anchor.primary_subcategory,
+            local_date=anchor.local_date,
+            local_time=anchor.local_time,
+            time_precision=anchor.time_precision,
+            local_time_range_start=anchor.local_time_range_start,
+            local_time_range_end=anchor.local_time_range_end,
+            country=anchor.country,
+            income_cycle=anchor.income_cycle,
+            items=items,
+            verified_total=anchor.verified_total,
+            balance_before=anchor.balance_before,
+            balance_after=anchor.balance_after,
+            local_timezone=anchor.local_timezone,
+            utc_offset=anchor.utc_offset,
+            bank_timestamp=anchor.bank_timestamp,
+            bank_timezone=anchor.bank_timezone,
+            merchant=anchor.merchant,
+            receipt_number=anchor.receipt_number,
+            bank_reference=anchor.bank_reference,
+            flow_direction=anchor.flow_direction,
+            event_leg_count=len(active),
+            event_leg_role=anchor.event_leg_role,
+            event_account_ids=sorted(l.account_id for l in active),
+            related_transaction_ids=all_related,
+            obligations=all_obs,
+            evidence=proof_leg.evidence,
+            html_proof_relative_path=proof_leg.html_proof_relative_path,
+            html_proof_sha256=proof_leg.html_proof_sha256,
+            canonical_evidence_account_id=proof_leg.canonical_evidence_account_id or proof_leg.account_id,
+            is_canonical=anchor.is_canonical,
+        )
+
     sources = sorted((l for l in legs if l.event_leg_role == "source"), key=lambda x: x.account_id)
     dests = sorted((l for l in legs if l.event_leg_role == "destination"), key=lambda x: x.account_id)
     fee_legs = sorted((l for l in legs if l.event_leg_role == "fee"), key=lambda x: x.account_id)

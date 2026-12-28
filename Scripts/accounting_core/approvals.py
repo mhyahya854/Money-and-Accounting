@@ -171,6 +171,7 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         "bank_timestamp": tx.bank_timestamp,
         "bank_timezone": tx.bank_timezone,
         **({"posting_date": tx.posting_date.isoformat()} if tx.posting_date is not None else {}),
+        **({"dst_ambiguity_status": tx.dst_ambiguity_status} if tx.dst_ambiguity_status else {}),
         "gps_coordinates": tx.gps_coordinates,
         "location_name": tx.location_name,
         "merchant": tx.merchant,
@@ -178,9 +179,23 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         "bank_reference": tx.bank_reference,
         **({"bank_recipient_name": tx.bank_recipient_name} if tx.bank_recipient_name else {}),
         **({"attribution_confirmed": True} if tx.attribution_confirmed else {}),
+        **({"pending_hold_id": tx.pending_hold_id} if tx.pending_hold_id else {}),
+        **({"late_capture_flag": True} if tx.late_capture_flag else {}),
+        **({"instruction_reference": tx.instruction_reference} if tx.instruction_reference else {}),
+        **({"cross_date_sweep": True} if tx.cross_date_sweep else {}),
         "purchase_currency": tx.purchase_currency.upper() if tx.purchase_currency else None,
         "purchase_amount": money_str(tx.purchase_amount) if tx.purchase_amount is not None else None,
         "exchange_rate": str(tx.exchange_rate) if tx.exchange_rate is not None else None,
+        **({"quoted_exchange_rate": str(tx.quoted_exchange_rate)} if tx.quoted_exchange_rate is not None else {}),
+        **({"fee_breakdown_status": tx.fee_breakdown_status} if tx.fee_breakdown_status else {}),
+        **(
+            {
+                "fx_difference_amount": money_str(tx.fx_difference_amount),
+                "fx_difference_currency": tx.fx_difference_currency or tx.currency,
+            }
+            if tx.fx_difference_amount is not None
+            else {}
+        ),
         "receipt_subtotal": money_str(tx.receipt_subtotal) if tx.receipt_subtotal is not None else None,
         "receipt_tax_total": money_str(tx.receipt_tax_total) if tx.receipt_tax_total is not None else None,
         "receipt_final_total": money_str(tx.receipt_final_total) if tx.receipt_final_total is not None else None,
@@ -188,6 +203,10 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         "receipt_service_charge": money_str(tx.receipt_service_charge),
         "receipt_rounding_adjustment": money_str(tx.receipt_rounding_adjustment),
         "bank_deduction": money_str(tx.bank_deduction) if tx.bank_deduction is not None else None,
+        **({"tip_amount": money_str(tx.tip_amount)} if tx.tip_amount is not None else {}),
+        **({"excess_refund_reason": tx.excess_refund_reason} if tx.excess_refund_reason else {}),
+        **({"excess_refund_classification": tx.excess_refund_classification} if tx.excess_refund_classification else {}),
+        **({"refund_allocations": list(tx.refund_allocations)} if tx.refund_allocations else {}),
         "verified_total": money_str(tx.verified_total),
         "balance_before": money_str(tx.balance_before),
         "balance_after": money_str(tx.balance_after),
@@ -247,16 +266,21 @@ def build_canonical_approval_document(
 
     norm_settlements: List[Dict[str, Any]] = []
     for st in settlement_targets or []:
-        norm_settlements.append(
-            {
-                "original_tx_id": normalize_tx_id(str(st["original_tx_id"])),
-                "obligation_id": str(st["obligation_id"]),
-                "amount": money_str(st["amount"]),
-                "is_forfeiture": bool(st.get("is_forfeiture", False)),
-                "is_write_off": bool(st.get("is_write_off", False)),
-                "note": str(st.get("note") or ""),
-            }
-        )
+        rec: Dict[str, Any] = {
+            "original_tx_id": normalize_tx_id(str(st["original_tx_id"])),
+            "obligation_id": str(st["obligation_id"]),
+            "amount": money_str(st["amount"]),
+            "is_forfeiture": bool(st.get("is_forfeiture", False)),
+            "is_write_off": bool(st.get("is_write_off", False)),
+            "note": str(st.get("note") or ""),
+        }
+        if st.get("is_reversal"):
+            rec["is_reversal"] = True
+        if st.get("is_denial"):
+            rec["is_denial"] = True
+        if st.get("allow_cross_currency"):
+            rec["allow_cross_currency"] = True
+        norm_settlements.append(rec)
     norm_settlements.sort(
         key=lambda s: (
             s["original_tx_id"],
@@ -264,6 +288,9 @@ def build_canonical_approval_document(
             s["amount"] or "",
             s["is_forfeiture"],
             s["is_write_off"],
+            bool(s.get("is_reversal", False)),
+            bool(s.get("is_denial", False)),
+            bool(s.get("allow_cross_currency", False)),
             s["note"],
         )
     )

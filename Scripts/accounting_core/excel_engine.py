@@ -93,6 +93,8 @@ _OB_DUE_DATE_RE = re.compile(r"\s*\[Due:\s*(\d{4}-\d{2}-\d{2})\]\s*$")
 _OB_DUE_LOG_RE = re.compile(r"\s*\[DueLog:\s*([^\]]+)\]\s*$")
 _OB_ADJ_FORF_TAG = "[FORFEITED]"
 _OB_ADJ_WOFF_TAG = "[WRITTEN OFF]"
+_OB_ADJ_REV_TAG = "[REVERSAL]"
+_OB_ADJ_DENY_TAG = "[DENIAL]"
 
 
 # Neutral fixed technical OOXML/ZIP timestamp epoch for deterministic workbook serialization.
@@ -827,10 +829,14 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
                     f"Foreign purchase_amount ({tx.purchase_amount}) != receipt_final_total ({exp_rec_final})."
                 )
         else:
-            if expected_total != exp_rec_final:
+            tip_add = quantize_money(tx.tip_amount) if tx.tip_amount is not None and tx.tip_amount > ZERO else ZERO
+            exp_rec_with_tip = quantize_money(exp_rec_final + tip_add)
+            if expected_total != exp_rec_with_tip:
                 report.add_error(
                     f"Calculated final total ({expected_total} {tx.currency}) != "
-                    f"independent receipt final total ({exp_rec_final} {tx.currency})."
+                    f"independent receipt final total ({exp_rec_final} {tx.currency})"
+                    + (f" + confirmed tip ({tip_add} {tx.currency})" if tip_add > ZERO else "")
+                    + "."
                 )
 
     # 5. Independent bank deduction comparison
@@ -842,11 +848,32 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
                 f"verified account movement ({verified_total} {tx.currency})."
             )
         if not is_fx and tx.receipt_final_total is not None:
-            if bank_dec != quantize_money(tx.receipt_final_total):
+            tip_add = quantize_money(tx.tip_amount) if tx.tip_amount is not None and tx.tip_amount > ZERO else ZERO
+            exp_bank_from_rec = quantize_money(quantize_money(tx.receipt_final_total) + tip_add)
+            if bank_dec != exp_bank_from_rec:
                 report.add_error(
                     f"Independent bank deduction ({bank_dec} {tx.currency}) != "
-                    f"independent receipt final total ({quantize_money(tx.receipt_final_total)} {tx.currency})."
+                    f"independent receipt final total ({quantize_money(tx.receipt_final_total)} {tx.currency})"
+                    + (f" + confirmed tip ({tip_add} {tx.currency})" if tip_add > ZERO else "")
+                    + "."
                 )
+
+    # 5b. Multi-purchase combined refund allocations reconciliation (Scenario 030)
+    if tx.refund_allocations:
+        alloc_sum = ZERO
+        for a_idx, alloc in enumerate(tx.refund_allocations, start=1):
+            a_tid = str((alloc or {}).get("tx_id") or "").strip()
+            a_amt = quantize_money((alloc or {}).get("amount") or ZERO)
+            if not a_tid:
+                report.add_error(f"Refund allocation #{a_idx} is missing target tx_id.")
+            if a_amt <= ZERO:
+                report.add_error(f"Refund allocation #{a_idx} ({a_tid}) amount must be positive, got {a_amt}.")
+            alloc_sum = quantize_money(alloc_sum + a_amt)
+        if alloc_sum != verified_total:
+            report.add_error(
+                f"Sum of refund_allocations ({alloc_sum} {tx.currency}) != "
+                f"verified refund total ({verified_total} {tx.currency})."
+            )
 
     # 6. Running balance vs Balance After Transaction
     if tx.flow_direction == "outgoing":
@@ -1322,9 +1349,9 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
     set_text_cell(ws, mr, 9, " | ".join(i_parts))
 
     j_parts: List[str] = []
-    if tx.counterparty_account_id:
+    if tx.counterparty_account_id or tx.counterparty_amount is not None:
         cp_amt_s = f"{quantize_money(tx.counterparty_amount):.2f}" if tx.counterparty_amount is not None else ""
-        j_parts.append(f"cp={tx.counterparty_account_id}|{tx.counterparty_account_display or ''}|{cp_amt_s}|{tx.counterparty_currency or ''}")
+        j_parts.append(f"cp={tx.counterparty_account_id or ''}|{tx.counterparty_account_display or ''}|{cp_amt_s}|{tx.counterparty_currency or ''}")
     if tx.exchange_rate is not None and not (tx.purchase_currency and tx.purchase_amount is not None):
         j_parts.append(f"rate={tx.exchange_rate}")
     if tx.event_leg_count is not None:
@@ -1355,6 +1382,35 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
         j_parts.append(f"bank_tz={tx.bank_timezone}")
     if tx.posting_date is not None:
         j_parts.append(f"post_dt={tx.posting_date.isoformat()}")
+    if tx.tip_amount is not None and tx.tip_amount > ZERO:
+        j_parts.append(f"tip={quantize_money(tx.tip_amount):.2f}")
+    if tx.pending_hold_id:
+        j_parts.append(f"hold={tx.pending_hold_id}")
+    if tx.late_capture_flag:
+        j_parts.append("late_cap=1")
+    if tx.quoted_exchange_rate is not None:
+        j_parts.append(f"qfx={tx.quoted_exchange_rate}")
+    if tx.fee_breakdown_status:
+        j_parts.append(f"fee_brk={tx.fee_breakdown_status}")
+    if tx.fx_difference_amount is not None:
+        fx_c = (tx.fx_difference_currency or tx.currency).upper()
+        j_parts.append(f"fxdiff={quantize_money(tx.fx_difference_amount):.2f} {fx_c}")
+    if tx.excess_refund_classification:
+        j_parts.append(f"exref_cls={tx.excess_refund_classification}")
+    if tx.refund_allocations:
+        alloc_toks = ",".join(
+            f"{normalize_tx_id(str(a['tx_id']))}:{quantize_money(a['amount']):.2f}"
+            for a in tx.refund_allocations
+            if a.get("tx_id") is not None
+        )
+        if alloc_toks:
+            j_parts.append(f"ref_alloc={alloc_toks}")
+    if tx.instruction_reference:
+        j_parts.append(f"instr={tx.instruction_reference}")
+    if tx.cross_date_sweep:
+        j_parts.append("xsweep=1")
+    if tx.dst_ambiguity_status:
+        j_parts.append(f"dst={tx.dst_ambiguity_status}")
     if tx.html_proof_sha256:
         j_parts.append(f"proof_sha={tx.html_proof_sha256}")
     if rel_str and tx.is_canonical is False:
@@ -1529,9 +1585,10 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     settled_c = ws.cell(r, 9)
     all_events: List[SettlementPaymentRecord] = [*ob.settlements, *ob.adjustments]
     n_sub = len(all_events)
-    # Subtract ALL adjustment sub-rows being written (regardless of date validity) so an undated
-    # adjustment sub-row is never double-counted in both =SUM(...) and the legacy addend.
-    sub_adj_total = quantize_money(sum((quantize_money(a.amount) for a in ob.adjustments), ZERO))
+    # Subtract forfeiture/write-off sub-rows being written (reversals reduce settlements, denials are 0)
+    sub_adj_total = quantize_money(
+        sum((quantize_money(a.amount) for a in ob.adjustments if a.event_type in ("forfeiture", "write_off")), ZERO)
+    )
     extra_non_sub_loss = max(
         ZERO,
         quantize_money(quantize_money(ob.forfeited_amount) + quantize_money(ob.written_off_amount) - sub_adj_total),
@@ -1580,12 +1637,23 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
         if ev.event_type == "forfeiture":
             b_label = f"↳ {_OB_ADJ_FORF_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Forfeited via Transaction {ev.settlement_tx_id}"
+            cell_num = decimal_to_excel_number(ev.amount)
         elif ev.event_type == "write_off":
             b_label = f"↳ {_OB_ADJ_WOFF_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Written off via Transaction {ev.settlement_tx_id}"
+            cell_num = decimal_to_excel_number(ev.amount)
+        elif ev.event_type == "reversal":
+            b_label = f"↳ {_OB_ADJ_REV_TAG} Tx {ev.settlement_tx_id}"
+            default_desc = f"Reversed via Transaction {ev.settlement_tx_id}"
+            cell_num = decimal_to_excel_number(-ev.amount)
+        elif ev.event_type == "denial":
+            b_label = f"↳ {_OB_ADJ_DENY_TAG} Tx {ev.settlement_tx_id}"
+            default_desc = f"Denied via Transaction {ev.settlement_tx_id}"
+            cell_num = decimal_to_excel_number(ZERO)
         else:
             b_label = f"↳ Tx {ev.settlement_tx_id}"
             default_desc = f"Settlement payment via Transaction {ev.settlement_tx_id}"
+            cell_num = decimal_to_excel_number(ev.amount)
 
         c_b = set_text_cell(ws, next_r, 2, b_label)
         c_b.font, c_b.alignment = _F_9_SLATE, _AL_CENTER
@@ -1598,7 +1666,7 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
         c_ds = set_text_cell(ws, next_r, 5, desc)
         c_ds.font, c_ds.alignment = sub_desc_font, _AL_LEFT
 
-        amt_c = ws.cell(next_r, 9, decimal_to_excel_number(ev.amount))
+        amt_c = ws.cell(next_r, 9, cell_num)
         amt_c.number_format, amt_c.font, amt_c.alignment = curr_fmt, sub_amt_font, _AL_RIGHT
 
         lnk_c = ws.cell(next_r, 10, f"Tx {ev.settlement_tx_id}")
@@ -2155,6 +2223,50 @@ def _parse_meta_row(
                     meta["posting_date"] = date.fromisoformat(raw_pd)
                 except ValueError:
                     pass
+        elif p.startswith("tip="):
+            try:
+                meta["tip_amount"] = quantize_money(p[4:].strip())
+            except Exception:
+                pass
+        elif p.startswith("hold="):
+            meta["pending_hold_id"] = p[5:].strip() or None
+        elif p.startswith("late_cap="):
+            meta["late_capture_flag"] = p[9:].strip().lower() in ("1", "true", "yes")
+        elif p.startswith("qfx="):
+            try:
+                meta["quoted_exchange_rate"] = to_decimal(p[4:].strip())
+            except Exception:
+                pass
+        elif p.startswith("fee_brk="):
+            meta["fee_breakdown_status"] = p[8:].strip() or None
+        elif p.startswith("fxdiff="):
+            toks = p[7:].strip().split()
+            if toks:
+                try:
+                    meta["fx_difference_amount"] = quantize_money(toks[0])
+                    if len(toks) >= 2:
+                        meta["fx_difference_currency"] = toks[1].upper()
+                except Exception:
+                    pass
+        elif p.startswith("exref_cls="):
+            meta["excess_refund_classification"] = p[10:].strip() or None
+        elif p.startswith("ref_alloc="):
+            allocs: List[Dict[str, Any]] = []
+            for seg in p[10:].split(","):
+                if ":" in seg:
+                    rtid, ramt = seg.split(":", 1)
+                    try:
+                        allocs.append({"tx_id": normalize_tx_id(rtid.strip()), "amount": str(quantize_money(ramt.strip()))})
+                    except Exception:
+                        pass
+            if allocs:
+                meta["refund_allocations"] = allocs
+        elif p.startswith("instr="):
+            meta["instruction_reference"] = p[6:].strip() or None
+        elif p.startswith("xsweep="):
+            meta["cross_date_sweep"] = p[7:].strip().lower() in ("1", "true", "yes")
+        elif p.startswith("dst="):
+            meta["dst_ambiguity_status"] = p[4:].strip() or None
         elif p.startswith("proof_sha="):
             meta["proof_sha"] = p[10:].strip() or None
         elif p.startswith("canonical="):
@@ -2202,6 +2314,10 @@ def _parse_block_obligations(
                 ev_type = "forfeiture"
             elif _OB_ADJ_WOFF_TAG in sb:
                 ev_type = "write_off"
+            elif _OB_ADJ_REV_TAG in sb:
+                ev_type = "reversal"
+            elif _OB_ADJ_DENY_TAG in sb:
+                ev_type = "denial"
             else:
                 ev_type = "settlement"
             m_stx = REP_TX_RE.search(sb)
@@ -2212,7 +2328,7 @@ def _parse_block_obligations(
             s_country = str(ws.cell(sr, 4).value or "").strip()
             s_note = str(ws.cell(sr, 5).value or "").strip()
             s_amt_v = evaluator.get_cell_value(sheet_name, f"I{sr}")
-            s_amt_d = quantize_money(s_amt_v if s_amt_v is not None else ZERO)
+            s_amt_d = abs(quantize_money(s_amt_v if s_amt_v is not None else ZERO))
             hl_obj = ws.cell(sr, 10).hyperlink
             s_link: Optional[str] = None
             if hl_obj is not None:
@@ -2251,9 +2367,11 @@ def _parse_block_obligations(
             sr += 1
 
         sum_rep = quantize_money(sum((s.amount for s in settlements_list), ZERO))
+        dated_rev = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "reversal"), ZERO))
+        sum_rep_net = max(ZERO, quantize_money(sum_rep - dated_rev))
         dated_forf = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "forfeiture"), ZERO))
         dated_wo = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "write_off"), ZERO))
-        sum_all_sub = quantize_money(sum_rep + dated_forf + dated_wo)
+        sum_all_sub = quantize_money(sum_rep_net + dated_forf + dated_wo)
         settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_all_sub)
         extra_loss = max(ZERO, quantize_money(settled_tot_d - sum_all_sub))
         m_forf = _OB_FORFEITED_RE.search(summary_txt)
@@ -2323,7 +2441,7 @@ def _parse_block_obligations(
                 "original_amount": orig_amt_d,
                 "remaining_amount": rem_amt_d,
                 "settled_total": settled_tot_d,
-                "sum_repayments": sum_rep,
+                "sum_repayments": sum_rep_net,
                 "forfeited_amount": forf_amt,
                 "written_off_amount": wo_amt,
                 "due_date": parsed_due_date,
@@ -2656,9 +2774,21 @@ def parse_canonical_workbook(
                         receipt_final_total=meta.get("receipt_final"),
                         receipt_rounding_adjustment=meta.get("receipt_rnd", ZERO),
                         bank_deduction=meta.get("bank_ded"),
+                        tip_amount=meta.get("tip_amount"),
+                        pending_hold_id=meta.get("pending_hold_id"),
+                        late_capture_flag=bool(meta.get("late_capture_flag", False)),
                         purchase_currency=meta.get("purchase_ccy"),
                         purchase_amount=meta.get("purchase_amt"),
                         exchange_rate=meta.get("exch_rate"),
+                        quoted_exchange_rate=meta.get("quoted_exchange_rate"),
+                        fee_breakdown_status=meta.get("fee_breakdown_status"),
+                        fx_difference_amount=meta.get("fx_difference_amount"),
+                        fx_difference_currency=meta.get("fx_difference_currency"),
+                        excess_refund_classification=meta.get("excess_refund_classification"),
+                        refund_allocations=list(meta.get("refund_allocations") or []),
+                        instruction_reference=meta.get("instruction_reference"),
+                        cross_date_sweep=bool(meta.get("cross_date_sweep", False)),
+                        dst_ambiguity_status=meta.get("dst_ambiguity_status"),
                         flow_direction=flow_direction,
                         counterparty_account_id=meta.get("cp_acc_id"),
                         counterparty_account_display=meta.get("cp_acc_disp"),

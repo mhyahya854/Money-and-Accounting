@@ -1307,6 +1307,22 @@ class AccountRegistry:
                 description="SHA-256 fingerprints of finalized bank statement registries by account.",
             )
 
+    def get_pending_auth_hashes(self) -> Dict[str, str]:
+        return {
+            str(k): str(v)
+            for k, v in self._get_json_dict_state("Pending Authorizations SHA256 (JSON)").items()
+        }
+
+    def set_pending_auth_hash(self, account_id: str, sha256_hex: str) -> None:
+        with ExecutionLock(self.paths.temporary_dir, owner_script="registry.py", wait_timeout=5.0):
+            hashes = self.get_pending_auth_hashes()
+            hashes[account_id.strip().upper()] = sha256_hex
+            self.set_state(
+                "Pending Authorizations SHA256 (JSON)",
+                json.dumps(hashes, sort_keys=True),
+                description="SHA-256 fingerprints of per-account pending authorizations stores.",
+            )
+
     def get_reservation_archive_index(self, wb: Optional[openpyxl.Workbook] = None) -> Dict[str, Dict[str, Any]]:
         if wb is None:
             raw_dict = self._get_json_dict_state("Reservation Archive Index (JSON)")
@@ -1525,22 +1541,42 @@ class AccountRegistry:
                     for e in entries
                 )
                 roles = [(e.get("event_leg_role") or "").strip().lower() for e in entries]
-                valid_roles = all(r in ("source", "destination", "fee") for r in roles)
-                has_src = any(r == "source" and e.get("flow_direction") == "outgoing" for r, e in zip(roles, entries))
-                has_dst = any(r == "destination" and e.get("flow_direction") == "incoming" for r, e in zip(roles, entries))
-                types_ok = all(
-                    (
-                        (e.get("tx_type") in TRANSFER_TRANSACTION_TYPES)
-                        if r in ("source", "destination")
-                        else (e.get("tx_type") == "financial_charge" or e.get("tx_type") in TRANSFER_TRANSACTION_TYPES)
+                is_transfer_mleg = (
+                    all(r in ("source", "destination", "fee") for r in roles)
+                    and any(r == "source" and e.get("flow_direction") == "outgoing" for r, e in zip(roles, entries))
+                    and any(r == "destination" and e.get("flow_direction") == "incoming" for r, e in zip(roles, entries))
+                    and all(
+                        (
+                            (e.get("tx_type") in TRANSFER_TRANSACTION_TYPES)
+                            if r in ("source", "destination")
+                            else (e.get("tx_type") == "financial_charge" or e.get("tx_type") in TRANSFER_TRANSACTION_TYPES)
+                        )
+                        for r, e in zip(roles, entries)
                     )
+                    and all(
+                        (e.get("flow_direction") == "incoming" if r == "destination" else e.get("flow_direction") == "outgoing")
+                        for r, e in zip(roles, entries)
+                    )
+                )
+                is_split_payment_mleg = all(
+                    r == "payment" and e.get("flow_direction") == "outgoing" for r, e in zip(roles, entries)
+                )
+                is_split_refund_mleg = all(
+                    r == "refund"
+                    and e.get("flow_direction") == "incoming"
+                    and e.get("tx_type") in ("refund_full", "refund_partial")
                     for r, e in zip(roles, entries)
                 )
-                flows_ok = all(
-                    (e.get("flow_direction") == "incoming" if r == "destination" else e.get("flow_direction") == "outgoing")
-                    for r, e in zip(roles, entries)
+                is_split_income_mleg = all(
+                    r == "income" and e.get("flow_direction") == "incoming" for r, e in zip(roles, entries)
                 )
-                if not (all_mleg and same_year and distinct_accs and accs_match and valid_roles and has_src and has_dst and types_ok and flows_ok):
+                if not (
+                    all_mleg
+                    and same_year
+                    and distinct_accs
+                    and accs_match
+                    and (is_transfer_mleg or is_split_payment_mleg or is_split_refund_mleg or is_split_income_mleg)
+                ):
                     locs = ", ".join(
                         f"{e['account_id']} ({e['year']}/{e['sheet_name']}, type={e['tx_type'] or 'unknown'}, "
                         f"flow={e['flow_direction']}, role={e.get('event_leg_role') or 'none'})"

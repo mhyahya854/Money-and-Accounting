@@ -89,10 +89,13 @@ _OBLIGATION_CATEGORY_LABEL = {
     "deposit_recoverable": "refundable_deposit_paid",
     "money_in_transit": "money_in_transit",
     "refund_pending": "pending_refund",
+    "recovery_claim": "recovery_claim",
+    "chargeback_claim": "chargeback_dispute",
     "payable_shared": "reimbursement_payable",
     "loan_payable": "loan_borrowed",
     "advance_held": "advance_held_for_others",
     "deposit_repayable": "refundable_deposit_held",
+    "provisional_credit": "provisional_credit_held",
     "treat": "treat_no_repayment",
 }
 

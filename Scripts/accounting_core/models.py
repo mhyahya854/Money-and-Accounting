@@ -18,8 +18,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .constants import SCHEMA_VERSION, TRANSACTION_TYPES
 from .money import ZERO, money_str, quantize_money, to_decimal
 
-VALID_SETTLEMENT_EVENT_TYPES = frozenset({"settlement", "forfeiture", "write_off"})
-VALID_EVENT_LEG_ROLES = frozenset({"source", "destination", "fee"})
+VALID_SETTLEMENT_EVENT_TYPES = frozenset({"settlement", "forfeiture", "write_off", "reversal", "denial"})
+VALID_EVENT_LEG_ROLES = frozenset({"source", "destination", "fee", "payment", "refund"})
 VALID_TIME_PRECISIONS = frozenset({"exact", "date_only", "time_range"})
 _CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3,5}$")
 
@@ -87,6 +87,8 @@ def format_obligation_status_text(
             f"WRITTEN OFF — {counterparty}: {quantize_money(written_off_amount):.2f} "
             f"{ccy} written off (settled: {set_str})."
         )
+    if status == "DENIED":
+        return _with_due(f"DENIED — {counterparty}: expected {amt_str} denied (remaining claim: {rem_str}).")
     if status == "RESOLVED":
         last = settlements[-1] if settlements else None
         if last is not None:
@@ -125,6 +127,12 @@ def format_obligation_status_text(
         return _with_due(f"UNRESOLVED — Funds in transit via {counterparty}: {rem_str}.")
     if obligation_type == "refund_pending":
         return _with_due(f"UNRESOLVED — Expected refund from {counterparty}: {rem_str}.")
+    if obligation_type == "recovery_claim":
+        return _with_due(f"UNRESOLVED — Recovery claim against {counterparty}: {rem_str} outstanding.")
+    if obligation_type == "chargeback_claim":
+        return _with_due(f"UNRESOLVED — Chargeback dispute with {counterparty}: {rem_str} open.")
+    if obligation_type == "provisional_credit":
+        return _with_due(f"UNRESOLVED — Provisional credit from {counterparty}: {rem_str} subject to reversal.")
     return _with_due(f"UNRESOLVED — {counterparty}: {rem_str}.")
 
 
@@ -236,9 +244,10 @@ class TransactionItem:
     original_amount: Optional[Decimal] = None
     note: Optional[str] = None
     running_balance: Optional[Decimal] = None
+    service_date: Optional[str] = None  # Observed trip/service date (e.g. batched offline transit taps)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "item_id": self.item_id,
             "description": self.description,
             "product_key": self.product_key,
@@ -262,6 +271,9 @@ class TransactionItem:
             "running_balance": money_str(self.running_balance) if self.running_balance is not None else None,
             "note": self.note,
         }
+        if self.service_date:
+            out["service_date"] = self.service_date
+        return out
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TransactionItem":
@@ -315,6 +327,7 @@ class TransactionItem:
             ),
             note=data.get("note"),
             product_group_key=data.get("product_group_key"),
+            service_date=data.get("service_date") or None,
         )
 
 
@@ -442,9 +455,10 @@ class ObligationRecord:
                     f"got {s.event_type!r}."
                 )
         for adj in self.adjustments:
-            if adj.event_type not in ("forfeiture", "write_off"):
+            if adj.event_type not in ("forfeiture", "write_off", "reversal", "denial"):
                 raise ValueError(
-                    f"Obligation adjustment on {self.obligation_id} must have event_type 'forfeiture' or 'write_off', "
+                    f"Obligation adjustment on {self.obligation_id} must have event_type "
+                    "'forfeiture', 'write_off', 'reversal', or 'denial', "
                     f"got {adj.event_type!r}."
                 )
         if self.adjustments:
@@ -514,11 +528,16 @@ class ObligationRecord:
         return max(ZERO, quantize_money(quantize_money(self.written_off_amount) - self._raw_dated_adjustment_sum("write_off")))
 
     @property
+    def reversed_amount(self) -> Decimal:
+        return self._dedup_adjustment_sum("reversal", require_valid_date=False)
+
+    @property
     def settled_amount(self) -> Decimal:
         total = ZERO
         for s in self.settlements:
             total += quantize_money(s.amount)
-        return quantize_money(total)
+        net = quantize_money(total - self.reversed_amount)
+        return max(ZERO, net)
 
     @property
     def remaining_amount(self) -> Decimal:
@@ -546,6 +565,8 @@ class ObligationRecord:
             self.status = "RESOLVED"
         elif self.settled_amount > ZERO or self.forfeited_amount > ZERO or self.written_off_amount > ZERO:
             self.status = "PARTIALLY RESOLVED"
+        elif any(a.event_type == "denial" for a in self.adjustments):
+            self.status = "DENIED"
         else:
             self.status = "UNRESOLVED"
 
@@ -702,9 +723,23 @@ class TransactionRecord:
     receipt_service_charge: Decimal = ZERO
     receipt_rounding_adjustment: Decimal = ZERO
     bank_deduction: Optional[Decimal] = None  # Independently extracted/approved bank deduction (NEVER silently cloned)
+    tip_amount: Optional[Decimal] = None  # Confirmed post-auth tip added after initial receipt/hold (Scenario 012)
+    pending_hold_id: Optional[str] = None  # Linked two-phase pending hold ID (Scenarios 011-016)
+    late_capture_flag: bool = False  # Flagged late capture after hold expiry (Scenario 016)
     purchase_currency: Optional[str] = None
     purchase_amount: Optional[Decimal] = None
     exchange_rate: Optional[Decimal] = None
+    quoted_exchange_rate: Optional[Decimal] = None  # Sender-quoted rate when net deposit differs (Scenario 038)
+    fee_breakdown_status: Optional[str] = None  # "unknown" | "verified" when intermediary fee split is unverified (038)
+    fx_difference_amount: Optional[Decimal] = None  # Disclosed FX difference on overseas refund (Scenario 022)
+    fx_difference_currency: Optional[str] = None
+    excess_refund_reason: Optional[str] = None  # Required explanation when cumulative refunds exceed purchase (024)
+    excess_refund_classification: Optional[str] = None  # Explicit classification for excess refund portion (024)
+    refund_allocations: List[Dict[str, Any]] = field(default_factory=list)  # Multi-purchase combined refund splits (030)
+    instruction_reference: Optional[str] = None  # Shared bank instruction ref across split transfer debits (039)
+    cross_date_sweep: bool = False  # Midnight sweep whose two legs legitimately bear adjacent local dates (036)
+    dst_ambiguity_status: Optional[str] = None  # Preserved DST fallback ambiguity / observed offset status (100)
+    correction_history: List[Dict[str, Any]] = field(default_factory=list)  # Auditable posted correction trail (092, 099)
     # Direction / transfer / relationships
     flow_direction: str = ""  # outgoing, incoming, non_monetary
     counterparty_account_id: Optional[str] = None

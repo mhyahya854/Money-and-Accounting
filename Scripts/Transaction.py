@@ -178,13 +178,25 @@ from accounting_core.sync_master import (  # noqa: E402
     synchronize_master_workbook,
 )
 from accounting_core.travel import (  # noqa: E402
+    check_local_timestamp_dst_status,
     lookup_travel_location_verified,
     validate_utc_offset,
+)
+from accounting_core.pending_events import (  # noqa: E402
+    authorize_pending_hold,
+    capture_pending_hold,
+    expire_pending_hold,
+    link_failed_attempt_to_success,
+    record_failed_payment_attempt,
+    settle_pending_transit_taps,
+    summarize_pending_holds,
+    void_pending_hold,
 )
 from accounting_core.workflow_engine import (  # noqa: E402
     build_accounting_preview,
     collect_existing_evidence_hashes,
     commit_transaction,
+    correct_posted_transaction,
     get_account_prior_year_closing_balance,
     reconcile_evidence_filenames,
     reconcile_late_discovered_transaction,
@@ -433,18 +445,11 @@ def _prompt_menu_choice(max_num: int, allow_zero: bool = True, default: Optional
 def _derive_utc_offset_from_tz(tz_name: Optional[str], local_dt: date, local_tm: Optional[time]) -> Optional[str]:
     if not tz_name or local_tm is None:
         return None
-    try:
-        z = ZoneInfo(tz_name.strip())
-        dt = datetime.combine(local_dt, local_tm, tzinfo=z)
-        off = dt.utcoffset()
-        if off is None:
-            return None
-        total_mins = int(off.total_seconds() // 60)
-        sign = "+" if total_mins >= 0 else "-"
-        total_mins = abs(total_mins)
-        return f"{sign}{total_mins // 60:02d}:{total_mins % 60:02d}"
-    except (ZoneInfoNotFoundError, KeyError, ValueError):
+    dst_chk = check_local_timestamp_dst_status(local_dt, local_tm, tz_name, utc_offset=None)
+    if dst_chk["ambiguous"] or dst_chk["nonexistent"]:
+        # Never guess fold=0 on an ambiguous DST fall-back or nonexistent spring-forward wall-clock time!
         return None
+    return dst_chk.get("observed_offset")
 
 
 # =============================================================================
@@ -610,6 +615,16 @@ def _build_counterparty_tx_from_payload(
         tax_mode="not_applicable",
         final_price=cp_amount,
     )
+    cp_local_dt = (
+        date.fromisoformat(str(payload["counterparty_local_date"]))
+        if payload.get("counterparty_local_date")
+        else tx.local_date
+    )
+    cp_local_tm = (
+        time.fromisoformat(str(payload["counterparty_local_time"]))
+        if payload.get("counterparty_local_time")
+        else tx.local_time
+    )
     cp_tx = TransactionRecord(
         transaction_id=tx.transaction_id,
         account_id=cp_acc.account_id,
@@ -620,8 +635,8 @@ def _build_counterparty_tx_from_payload(
         summary_description=f"{tx_label} received from {acc.display_name}",
         primary_category=tx.primary_category,
         primary_subcategory=tx.primary_subcategory,
-        local_date=tx.local_date,
-        local_time=tx.local_time,
+        local_date=cp_local_dt,
+        local_time=cp_local_tm,
         time_precision=tx.time_precision,
         local_time_range_start=tx.local_time_range_start,
         local_time_range_end=tx.local_time_range_end,
@@ -638,6 +653,10 @@ def _build_counterparty_tx_from_payload(
         gps_coordinates=tx.gps_coordinates,
         location_name=tx.location_name,
         bank_reference=tx.bank_reference,
+        cross_date_sweep=bool(payload.get("cross_date_sweep", tx.cross_date_sweep)),
+        quoted_exchange_rate=tx.quoted_exchange_rate,
+        fee_breakdown_status=tx.fee_breakdown_status,
+        instruction_reference=tx.instruction_reference,
         exchange_rate=tx.exchange_rate,
         flow_direction=cp_flow,
         counterparty_account_id=acc.account_id,
@@ -1247,6 +1266,9 @@ def build_transaction_from_payload(
         receipt_service_charge=quantize_money(payload.get("receipt_service_charge") or ZERO),
         receipt_rounding_adjustment=quantize_money(payload.get("receipt_rounding_adjustment") or ZERO),
         bank_deduction=bank_deduction,
+        tip_amount=quantize_money(payload["tip_amount"]) if payload.get("tip_amount") is not None else None,
+        pending_hold_id=payload.get("pending_hold_id") or None,
+        late_capture_flag=bool(payload.get("late_capture_flag", False)),
         purchase_currency=str(payload["purchase_currency"]).upper() if payload.get("purchase_currency") else None,
         purchase_amount=(
             quantize_money(payload["purchase_amount"])
@@ -1256,6 +1278,27 @@ def build_transaction_from_payload(
         exchange_rate=(
             to_decimal(payload["exchange_rate"]) if payload.get("exchange_rate") is not None else None
         ),
+        quoted_exchange_rate=(
+            to_decimal(payload["quoted_exchange_rate"])
+            if payload.get("quoted_exchange_rate") is not None
+            else None
+        ),
+        fee_breakdown_status=payload.get("fee_breakdown_status") or None,
+        fx_difference_amount=(
+            quantize_money(payload["fx_difference_amount"])
+            if payload.get("fx_difference_amount") is not None
+            else None
+        ),
+        fx_difference_currency=(
+            str(payload["fx_difference_currency"]).upper()
+            if payload.get("fx_difference_currency")
+            else None
+        ),
+        excess_refund_reason=payload.get("excess_refund_reason") or None,
+        excess_refund_classification=payload.get("excess_refund_classification") or None,
+        refund_allocations=list(payload.get("refund_allocations") or []),
+        instruction_reference=payload.get("instruction_reference") or None,
+        cross_date_sweep=bool(payload.get("cross_date_sweep", False)),
         flow_direction=flow,
         related_transaction_ids=list(payload.get("related_transaction_ids") or []),
         obligations=obligations,
@@ -1593,23 +1636,29 @@ def _prompt_select_original_purchase_for_refund(
     paths: ProjectPaths,
     account: AccountRecord,
     *,
+    registry: Optional[AccountRegistry] = None,
     canonical_start_date: Optional[date] = None,
 ) -> Tuple[Optional[TransactionRecord], List[TransactionItem]]:
-    """Present prior canonical purchases on `account` in a numbered menu, then let user select
-    individual item(s) where relevant for full or partial refunds.
+    """Present prior canonical purchases across `account` (and all other active & closed accounts
+    when `registry` is supplied — Scenarios 021, 050) in a numbered menu for full/partial refunds.
     """
     prior_txs: List[TransactionRecord] = []
-    discovered_wbs, missing_wbs = discover_account_workbooks(paths, [account])
+    if registry is not None:
+        all_accs = registry.list_accounts(include_closed=True)
+        scan_accs = [account] + [a for a in all_accs if a.account_id != account.account_id]
+    else:
+        scan_accs = [account]
+    discovered_wbs, missing_wbs = discover_account_workbooks(paths, scan_accs)
     if missing_wbs:
         raise CanonicalIntegrityError(
             f"Cannot load prior purchases for refund on {account.display_name}: " + "; ".join(missing_wbs),
             errors=missing_wbs,
         )
-    for _, _, _, wb_path in discovered_wbs:
+    for wb_acc, _, _, wb_path in discovered_wbs:
         wb_rel = paths.to_relative_posix(wb_path)
         try:
             txs, _ = parse_canonical_workbook(
-                wb_path, account, project_root=paths.root, canonical_start_date=canonical_start_date
+                wb_path, wb_acc, project_root=paths.root, canonical_start_date=canonical_start_date
             )
         except Exception as exc:
             raise CanonicalIntegrityError(
@@ -2596,7 +2645,7 @@ def _collect_refund_branch_interactive(
     canonical_start_date: Optional[date] = None,
 ) -> Dict[str, Any]:
     orig_purchase, refunded_items = _prompt_select_original_purchase_for_refund(
-        paths, acc, canonical_start_date=canonical_start_date
+        paths, acc, registry=registry, canonical_start_date=canonical_start_date
     )
     related_tx_ids: List[str] = [orig_purchase.transaction_id] if orig_purchase is not None else []
     obligations_payload: List[Dict[str, Any]] = []
@@ -4280,6 +4329,7 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             "pending_checkpoints": list_pending_checkpoints(paths),
             "pending_cleanup_journals": list_pending_cleanup_journals(paths),
             "retained_committed_raw_evidence": retained_ev,
+            "pending_holds": summarize_pending_holds(paths, registry)["by_account"],
             "integrity_errors": integrity_errors,
         }
 
@@ -4604,6 +4654,31 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             approved=bool(args.approve),
             reason=args.reason or "",
             source_evidence_files=ev_pairs,
+        )
+
+    if cmd == "pending-holds":
+        return summarize_pending_holds(
+            paths,
+            registry,
+            account_id=args.account_id,
+            as_of_date=date.fromisoformat(args.as_of_date) if args.as_of_date else None,
+        )
+
+    if cmd == "correct-tx":
+        if not args.tx_id or not args.account_id or not args.year:
+            raise ValueError("Provide '--tx-id', '--account-id', and '--year' for correct-tx.")
+        return correct_posted_transaction(
+            paths,
+            registry,
+            catalog,
+            transaction_id=args.tx_id,
+            current_account_id=args.account_id,
+            current_year=int(args.year),
+            new_account_id=args.new_account_id,
+            new_local_date=date.fromisoformat(args.new_local_date) if args.new_local_date else None,
+            new_income_cycle=args.income_cycle,
+            reason=args.reason or "",
+            approved=bool(args.approve),
         )
 
     if cmd == "record-evidence-revision":
@@ -5011,6 +5086,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "apply-reconciliation",
             "reconcile-late-tx",
             "record-evidence-revision",
+            "pending-holds",
+            "correct-tx",
             "verify",
             "sync-master",
             "recover",
@@ -5054,6 +5131,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="list",
     )
     p.add_argument("--account-id", default=None)
+    p.add_argument("--new-account-id", default=None, help="Target account ID for auditable account reassignment (correct-tx).")
+    p.add_argument("--new-local-date", default=None, help="Corrected ISO YYYY-MM-DD local date (correct-tx).")
     p.add_argument("--institution", default=None)
     p.add_argument("--new-institution", default=None, help="New institution name during a bank merger rename.")
     p.add_argument("--external-aliases", default=None, help="Comma-separated former/new external account identifiers preserved across a merger.")

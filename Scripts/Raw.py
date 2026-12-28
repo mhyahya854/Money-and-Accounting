@@ -67,6 +67,7 @@ from accounting_core.recovery import (  # noqa: E402
 from accounting_core.registry import AccountRegistry, CanonicalIntegrityError  # noqa: E402
 from accounting_core.travel import (  # noqa: E402
     _resolve_verified_utc,
+    check_local_timestamp_dst_status,
     lookup_travel_location_verified,
 )
 from accounting_core.workflow_engine import collect_existing_evidence_hashes  # noqa: E402
@@ -176,8 +177,15 @@ def _check_foreign_bank_timestamp_conflict(
         return None
 
     if ledger_timezone and bank_off:
-        ledger_dt = datetime.combine(parsed.local_date, parsed.local_time, tzinfo=ZoneInfo(ledger_timezone))
-        ledger_off = _format_utc_offset(ledger_dt)
+        dst_chk = check_local_timestamp_dst_status(
+            parsed.local_date, parsed.local_time, ledger_timezone, utc_offset=None
+        )
+        if dst_chk["ambiguous"] or dst_chk["nonexistent"]:
+            return (
+                f"Ambiguous/nonexistent DST local time ({parsed.local_date} {parsed.local_time}) in "
+                f"{ledger_timezone}; left pending without guessing fold=0."
+            )
+        ledger_off = dst_chk.get("observed_offset")
         if ledger_off and ledger_off != bank_off:
             return (
                 f"Foreign bank timestamp detected ({bank_tz or bank_off}) differing from ledger timezone "

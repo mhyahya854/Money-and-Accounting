@@ -320,6 +320,103 @@ def _extract_period_date(value: Optional[str]) -> Optional[date]:
     return None
 
 
+def _format_timedelta_offset(off: Optional[timedelta]) -> Optional[str]:
+    if off is None:
+        return None
+    total_mins = int(off.total_seconds() // 60)
+    sign = "+" if total_mins >= 0 else "-"
+    abs_mins = abs(total_mins)
+    return f"{sign}{abs_mins // 60:02d}:{abs_mins % 60:02d}"
+
+
+def check_local_timestamp_dst_status(
+    local_date_val: Optional[date],
+    local_time_val: Optional[time],
+    local_timezone: Optional[str],
+    utc_offset: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Detect DST fall-back ambiguous wall-clock times and spring-forward nonexistent gaps (Scenario 100).
+
+    When a local wall-clock time occurs TWICE during a DST fall-back transition and no explicit
+    `utc_offset` is supplied, this returns `status='ambiguous_fallback'` with both `candidate_offsets`
+    rather than silently guessing `fold=0`.
+    """
+    if local_date_val is None or local_time_val is None or not local_timezone:
+        return {"status": "unverified", "ambiguous": False, "nonexistent": False, "candidate_offsets": []}
+    try:
+        zi = ZoneInfo(str(local_timezone).strip())
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return {"status": "invalid_timezone", "ambiguous": False, "nonexistent": False, "candidate_offsets": []}
+
+    dt0 = datetime.combine(local_date_val, local_time_val, tzinfo=zi).replace(fold=0)
+    dt1 = datetime.combine(local_date_val, local_time_val, tzinfo=zi).replace(fold=1)
+    off0 = dt0.utcoffset()
+    off1 = dt1.utcoffset()
+    off0_s = _format_timedelta_offset(off0)
+    off1_s = _format_timedelta_offset(off1)
+
+    # Check spring-forward gap: round-tripping through UTC changes the wall-clock time
+    rt0 = dt0.astimezone(timezone.utc).astimezone(zi)
+    if (rt0.date(), rt0.time()) != (local_date_val, local_time_val):
+        return {
+            "status": "nonexistent_spring_forward_gap",
+            "ambiguous": False,
+            "nonexistent": True,
+            "candidate_offsets": [o for o in [off0_s, off1_s] if o],
+            "warning": (
+                f"Local time {local_date_val.isoformat()} {local_time_val.strftime('%H:%M:%S')} "
+                f"does not exist in {local_timezone} (DST spring-forward gap)."
+            ),
+        }
+
+    # Check fall-back overlap: fold=0 and fold=1 yield different UTC offsets
+    if off0 != off1:
+        candidates = [o for o in [off0_s, off1_s] if o]
+        if utc_offset:
+            try:
+                norm_off = validate_utc_offset(utc_offset)
+            except ValueError:
+                norm_off = None
+            if norm_off in candidates:
+                return {
+                    "status": "resolved_by_observed_offset",
+                    "ambiguous": False,
+                    "nonexistent": False,
+                    "observed_offset": norm_off,
+                    "candidate_offsets": candidates,
+                }
+            return {
+                "status": "offset_mismatch",
+                "ambiguous": True,
+                "nonexistent": False,
+                "observed_offset": utc_offset,
+                "candidate_offsets": candidates,
+                "warning": (
+                    f"Observed utc_offset {utc_offset!r} does not match DST fallback offsets {candidates} "
+                    f"for {local_date_val.isoformat()} {local_time_val.strftime('%H:%M:%S')} in {local_timezone}."
+                ),
+            }
+        return {
+            "status": "ambiguous_fallback",
+            "ambiguous": True,
+            "nonexistent": False,
+            "candidate_offsets": candidates,
+            "warning": (
+                f"Ambiguous DST fall-back timestamp {local_date_val.isoformat()} {local_time_val.strftime('%H:%M:%S')} "
+                f"in {local_timezone}: could be {candidates[0]} or {candidates[1]}. "
+                "Preserving ambiguity without guessing fold=0 or reordering balances."
+            ),
+        }
+
+    return {
+        "status": "unambiguous",
+        "ambiguous": False,
+        "nonexistent": False,
+        "observed_offset": off0_s,
+        "candidate_offsets": [off0_s] if off0_s else [],
+    }
+
+
 def _resolve_verified_utc(
     *,
     utc_timestamp: Optional[str] = None,
@@ -337,6 +434,12 @@ def _resolve_verified_utc(
         if utc_offset:
             tzinfo = _parse_offset(utc_offset)
         if tzinfo is None and local_timezone:
+            dst_chk = check_local_timestamp_dst_status(
+                local_date_val, local_time_val, local_timezone, utc_offset=None
+            )
+            if dst_chk["ambiguous"] or dst_chk["nonexistent"]:
+                # Never guess fold=0 on an ambiguous DST fall-back or nonexistent spring-forward time!
+                return None
             try:
                 tzinfo = ZoneInfo(local_timezone)
             except (ZoneInfoNotFoundError, KeyError, ValueError):

@@ -280,9 +280,12 @@ def apply_settlement_to_obligation(
     settled_amount: Decimal,
     is_forfeiture: bool = False,
     is_write_off: bool = False,
+    is_reversal: bool = False,
+    is_denial: bool = False,
+    allow_cross_currency: bool = False,
     note: str = "",
 ) -> Dict[str, Any]:
-    """Apply a full/partial settlement, deposit return, or forfeiture directly to canonical Excel
+    """Apply a settlement, deposit return, forfeiture, write-off, reversal, or denial directly to canonical Excel
     and synchronize the paired JSON sidecar without ever touching finalized HTML proofs.
     """
     entry, orig_acc, cycle_txs, links, orig_tx, target_ob = _locate_obligation_context(
@@ -291,7 +294,7 @@ def apply_settlement_to_obligation(
     orig_wb_path: Path = entry["workbook_path"]
     orig_ev_dir: Path = entry["evidence_dir"]
 
-    if target_ob.currency.upper() != settlement_tx.currency.upper():
+    if not allow_cross_currency and target_ob.currency.upper() != settlement_tx.currency.upper():
         raise ValueError(
             f"Settlement currency mismatch for {obligation_id}: obligation is {target_ob.currency}, "
             f"settlement transaction is {settlement_tx.currency}."
@@ -299,14 +302,25 @@ def apply_settlement_to_obligation(
 
     if is_forfeiture and is_write_off:
         raise ValueError(
-            f"Settlement target for {obligation_id} cannot set both is_forfeiture=True and is_write_off=True. "
-            "Record forfeiture and write-off as separate settlement entries."
+            f"Settlement target for {obligation_id} cannot set both is_forfeiture=True and is_write_off=True."
+        )
+    flags_set = sum(1 for f in (is_forfeiture, is_write_off, is_reversal, is_denial) if f)
+    if flags_set > 1:
+        raise ValueError(
+            f"Settlement target for {obligation_id} must set at most one of "
+            "is_forfeiture, is_write_off, is_reversal, or is_denial."
         )
 
     amt = quantize_money(settled_amount)
     if amt <= ZERO:
         raise ValueError(f"Settlement amount must be positive, got {amt}")
-    if amt > target_ob.remaining_amount:
+    if is_reversal:
+        if amt > target_ob.settled_amount:
+            raise ValueError(
+                f"Reversal amount ({amt}) exceeds settled amount ({target_ob.settled_amount}) "
+                f"on {obligation_id}."
+            )
+    elif not is_denial and amt > target_ob.remaining_amount:
         raise ValueError(
             f"Settlement amount ({amt}) exceeds remaining obligation ({target_ob.remaining_amount}) "
             f"on {obligation_id}."
@@ -329,7 +343,22 @@ def apply_settlement_to_obligation(
             finally:
                 swb.close()
 
-    event_type = "forfeiture" if is_forfeiture else ("write_off" if is_write_off else "settlement")
+    if is_forfeiture:
+        event_type = "forfeiture"
+        default_note_verb = "Forfeited"
+    elif is_write_off:
+        event_type = "write_off"
+        default_note_verb = "Written off"
+    elif is_reversal:
+        event_type = "reversal"
+        default_note_verb = "Reversed"
+    elif is_denial:
+        event_type = "denial"
+        default_note_verb = "Denied"
+    else:
+        event_type = "settlement"
+        default_note_verb = "Settled"
+
     norm_settle_tx_id = normalize_tx_id(settlement_tx.transaction_id)
     if event_type == "settlement":
         if any(normalize_tx_id(s.settlement_tx_id) == norm_settle_tx_id for s in target_ob.settlements):
@@ -347,7 +376,6 @@ def apply_settlement_to_obligation(
                 f"was already applied to obligation '{obligation_id}'."
             )
 
-    default_note_verb = "Forfeited" if is_forfeiture else ("Written off" if is_write_off else "Settled")
     ev_rec = SettlementPaymentRecord(
         settlement_tx_id=settlement_tx.transaction_id,
         amount=amt,
@@ -365,6 +393,8 @@ def apply_settlement_to_obligation(
     elif is_write_off:
         target_ob.adjustments.append(ev_rec)
         target_ob.written_off_amount = quantize_money(target_ob.written_off_amount + amt)
+    elif is_reversal or is_denial:
+        target_ob.adjustments.append(ev_rec)
     else:
         target_ob.settlements.append(ev_rec)
 

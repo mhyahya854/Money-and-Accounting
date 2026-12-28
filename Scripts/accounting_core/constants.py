@@ -116,6 +116,8 @@ IN_TRANSIT_TRANSACTION_TYPES = frozenset(
     }
 )
 
+NON_SPENDABLE_ACCOUNT_TYPES = frozenset({"Restricted Credit", "Credit Card", "Escrow"})
+
 # Payment statuses representing failed/declined attempts that produce NO posted movement.
 DECLINED_PAYMENT_STATUSES = frozenset(
     {
@@ -411,6 +413,13 @@ TRANSACTION_TYPES = {
         "default_category": "Refunds",
         "default_subcategory": "Pending Refund",
     },
+    "payment_reversal": {
+        "label": "Payment / Credit Reversal (Bounced Cheque / Provisional Clawback)",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Financial Charges",
+        "default_subcategory": "Bank Fees",
+    },
     "financial_charge": {
         "label": "Financial Charge / Bank or Conversion Fee",
         "flow": "outgoing",
@@ -489,6 +498,8 @@ SETTLEMENT_COLORS = {
     "FORFEITED / WRITTEN OFF": {"fill": "FFCDD2", "text": "8E0000", "border": "C9747C"},
     "TREAT": {"fill": "E0E0E0", "text": "37474F", "border": "9E9E9E"},
     "NO REPAYMENT REQUIRED": {"fill": "E0E0E0", "text": "37474F", "border": "9E9E9E"},
+    "DENIED": {"fill": "FFCDD2", "text": "8E0000", "border": "C9747C"},
+    "DISPUTED": {"fill": "FFF5C0", "text": "735900", "border": "CBB44C"},
 }
 
 CLOSED_OBLIGATION_STATUSES = frozenset(

@@ -181,6 +181,8 @@ def analyze_spending(
                 "personal_net_spend": D_ZERO,
                 "friend_shares_fronted": D_ZERO,
                 "refunds_applied": D_ZERO,
+                "excess_refunds_disclosed": D_ZERO,
+                "fx_refund_difference_total": D_ZERO,
                 "unlinked_refunds_deducted": D_ZERO,
                 "essential_net_spend": D_ZERO,
                 "discretionary_net_spend": D_ZERO,
@@ -323,8 +325,13 @@ def analyze_spending(
         if eff.movement_class == "pending_refund":
             _add_excluded(ccy, "pending_refunds", eff.non_expenditure_amount, tx.transaction_id)
             continue
+        if eff.movement_class == "reversal":
+            _add_excluded(ccy, "payment_reversals", eff.non_expenditure_amount, tx.transaction_id)
+            continue
         if eff.movement_class == "refund":
             _add_excluded(ccy, "refunds_received", eff.refunded_amount, tx.transaction_id)
+            if eff.fx_difference_amount is not None:
+                slot["fx_refund_difference_total"] += eff.fx_difference_amount
             if tx.transaction_id in unlinked_refund_ids:
                 slot["unlinked_refunds_deducted"] += eff.refunded_amount
                 slot["personal_net_spend"] -= eff.refunded_amount
@@ -352,6 +359,7 @@ def analyze_spending(
         slot["personal_net_spend"] += eff.personal_net_spend
         slot["friend_shares_fronted"] += eff.friend_share
         slot["refunds_applied"] += eff.refunded_amount
+        slot["excess_refunds_disclosed"] += eff.excess_refund_amount
         slot["spending_tx_count"] += 1
 
         # Cycle / Year / Account / Country totals (exact transaction-level, zero double-count)
@@ -756,6 +764,16 @@ def analyze_spending(
                 "personal_net_spend": money_str(slot["personal_net_spend"]),
                 "friend_shares_fronted": money_str(slot["friend_shares_fronted"]),
                 "refunds_applied": money_str(slot["refunds_applied"]),
+                **(
+                    {"excess_refunds_disclosed": money_str(slot["excess_refunds_disclosed"])}
+                    if slot["excess_refunds_disclosed"] > D_ZERO
+                    else {}
+                ),
+                **(
+                    {"fx_refund_difference_total": money_str(slot["fx_refund_difference_total"])}
+                    if slot["fx_refund_difference_total"] != D_ZERO
+                    else {}
+                ),
                 "unlinked_refunds_deducted": money_str(slot["unlinked_refunds_deducted"]),
                 "essential_net_spend": money_str(slot["essential_net_spend"]),
                 "discretionary_net_spend": money_str(slot["discretionary_net_spend"]),

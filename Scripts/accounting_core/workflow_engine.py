@@ -109,6 +109,7 @@ from .transfers import validate_multi_leg_event, validate_transfer_pair
 from .travel import (
     _parse_iso_aware_to_utc,
     _resolve_verified_utc,
+    check_local_timestamp_dst_status,
     lookup_travel_location_verified,
     resolve_tzinfo,
     validate_utc_offset,
@@ -819,6 +820,12 @@ def check_reference_conflicts_with_committed(
             ex_tid = normalize_tx_id(ex.transaction_id)
             if ex_tid == cur_tid or ex_tid in linked_ids:
                 continue
+            if (
+                tx.instruction_reference
+                and ex.instruction_reference
+                and tx.instruction_reference.strip().lower() == ex.instruction_reference.strip().lower()
+            ):
+                continue
             if ex.account_id.strip().upper() != acc_up or ex.currency.strip().upper() != ccy_up:
                 continue
             if bref and ex.bank_reference and ex.bank_reference.strip().lower() == bref:
@@ -1248,6 +1255,504 @@ def reconcile_late_discovered_transaction(
             raise
 
 
+def _rebuild_single_account_from_year(
+    paths: ProjectPaths,
+    acc: AccountRecord,
+    *,
+    start_year: int,
+    canonical_start: date,
+    add_tx: Optional[TransactionRecord] = None,
+    add_proof_link: Optional[str] = None,
+    remove_tx_id: Optional[str] = None,
+    target_wbs: List[Tuple[int, Path]],
+) -> Dict[int, List[TransactionRecord]]:
+    """Shared helper to rebuild chronological running balances on one account from `start_year` onward."""
+    running_carry: Optional[Decimal] = None
+    modified_txs_by_year: Dict[int, List[TransactionRecord]] = {}
+    norm_remove = normalize_tx_id(remove_tx_id) if remove_tx_id else None
+
+    for yr, wb_p in target_wbs:
+        y_ev_dir = paths.account_evidence_dir(acc.relative_folder, yr)
+        json_idx = index_transaction_jsons_in_dir(y_ev_dir)
+        existing_txs: List[TransactionRecord] = []
+        if wb_p.exists():
+            raw_txs, _ = parse_canonical_workbook(
+                wb_p, acc, project_root=paths.root, canonical_start_date=canonical_start
+            )
+            for et in raw_txs:
+                if norm_remove is not None and normalize_tx_id(et.transaction_id) == norm_remove:
+                    continue
+                merged_et, _ = merge_and_sync_json_from_excel(
+                    paths, y_ev_dir, et, write_updated_json=False, _json_index=json_idx
+                )
+                existing_txs.append(merged_et)
+        if add_tx is not None and yr == add_tx.year:
+            existing_txs.append(add_tx)
+
+        wb_obj = openpyxl.load_workbook(wb_p, data_only=False) if wb_p.exists() else None
+        sheet_order: List[str] = []
+        sheet_opening: Dict[str, Optional[Decimal]] = {}
+        sheet_carry: Dict[str, Optional[str]] = {}
+        try:
+            if wb_obj is not None:
+                for sn in wb_obj.sheetnames:
+                    b2 = str(wb_obj[sn]["B2"].value or "").strip() or sn
+                    if "Uninitialized" in b2:
+                        continue
+                    sheet_order.append(b2)
+                    h4 = wb_obj[sn]["H4"].value
+                    if isinstance(h4, str) and h4.startswith("=") and "!" in h4:
+                        raw_s = h4[1:].split("!", 1)[0]
+                        if raw_s.startswith("'") and raw_s.endswith("'"):
+                            raw_s = raw_s[1:-1].replace("''", "'")
+                        sheet_carry[b2] = raw_s
+                        sheet_opening[b2] = None
+                    elif h4 is not None:
+                        sheet_opening[b2] = quantize_money(h4)
+                        sheet_carry[b2] = None
+        finally:
+            if wb_obj is not None:
+                wb_obj.close()
+
+        for t_item in existing_txs:
+            if t_item.income_cycle not in sheet_order:
+                sheet_order.append(t_item.income_cycle)
+
+        by_cycle: Dict[str, List[TransactionRecord]] = {c: [] for c in sheet_order}
+        for t_item in existing_txs:
+            by_cycle.setdefault(t_item.income_cycle, []).append(t_item)
+
+        if not wb_p.exists():
+            create_blank_account_workbook(
+                wb_p, year=yr, account_display=acc.display_name, currency=acc.currency
+            )
+        wb_edit = openpyxl.load_workbook(wb_p, data_only=False)
+        rebuilt_year_txs: List[TransactionRecord] = []
+        try:
+            for cyc in sheet_order:
+                cyc_txs = by_cycle.get(cyc) or []
+                cyc_txs.sort(
+                    key=lambda t_obj: (
+                        t_obj.local_date,
+                        t_obj.ordering_time_key(),
+                        parse_canonical_tx_number(t_obj.transaction_id) or 0,
+                        t_obj.transaction_id,
+                    )
+                )
+                if running_carry is None:
+                    if sheet_opening.get(cyc) is not None:
+                        running_carry = sheet_opening[cyc]
+                    elif cyc_txs:
+                        running_carry = quantize_money(cyc_txs[0].balance_before)
+                cyc_open = running_carry
+                links: Dict[str, Optional[str]] = {}
+                for t_obj in cyc_txs:
+                    assert running_carry is not None
+                    t_obj.balance_before = quantize_money(running_carry)
+                    amt = quantize_money(t_obj.verified_total)
+                    if t_obj.flow_direction == "outgoing":
+                        t_obj.balance_after = quantize_money(t_obj.balance_before - amt)
+                    elif t_obj.flow_direction == "incoming":
+                        t_obj.balance_after = quantize_money(t_obj.balance_before + amt)
+                    else:
+                        t_obj.balance_after = t_obj.balance_before
+                    m_chk = verify_transaction_math(t_obj)
+                    if not m_chk.ok:
+                        raise ValueError(
+                            f"Math validation failed on Tx {t_obj.transaction_id} during rebuild: {m_chk.errors}"
+                        )
+                    running_carry = t_obj.balance_after
+                    if add_tx is not None and t_obj.transaction_id == add_tx.transaction_id and add_proof_link:
+                        links[t_obj.transaction_id] = add_proof_link
+                    elif t_obj.html_proof_relative_path:
+                        links[t_obj.transaction_id] = paths.relative_hyperlink(
+                            wb_p, paths.resolve_relative(t_obj.html_proof_relative_path)
+                        )
+                    else:
+                        links[t_obj.transaction_id] = None
+                    rebuilt_year_txs.append(t_obj)
+
+                if cyc_txs or cyc in sheet_opening:
+                    rebuild_sheet_with_transactions(
+                        wb=wb_edit,
+                        year=yr,
+                        cycle_title=cyc,
+                        account_display=acc.display_name,
+                        currency=acc.currency,
+                        transactions=cyc_txs,
+                        proof_hyperlinks=links,
+                        opening_balance=cyc_open if not sheet_carry.get(cyc) else None,
+                        carry_from_sheet=sheet_carry.get(cyc),
+                        is_master=False,
+                    )
+            atomic_save_workbook(wb_edit, wb_p)
+        finally:
+            wb_edit.close()
+
+        f_chk = validate_workbook_formulas(wb_p)
+        if not f_chk.ok:
+            raise RuntimeError(f"Formula validation failed after rebuild on {wb_p}: {f_chk.errors}")
+        modified_txs_by_year[yr] = rebuilt_year_txs
+
+    return modified_txs_by_year
+
+
+def correct_posted_transaction(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    catalog: CategoryCatalog,
+    *,
+    transaction_id: str,
+    current_account_id: str,
+    current_year: int,
+    new_account_id: Optional[str] = None,
+    new_local_date: Optional[date] = None,
+    new_income_cycle: Optional[str] = None,
+    reason: str = "",
+    approved: bool = False,
+    sync_master: bool = True,
+    simulate_interrupt_at_stage: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Auditable posted-transaction correction for account reassignment (Scenario 092) or
+    cross-year / cross-cutoff date correction (Scenario 099).
+
+    Atomically moves or re-dates the posted record, rebuilds chronological running balances on
+    all affected accounts/years, preserves the original immutable HTML proof (verifying SHA-256),
+    preserves transaction ID & dependent links, marks affected statement checkpoints as
+    `NEEDS_REVERIFICATION`, appends a `correction_history` entry, and supports full crash rollback.
+    """
+    if not approved:
+        raise PermissionError(
+            "Explicit owner approval (`approved=True`) is required for posted-transaction corrections."
+        )
+    if new_account_id is None and new_local_date is None and new_income_cycle is None:
+        raise ValueError("Specify at least one correction target: new_account_id, new_local_date, or new_income_cycle.")
+
+    from .bank_statements import (
+        STATEMENT_REGISTRY_FILENAME,
+        mark_checkpoints_needs_reverification,
+    )
+
+    norm_tid = normalize_tx_id(transaction_id)
+    with ExecutionLock(paths.temporary_dir, owner_script="workflow_engine.py", wait_timeout=5.0):
+        assert_no_unresolved_recovery_state(paths, operation=f"correct Tx {norm_tid}")
+        registry.assert_ledger_compatible(operation=f"correct Tx {norm_tid}")
+
+        old_acc = registry.get_account(current_account_id)
+        if old_acc is None:
+            raise ValueError(f"Unknown current_account_id: {current_account_id}")
+        target_acc = registry.get_account(new_account_id) if new_account_id else old_acc
+        if target_acc is None:
+            raise ValueError(f"Unknown new_account_id: {new_account_id}")
+        if target_acc.currency.upper() != old_acc.currency.upper():
+            raise ValueError(
+                f"Cannot reassign Tx '{norm_tid}' across different currencies "
+                f"({old_acc.currency} -> {target_acc.currency})."
+            )
+
+        canonical_start = registry.get_canonical_start_date()
+        old_wb = paths.account_workbook(old_acc.relative_folder, current_year)
+        old_ev_dir = paths.account_evidence_dir(old_acc.relative_folder, current_year)
+        if not old_wb.exists():
+            raise FileNotFoundError(f"Canonical workbook not found: {old_wb}")
+
+        old_txs, _ = parse_canonical_workbook(
+            old_wb, old_acc, project_root=paths.root, canonical_start_date=canonical_start
+        )
+        orig_raw = next((t for t in old_txs if normalize_tx_id(t.transaction_id) == norm_tid), None)
+        if orig_raw is None:
+            raise KeyError(f"Transaction '{norm_tid}' not found in {old_wb}.")
+        orig_tx, _ = merge_and_sync_json_from_excel(paths, old_ev_dir, orig_raw, write_updated_json=False)
+        old_json_path = find_json_for_tx_id(old_ev_dir, orig_tx.transaction_id)
+
+        pre_scan = scan_canonical_workbooks(paths, registry, use_derived_cache=True)
+        dependent_tx_ids: List[str] = []
+        for wb_e in pre_scan.get("workbooks") or []:
+            for t in wb_e.get("txs") or []:
+                if normalize_tx_id(t.transaction_id) == norm_tid:
+                    continue
+                if any(normalize_tx_id(rid) == norm_tid for rid in t.related_transaction_ids):
+                    dependent_tx_ids.append(t.transaction_id)
+        dependent_tx_ids = sorted(set(dependent_tx_ids))
+
+        old_date = orig_tx.local_date
+        old_cycle = orig_tx.income_cycle
+        old_is_canonical = orig_tx.is_canonical
+        eff_date = new_local_date or orig_tx.local_date
+        eff_year = eff_date.year
+        eff_cycle = new_income_cycle or orig_tx.income_cycle
+        eff_is_canonical = is_date_canonical(eff_date, canonical_start)
+
+        html_sha_before: Optional[str] = None
+        if orig_tx.html_proof_relative_path:
+            hp = paths.resolve_relative(orig_tx.html_proof_relative_path)
+            if hp.exists():
+                html_sha_before = sha256_file(hp)
+
+        crossed_cutoff_to_historical = (
+            bool(old_is_canonical)
+            and not bool(eff_is_canonical)
+            and parse_canonical_tx_number(orig_tx.transaction_id) is not None
+        )
+        new_tx_id = f"H{orig_tx.transaction_id}" if crossed_cutoff_to_historical else orig_tx.transaction_id
+
+        corr_record = {
+            "corrected_at": datetime.now().isoformat(timespec="seconds"),
+            "reason": reason or "Owner-approved posted correction",
+            "previous_transaction_id": orig_tx.transaction_id,
+            "new_transaction_id": new_tx_id,
+            "previous_account_id": old_acc.account_id,
+            "new_account_id": target_acc.account_id,
+            "previous_local_date": old_date.isoformat(),
+            "new_local_date": eff_date.isoformat(),
+            "previous_income_cycle": old_cycle,
+            "new_income_cycle": eff_cycle,
+            "previous_is_canonical": old_is_canonical,
+            "new_is_canonical": eff_is_canonical,
+            "crossed_year_boundary": eff_year != current_year,
+            "crossed_canonical_cutoff": bool(old_is_canonical) != bool(eff_is_canonical),
+            "dependent_transaction_ids": dependent_tx_ids,
+        }
+        updated_tx = TransactionRecord(
+            transaction_id=new_tx_id,
+            account_id=target_acc.account_id,
+            account_display_name=target_acc.display_name,
+            currency=target_acc.currency,
+            transaction_type=orig_tx.transaction_type,
+            title=orig_tx.title,
+            summary_description=orig_tx.summary_description,
+            primary_category=orig_tx.primary_category,
+            primary_subcategory=orig_tx.primary_subcategory,
+            local_date=eff_date,
+            posting_date=orig_tx.posting_date,
+            local_time=orig_tx.local_time,
+            time_precision=orig_tx.time_precision,
+            local_time_range_start=orig_tx.local_time_range_start,
+            local_time_range_end=orig_tx.local_time_range_end,
+            country=orig_tx.country,
+            income_cycle=eff_cycle,
+            items=list(orig_tx.items),
+            verified_total=orig_tx.verified_total,
+            balance_before=orig_tx.balance_before,
+            balance_after=orig_tx.balance_after,
+            local_timezone=orig_tx.local_timezone,
+            utc_offset=orig_tx.utc_offset,
+            bank_timestamp=orig_tx.bank_timestamp,
+            bank_timezone=orig_tx.bank_timezone,
+            gps_coordinates=orig_tx.gps_coordinates,
+            location_name=orig_tx.location_name,
+            merchant=orig_tx.merchant,
+            receipt_number=orig_tx.receipt_number,
+            bank_reference=orig_tx.bank_reference,
+            bank_recipient_name=orig_tx.bank_recipient_name,
+            attribution_confirmed=orig_tx.attribution_confirmed,
+            receipt_subtotal=orig_tx.receipt_subtotal,
+            receipt_tax_total=orig_tx.receipt_tax_total,
+            receipt_final_total=orig_tx.receipt_final_total,
+            receipt_discount_total=orig_tx.receipt_discount_total,
+            receipt_service_charge=orig_tx.receipt_service_charge,
+            receipt_rounding_adjustment=orig_tx.receipt_rounding_adjustment,
+            bank_deduction=orig_tx.bank_deduction,
+            tip_amount=orig_tx.tip_amount,
+            pending_hold_id=orig_tx.pending_hold_id,
+            late_capture_flag=orig_tx.late_capture_flag,
+            purchase_currency=orig_tx.purchase_currency,
+            purchase_amount=orig_tx.purchase_amount,
+            exchange_rate=orig_tx.exchange_rate,
+            quoted_exchange_rate=orig_tx.quoted_exchange_rate,
+            fee_breakdown_status=orig_tx.fee_breakdown_status,
+            fx_difference_amount=orig_tx.fx_difference_amount,
+            fx_difference_currency=orig_tx.fx_difference_currency,
+            excess_refund_reason=orig_tx.excess_refund_reason,
+            excess_refund_classification=orig_tx.excess_refund_classification,
+            refund_allocations=list(orig_tx.refund_allocations),
+            instruction_reference=orig_tx.instruction_reference,
+            cross_date_sweep=orig_tx.cross_date_sweep,
+            dst_ambiguity_status=orig_tx.dst_ambiguity_status,
+            flow_direction=orig_tx.flow_direction,
+            counterparty_account_id=orig_tx.counterparty_account_id,
+            counterparty_account_display=orig_tx.counterparty_account_display,
+            counterparty_currency=orig_tx.counterparty_currency,
+            counterparty_amount=orig_tx.counterparty_amount,
+            event_leg_count=orig_tx.event_leg_count,
+            event_leg_role=orig_tx.event_leg_role,
+            event_account_ids=list(orig_tx.event_account_ids),
+            related_transaction_ids=list(orig_tx.related_transaction_ids),
+            obligations=list(orig_tx.obligations),
+            evidence=list(orig_tx.evidence),
+            evidence_revisions=list(orig_tx.evidence_revisions),
+            html_proof_relative_path=orig_tx.html_proof_relative_path,
+            html_proof_sha256=orig_tx.html_proof_sha256,
+            canonical_evidence_account_id=orig_tx.canonical_evidence_account_id or old_acc.account_id,
+            ocr_verification=dict(orig_tx.ocr_verification),
+            owner_approval=dict(orig_tx.owner_approval),
+            metadata_provenance=dict(orig_tx.metadata_provenance),
+            correction_history=[*orig_tx.correction_history, corr_record],
+            is_canonical=eff_is_canonical,
+        )
+
+        affected_accs = [old_acc] if target_acc.account_id == old_acc.account_id else [old_acc, target_acc]
+        wbs_by_acc: Dict[str, List[Tuple[int, Path]]] = {}
+        affected_years: set[int] = {current_year, eff_year}
+        for a in affected_accs:
+            disc, errs = discover_account_workbooks(paths, [a])
+            if errs:
+                raise CanonicalIntegrityError("; ".join(errs), errors=errs)
+            min_yr = min(current_year, eff_year) if a.account_id == target_acc.account_id else current_year
+            w_list = [(yr, wp) for _, yr, _, wp in sorted(disc, key=lambda x: x[1]) if yr >= min_yr]
+            if a.account_id == target_acc.account_id and not any(yr == eff_year for yr, _ in w_list):
+                w_list.append((eff_year, paths.account_workbook(a.relative_folder, eff_year)))
+                w_list.sort(key=lambda x: x[0])
+            wbs_by_acc[a.account_id] = w_list
+            for yr, _ in w_list:
+                affected_years.add(yr)
+
+        new_ev_dir = paths.account_evidence_dir(target_acc.relative_folder, eff_year)
+        new_json_planned = transaction_json_path(new_ev_dir, updated_tx)
+        new_proof_link: Optional[str] = None
+        if updated_tx.html_proof_relative_path:
+            new_wb_p = paths.account_workbook(target_acc.relative_folder, eff_year)
+            new_proof_link = paths.relative_hyperlink(
+                new_wb_p, paths.resolve_relative(updated_tx.html_proof_relative_path)
+            )
+
+        session = TemporaryRollbackSession(paths, updated_tx.transaction_id, target_acc.account_id)
+        session.start(
+            extra_meta={
+                "account_id": target_acc.account_id,
+                "year": eff_year,
+                "affected_master_years": sorted(affected_years),
+                "correction_reason": reason,
+                "late_reconciliation_rewrites_account_ids": [a.account_id for a in affected_accs],
+            }
+        )
+        try:
+            session.snapshot_existing_file(paths.account_registry)
+            for a in affected_accs:
+                sr_p = paths.account_folder(a.relative_folder) / STATEMENT_REGISTRY_FILENAME
+                if sr_p.exists():
+                    session.snapshot_existing_file(sr_p)
+                for yr, wp in wbs_by_acc[a.account_id]:
+                    session.snapshot_existing_file(wp)
+                    yd = paths.account_evidence_dir(a.relative_folder, yr)
+                    if yd.exists():
+                        for jp in sorted(yd.glob("*.json")):
+                            session.snapshot_existing_file(jp)
+            for m_yr in sorted(affected_years):
+                session.snapshot_existing_file(paths.master_workbook(m_yr))
+            if not new_json_planned.exists():
+                session.register_planned_created_file(new_json_planned)
+            session.update_stage("STAGED")
+
+            rebuilt_map: Dict[str, Dict[int, List[TransactionRecord]]] = {}
+            if target_acc.account_id == old_acc.account_id:
+                rebuilt_map[old_acc.account_id] = _rebuild_single_account_from_year(
+                    paths,
+                    old_acc,
+                    start_year=min(current_year, eff_year),
+                    canonical_start=canonical_start,
+                    add_tx=updated_tx,
+                    add_proof_link=new_proof_link,
+                    remove_tx_id=orig_tx.transaction_id,
+                    target_wbs=wbs_by_acc[old_acc.account_id],
+                )
+            else:
+                rebuilt_map[old_acc.account_id] = _rebuild_single_account_from_year(
+                    paths,
+                    old_acc,
+                    start_year=current_year,
+                    canonical_start=canonical_start,
+                    add_tx=None,
+                    remove_tx_id=orig_tx.transaction_id,
+                    target_wbs=wbs_by_acc[old_acc.account_id],
+                )
+                rebuilt_map[target_acc.account_id] = _rebuild_single_account_from_year(
+                    paths,
+                    target_acc,
+                    start_year=eff_year,
+                    canonical_start=canonical_start,
+                    add_tx=updated_tx,
+                    add_proof_link=new_proof_link,
+                    remove_tx_id=None,
+                    target_wbs=wbs_by_acc[target_acc.account_id],
+                )
+
+            if registry.get_reservation(orig_tx.transaction_id) is not None:
+                wb_reg = openpyxl.load_workbook(paths.account_registry)
+                try:
+                    ws_res = wb_reg["Number Reservations"]
+                    for rr in range(3, ws_res.max_row + 1):
+                        cid = ws_res.cell(rr, 1).value
+                        if cid and normalize_tx_id(str(cid)) == norm_tid:
+                            ws_res.cell(rr, 2).value = target_acc.account_id
+                            if crossed_cutoff_to_historical:
+                                ws_res.cell(rr, 3).value = "ROLLED_BACK_ID_RETIRED"
+                            else:
+                                ws_res.cell(rr, 5).value = eff_date.isoformat()
+                            break
+                    atomic_save_workbook(wb_reg, paths.account_registry)
+                finally:
+                    wb_reg.close()
+
+            session.update_stage("PRIMARY_COMMITTED")
+            if simulate_interrupt_at_stage == "PRIMARY_COMMITTED":
+                raise InterruptedError("Simulated interruption at PRIMARY_COMMITTED during posted correction.")
+
+            if old_json_path is not None and old_json_path.exists() and old_json_path.resolve() != new_json_planned.resolve():
+                old_json_path.unlink()
+
+            for a in affected_accs:
+                for yr, t_list in rebuilt_map[a.account_id].items():
+                    yd = paths.account_evidence_dir(a.relative_folder, yr)
+                    yd.mkdir(parents=True, exist_ok=True)
+                    for t_obj in t_list:
+                        write_transaction_json(yd, t_obj)
+            session.update_stage("JSON_WRITTEN")
+
+            affected_chks: List[Dict[str, Any]] = []
+            affected_chks.extend(
+                mark_checkpoints_needs_reverification(
+                    paths, registry, old_acc, old_date, updated_tx.transaction_id, reason=reason
+                )
+            )
+            if target_acc.account_id != old_acc.account_id or eff_date != old_date:
+                affected_chks.extend(
+                    mark_checkpoints_needs_reverification(
+                        paths, registry, target_acc, eff_date, updated_tx.transaction_id, reason=reason
+                    )
+                )
+
+            if sync_master:
+                for m_yr in sorted(affected_years):
+                    synchronize_master_workbook(
+                        paths, registry, m_yr, regenerate_json_from_excel=False, active_session=session
+                    )
+            session.update_stage("SYNCHRONIZED")
+
+            html_unchanged = True
+            if html_sha_before is not None and updated_tx.html_proof_relative_path:
+                hp = paths.resolve_relative(updated_tx.html_proof_relative_path)
+                html_unchanged = hp.exists() and sha256_file(hp) == html_sha_before
+
+            session.update_stage("COMPLETED")
+            session.cleanup()
+            return {
+                "ok": True,
+                "transaction_id": updated_tx.transaction_id,
+                "correction": corr_record,
+                "affected_years": sorted(affected_years),
+                "affected_checkpoints": affected_chks,
+                "dependent_transaction_ids": dependent_tx_ids,
+                "original_html_unchanged": html_unchanged,
+                "new_balance_after": str(updated_tx.balance_after),
+            }
+        except InterruptedError:
+            raise
+        except Exception:
+            session.rollback()
+            raise
+
+
 def build_accounting_preview(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -1264,6 +1769,7 @@ def build_accounting_preview(
     start_new_income_cycle: bool = False,
     previous_income_cycle: Optional[str] = None,
     allow_revised_evidence_match: bool = False,
+    allow_closed_account_trailing: bool = False,
     _canonical_scan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Validate everything strictly (zero unsafe defaults, unresolved recovery enforcement,
@@ -1286,10 +1792,25 @@ def build_accounting_preview(
         return {"validation": report.to_dict()}
 
     if acc.status.lower() != "active":
-        report.add_error(
-            f"Account '{acc.account_id}' ({acc.display_name}) is {acc.status}. "
-            "Cannot commit new transactions to a closed account."
-        )
+        trailing_allowed_types = {
+            "refund_full",
+            "refund_partial",
+            "income_additional_allowance",
+            "financial_charge",
+            "payment_reversal",
+            "other",
+        }
+        if allow_closed_account_trailing and tx.transaction_type in trailing_allowed_types:
+            report.add_warning(
+                f"Explicit closed-account trailing movement approved on Closed account "
+                f"'{acc.account_id}' ({acc.display_name}); account remains Closed ({acc.closing_date or 'closed'})."
+            )
+        else:
+            report.add_error(
+                f"Account '{acc.account_id}' ({acc.display_name}) is {acc.status}. "
+                "Cannot commit new transactions to a closed account (pass allow_closed_account_trailing=True "
+                "for an explicit trailing refund or trailing interest workflow)."
+            )
     if acc.currency.upper() != tx.currency.upper():
         report.add_error(
             f"Currency mismatch: transaction uses '{tx.currency}', but account "
@@ -1323,6 +1844,15 @@ def build_accounting_preview(
             validate_utc_offset(tx.utc_offset)
         except ValueError as exc:
             report.add_error(str(exc))
+    if tx.local_timezone and tx.time_precision == "exact" and tx.local_time is not None:
+        dst_chk = check_local_timestamp_dst_status(
+            tx.local_date, tx.local_time, tx.local_timezone, tx.utc_offset
+        )
+        if dst_chk["nonexistent"]:
+            report.add_error(dst_chk["warning"])
+        elif dst_chk["ambiguous"]:
+            tx.dst_ambiguity_status = dst_chk["status"]
+            report.add_warning(dst_chk["warning"])
     if counterparty_tx is not None and counterparty_tx.utc_offset:
         try:
             validate_utc_offset(counterparty_tx.utc_offset)
@@ -1644,21 +2174,100 @@ def build_accounting_preview(
                     "Explicitly verify the economic counterparty/purpose and confirm attribution (`attribution_confirmed=True`)."
                 )
 
+        # Scenario 024: Cumulative refund excess check against original purchase(s)
+        if tx.transaction_type in ("refund_full", "refund_partial") and (
+            tx.related_transaction_ids or tx.refund_allocations
+        ):
+            txs_by_norm: Dict[str, List[TransactionRecord]] = {}
+            for wb_e in scan.get("workbooks") or []:
+                for existing_t in wb_e.get("txs") or []:
+                    txs_by_norm.setdefault(normalize_tx_id(existing_t.transaction_id), []).append(existing_t)
+
+            check_targets: List[Tuple[str, Decimal]] = []
+            if tx.refund_allocations:
+                for alloc in tx.refund_allocations:
+                    check_targets.append((normalize_tx_id(str(alloc.get("tx_id") or "")), quantize_money(alloc.get("amount") or ZERO)))
+            else:
+                for rid in tx.related_transaction_ids:
+                    n_rid = normalize_tx_id(rid)
+                    orig_matches = [
+                        t for t in txs_by_norm.get(n_rid, []) if t.transaction_type != "refund_pending"
+                    ]
+                    if orig_matches:
+                        check_targets.append((n_rid, quantize_money(tx.verified_total)))
+                        break
+
+            for orig_nid, this_ref_amt in check_targets:
+                orig_list = [t for t in txs_by_norm.get(orig_nid, []) if t.transaction_type != "refund_pending"]
+                if not orig_list:
+                    continue
+                same_ccy_origs = [t for t in orig_list if t.currency.upper() == tx.currency.upper()]
+                if not same_ccy_origs:
+                    continue
+                orig_cap = quantize_money(sum((quantize_money(t.verified_total) for t in same_ccy_origs), ZERO))
+                prior_ref_sum = ZERO
+                prior_rev_sum = ZERO
+                for wb_e in scan.get("workbooks") or []:
+                    for existing_t in wb_e.get("txs") or []:
+                        if existing_t.currency.upper() != tx.currency.upper():
+                            continue
+                        if normalize_tx_id(existing_t.transaction_id) == normalize_tx_id(tx.transaction_id):
+                            continue
+                        if existing_t.transaction_type in ("refund_full", "refund_partial"):
+                            if existing_t.refund_allocations:
+                                for ea in existing_t.refund_allocations:
+                                    if normalize_tx_id(str(ea.get("tx_id") or "")) == orig_nid:
+                                        prior_ref_sum = quantize_money(prior_ref_sum + quantize_money(ea.get("amount") or ZERO))
+                            elif any(normalize_tx_id(r) == orig_nid for r in existing_t.related_transaction_ids):
+                                prior_ref_sum = quantize_money(prior_ref_sum + quantize_money(existing_t.verified_total))
+                        elif existing_t.transaction_type == "payment_reversal":
+                            if any(normalize_tx_id(r) == orig_nid for r in existing_t.related_transaction_ids):
+                                prior_rev_sum = quantize_money(prior_rev_sum + quantize_money(existing_t.verified_total))
+                cum_ref = quantize_money(max(ZERO, quantize_money(prior_ref_sum - prior_rev_sum)) + this_ref_amt)
+                if cum_ref > orig_cap:
+                    excess_amt = quantize_money(cum_ref - orig_cap)
+                    if not (tx.excess_refund_reason and tx.excess_refund_classification):
+                        report.add_error(
+                            f"EXCESS REFUND DETECTED on original Tx '{orig_nid}': cumulative refunds "
+                            f"({cum_ref:.2f} {tx.currency}) exceed original purchase ({orig_cap:.2f} {tx.currency}) "
+                            f"by {excess_amt:.2f} {tx.currency}. Supply explicit excess_refund_reason and "
+                            "excess_refund_classification to approve."
+                        )
+                    else:
+                        report.add_warning(
+                            f"Approved excess refund of {excess_amt:.2f} {tx.currency} against Tx '{orig_nid}' "
+                            f"classified as '{tx.excess_refund_classification}' ({tx.excess_refund_reason})."
+                        )
+
         if settlement_targets:
             applied_by_ob: Dict[Tuple[str, str], Decimal] = {}
             seen_target_events: set[Tuple[str, str, str]] = set()
             norm_cur_tx_id = normalize_tx_id(tx.transaction_id)
             total_settled_this_tx = ZERO
+            total_mit_cash_settled = ZERO
+            has_mit_cross_currency = False
             for st in settlement_targets:
                 is_forf = bool(st.get("is_forfeiture", False))
                 is_wo = bool(st.get("is_write_off", False))
+                is_rev = bool(st.get("is_reversal", False))
+                is_deny = bool(st.get("is_denial", False))
                 if is_forf and is_wo:
                     report.add_error(
-                        f"Settlement target for {st.get('obligation_id') or '?'} cannot set both "
-                        "is_forfeiture=True and is_write_off=True simultaneously."
+                        f"Settlement target for {st.get('obligation_id') or '?'} cannot set "
+                        "both is_forfeiture=True and is_write_off=True."
                     )
                     continue
-                ev_kind = "forfeiture" if is_forf else ("write_off" if is_wo else "settlement")
+                if sum(1 for fl in (is_forf, is_wo, is_rev, is_deny) if fl) > 1:
+                    report.add_error(
+                        f"Settlement target for {st.get('obligation_id') or '?'} cannot combine multiple "
+                        "adjustment flags (forfeiture/write_off/reversal/denial)."
+                    )
+                    continue
+                ev_kind = (
+                    "forfeiture"
+                    if is_forf
+                    else ("write_off" if is_wo else ("reversal" if is_rev else ("denial" if is_deny else "settlement")))
+                )
                 orig_tid = normalize_tx_id(str(st.get("original_tx_id") or ""))
                 ob_id = str(st.get("obligation_id") or "").strip()
                 ev_target_key = (orig_tid, ob_id, ev_kind)
@@ -1694,7 +2303,7 @@ def build_accounting_preview(
                         f"is already recorded on obligation '{ob_id}'."
                     )
                     continue
-                if ev_kind in ("forfeiture", "write_off") and any(
+                if ev_kind in ("forfeiture", "write_off", "reversal", "denial") and any(
                     a.event_type == ev_kind and normalize_tx_id(a.settlement_tx_id) == norm_cur_tx_id
                     for a in ob_obj.adjustments
                 ):
@@ -1707,11 +2316,14 @@ def build_accounting_preview(
                 if amt <= ZERO:
                     report.add_error(f"Settlement amount for {ob_id} must be positive, got {amt:.2f}.")
                     continue
-                if ob_obj.currency.upper() != tx.currency.upper():
+                allow_x_ccy = bool(st.get("allow_cross_currency", False))
+                if not allow_x_ccy and ob_obj.currency.upper() != tx.currency.upper():
                     report.add_error(
                         f"Settlement currency mismatch for {ob_id}: obligation is {ob_obj.currency}, "
                         f"settlement transaction is {tx.currency}."
                     )
+                if allow_x_ccy and ob_obj.currency.upper() != tx.currency.upper():
+                    has_mit_cross_currency = True
                 if tx.transaction_type == "money_in_transit_received" and ob_obj.obligation_type != "money_in_transit":
                     report.add_error(
                         f"Transaction 'money_in_transit_received' can only settle 'money_in_transit' obligations, "
@@ -1727,26 +2339,39 @@ def build_accounting_preview(
                         f"Transaction 'loan_repayment_paid' must settle a 'loan_payable' obligation, "
                         f"got '{ob_obj.obligation_type}' on {ob_id}."
                     )
-                if tx.transaction_type in ("refund_full", "refund_partial") and ob_obj.obligation_type != "refund_pending":
+                if tx.transaction_type in ("refund_full", "refund_partial") and ob_obj.obligation_type not in (
+                    "refund_pending",
+                    "chargeback_claim",
+                ):
                     report.add_error(
-                        f"Posted refund '{tx.transaction_type}' can only settle 'refund_pending' obligations, "
-                        f"got '{ob_obj.obligation_type}' on {ob_id}."
+                        f"Posted refund '{tx.transaction_type}' can only settle 'refund_pending' or "
+                        f"'chargeback_claim' obligations, got '{ob_obj.obligation_type}' on {ob_id}."
                     )
                 total_settled_this_tx = quantize_money(total_settled_this_tx + amt)
+                if ev_kind == "settlement":
+                    total_mit_cash_settled = quantize_money(total_mit_cash_settled + amt)
                 key = (orig_tid, ob_id)
-                applied_by_ob[key] = quantize_money(applied_by_ob.get(key, ZERO) + amt)
-                if applied_by_ob[key] > ob_obj.remaining_amount:
-                    report.add_error(
-                        f"Settlement amount ({applied_by_ob[key]:.2f} {ob_obj.currency}) exceeds "
-                        f"remaining balance ({ob_obj.remaining_amount:.2f} {ob_obj.currency}) on {ob_id}."
-                    )
+                if is_rev:
+                    if amt > ob_obj.settled_amount:
+                        report.add_error(
+                            f"Reversal amount ({amt:.2f} {ob_obj.currency}) exceeds settled balance "
+                            f"({ob_obj.settled_amount:.2f} {ob_obj.currency}) on {ob_id}."
+                        )
+                elif not is_deny:
+                    applied_by_ob[key] = quantize_money(applied_by_ob.get(key, ZERO) + amt)
+                    if applied_by_ob[key] > ob_obj.remaining_amount:
+                        report.add_error(
+                            f"Settlement amount ({applied_by_ob[key]:.2f} {ob_obj.currency}) exceeds "
+                            f"remaining balance ({ob_obj.remaining_amount:.2f} {ob_obj.currency}) on {ob_id}."
+                        )
             if (
                 tx.transaction_type == "money_in_transit_received"
-                and total_settled_this_tx != quantize_money(tx.verified_total)
+                and not has_mit_cross_currency
+                and total_mit_cash_settled != quantize_money(tx.verified_total)
             ):
                 report.add_error(
                     f"Money-in-transit arrival total ({quantize_money(tx.verified_total):.2f} {tx.currency}) "
-                    f"must equal sum of settled in-transit amounts ({total_settled_this_tx:.2f} {tx.currency})."
+                    f"must equal sum of settled in-transit cash amounts ({total_mit_cash_settled:.2f} {tx.currency})."
                 )
     except Exception as exc:
         report.add_error(
@@ -2195,6 +2820,7 @@ def commit_transaction(
     operator_mode: str = "manual",
     sync_master: bool = True,
     allow_revised_evidence_match: bool = False,
+    allow_closed_account_trailing: bool = False,
     simulate_interrupt_at_stage: Optional[str] = None,
     on_mutation_step: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
@@ -2313,6 +2939,7 @@ def commit_transaction(
             start_new_income_cycle=start_new_income_cycle,
             previous_income_cycle=previous_income_cycle,
             allow_revised_evidence_match=allow_revised_evidence_match,
+            allow_closed_account_trailing=allow_closed_account_trailing,
             _canonical_scan=pre_scan,
         )
         if not locked_preview["validation"]["ok"]:
@@ -2610,6 +3237,9 @@ def commit_transaction(
                         settled_amount=quantize_money(st["amount"]),
                         is_forfeiture=bool(st.get("is_forfeiture", False)),
                         is_write_off=bool(st.get("is_write_off", False)),
+                        is_reversal=bool(st.get("is_reversal", False)),
+                        is_denial=bool(st.get("is_denial", False)),
+                        allow_cross_currency=bool(st.get("allow_cross_currency", False)),
                         note=str(st.get("note") or ""),
                     )
                     settlement_results.append(res)

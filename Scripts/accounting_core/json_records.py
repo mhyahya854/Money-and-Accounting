@@ -66,6 +66,7 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
             "bank_timestamp": tx.bank_timestamp,
             "bank_timezone": tx.bank_timezone,
             **({"posting_date": tx.posting_date.isoformat()} if tx.posting_date is not None else {}),
+            **({"dst_ambiguity_status": tx.dst_ambiguity_status} if tx.dst_ambiguity_status else {}),
         },
         "location": {
             "country": tx.country,
@@ -86,12 +87,25 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
                 if tx.attribution_confirmed
                 else {}
             ),
+            **({"pending_hold_id": tx.pending_hold_id} if tx.pending_hold_id else {}),
+            **({"late_capture_flag": True} if tx.late_capture_flag else {}),
+            **({"instruction_reference": tx.instruction_reference} if tx.instruction_reference else {}),
         },
         "currency": tx.currency,
         "foreign_currency": {
             "purchase_currency": tx.purchase_currency,
             "purchase_amount": money_str(tx.purchase_amount) if tx.purchase_amount is not None else None,
             "exchange_rate": str(tx.exchange_rate) if tx.exchange_rate is not None else None,
+            **({"quoted_exchange_rate": str(tx.quoted_exchange_rate)} if tx.quoted_exchange_rate is not None else {}),
+            **({"fee_breakdown_status": tx.fee_breakdown_status} if tx.fee_breakdown_status else {}),
+            **(
+                {
+                    "fx_difference_amount": money_str(tx.fx_difference_amount),
+                    "fx_difference_currency": tx.fx_difference_currency or tx.currency,
+                }
+                if tx.fx_difference_amount is not None
+                else {}
+            ),
         },
         "amounts": {
             "receipt_subtotal": money_str(tx.receipt_subtotal) if tx.receipt_subtotal is not None else None,
@@ -102,6 +116,10 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
             "receipt_rounding_adjustment": money_str(tx.receipt_rounding_adjustment),
             "verified_total": money_str(tx.verified_total),
             "bank_deduction": money_str(tx.bank_deduction) if tx.bank_deduction is not None else None,
+            **({"tip_amount": money_str(tx.tip_amount)} if tx.tip_amount is not None else {}),
+            **({"excess_refund_reason": tx.excess_refund_reason} if tx.excess_refund_reason else {}),
+            **({"excess_refund_classification": tx.excess_refund_classification} if tx.excess_refund_classification else {}),
+            **({"refund_allocations": list(tx.refund_allocations)} if tx.refund_allocations else {}),
         },
         "balances": {
             "balance_before": money_str(tx.balance_before),
@@ -124,6 +142,7 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
                 if tx.event_leg_count is not None
                 else {}
             ),
+            **({"cross_date_sweep": True} if tx.cross_date_sweep else {}),
         },
         "items": [item.to_dict() for item in tx.items],
         "related_transaction_ids": list(tx.related_transaction_ids),
@@ -137,6 +156,7 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
         "ocr_verification": dict(tx.ocr_verification),
         "owner_approval": dict(tx.owner_approval),
         "metadata_provenance": dict(tx.metadata_provenance),
+        **({"correction_history": list(tx.correction_history)} if tx.correction_history else {}),
     }
 
 
@@ -253,6 +273,13 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
             if amts.get("bank_deduction") is not None
             else None
         ),
+        tip_amount=(
+            quantize_money(amts["tip_amount"])
+            if amts.get("tip_amount") is not None
+            else None
+        ),
+        pending_hold_id=refs.get("pending_hold_id") or None,
+        late_capture_flag=bool(refs.get("late_capture_flag", False)),
         purchase_currency=fx.get("purchase_currency"),
         purchase_amount=(
             quantize_money(fx["purchase_amount"])
@@ -262,6 +289,25 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         exchange_rate=(
             to_decimal(fx["exchange_rate"]) if fx.get("exchange_rate") is not None else None
         ),
+        quoted_exchange_rate=(
+            to_decimal(fx["quoted_exchange_rate"])
+            if fx.get("quoted_exchange_rate") is not None
+            else None
+        ),
+        fee_breakdown_status=fx.get("fee_breakdown_status") or None,
+        fx_difference_amount=(
+            quantize_money(fx["fx_difference_amount"])
+            if fx.get("fx_difference_amount") is not None
+            else None
+        ),
+        fx_difference_currency=fx.get("fx_difference_currency") or None,
+        excess_refund_reason=amts.get("excess_refund_reason") or None,
+        excess_refund_classification=amts.get("excess_refund_classification") or None,
+        refund_allocations=list(amts.get("refund_allocations") or []),
+        instruction_reference=refs.get("instruction_reference") or None,
+        cross_date_sweep=bool(trf.get("cross_date_sweep", False)),
+        dst_ambiguity_status=ts.get("dst_ambiguity_status") or None,
+        correction_history=list(data.get("correction_history") or []),
         flow_direction=str(data.get("flow_direction") or ""),
         counterparty_account_id=trf.get("counterparty_account_id"),
         counterparty_account_display=trf.get("counterparty_account_display"),
@@ -603,6 +649,14 @@ def merge_and_sync_json_from_excel(
             excel_tx.evidence = existing_json_tx.evidence
         if existing_json_tx.evidence_revisions and not excel_tx.evidence_revisions:
             excel_tx.evidence_revisions = list(existing_json_tx.evidence_revisions)
+        if existing_json_tx.correction_history and not excel_tx.correction_history:
+            excel_tx.correction_history = list(existing_json_tx.correction_history)
+        if existing_json_tx.excess_refund_reason and not excel_tx.excess_refund_reason:
+            excel_tx.excess_refund_reason = existing_json_tx.excess_refund_reason
+        if existing_json_tx.items and len(existing_json_tx.items) == len(excel_tx.items):
+            for ex_it, js_it in zip(excel_tx.items, existing_json_tx.items):
+                if js_it.service_date and not ex_it.service_date:
+                    ex_it.service_date = js_it.service_date
         if existing_json_tx.ocr_verification:
             excel_tx.ocr_verification = existing_json_tx.ocr_verification
         if existing_json_tx.owner_approval:

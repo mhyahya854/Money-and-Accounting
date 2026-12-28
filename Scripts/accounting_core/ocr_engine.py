@@ -607,8 +607,12 @@ BANK_RECIPIENT_RE = re.compile(
 )
 DECLINED_PAYMENT_RE = re.compile(
     r"\b(?<!not\s)(?:payment\s+declined|transaction\s+declined|card\s+declined|"
-    r"status\s*[:\-]\s*declined|declined\s+transaction|authorization\s+failed|"
-    r"authorisation\s+failed|payment\s+failed|transaction\s+failed|insufficient\s+funds)\b",
+    r"status\s*[:\-]\s*(?:declined|void(?:ed)?|cancelled|canceled|reversed)|"
+    r"declined\s+transaction|authorization\s+(?:failed|void(?:ed)?|cancelled|canceled|reversed)|"
+    r"authorisation\s+(?:failed|void(?:ed)?|cancelled|canceled|reversed)|"
+    r"transaction\s+(?:failed|void(?:ed)?|cancelled|canceled)|"
+    r"payment\s+(?:failed|void(?:ed)?)|voided\s+(?:transaction|sale|authorization)|"
+    r"insufficient\s+funds)\b",
     re.IGNORECASE,
 )
 # Matches: "2 x Milk 1L @ 10.00  20.00" or "2x Milk 20.00" or "Rice 1kg 50.00"

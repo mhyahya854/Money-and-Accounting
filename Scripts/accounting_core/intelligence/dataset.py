@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ..constants import (
     CLOSED_OBLIGATION_STATUSES,
     IN_TRANSIT_TRANSACTION_TYPES,
+    NON_SPENDABLE_ACCOUNT_TYPES,
     SCHEMA_VERSION,
     TRANSFER_TRANSACTION_TYPES,
     is_date_canonical,
@@ -137,6 +138,8 @@ RECEIVABLE_OBLIGATION_TYPES = frozenset(
         "deposit_recoverable",
         "money_in_transit",
         "refund_pending",
+        "recovery_claim",
+        "chargeback_claim",
     }
 )
 
@@ -146,10 +149,11 @@ PAYABLE_OBLIGATION_TYPES = frozenset(
         "loan_payable",
         "advance_held",
         "deposit_repayable",
+        "provisional_credit",
     }
 )
 
-HELD_FUNDS_OBLIGATION_TYPES = frozenset({"advance_held", "deposit_repayable"})
+HELD_FUNDS_OBLIGATION_TYPES = frozenset({"advance_held", "deposit_repayable", "provisional_credit"})
 
 
 def q2(value: Decimal | int | str) -> Decimal:
@@ -269,9 +273,11 @@ class TxSpendingEffect:
     friend_share: Decimal
     refunded_amount: Decimal
     non_expenditure_amount: Decimal
-    movement_class: str  # spending | income | transfer | loan | deposit | reimbursement | refund | gift_received
+    movement_class: str  # spending | income | transfer | loan | deposit | reimbursement | refund | gift_received | reversal
     is_essential: Optional[bool]
     is_financial_charge: bool
+    excess_refund_amount: Decimal = D_ZERO
+    fx_difference_amount: Optional[Decimal] = None
 
 
 @dataclass
@@ -436,10 +442,13 @@ class IntelligenceDataset:
                     "total_verified_cash": D_ZERO,
                     "physical_cash_balance": D_ZERO,
                     "bank_and_ewallet_balance": D_ZERO,
+                    "restricted_credit_balance": D_ZERO,
                     "has_known_balance": False,
                     "has_known_physical_cash": False,
                     "has_known_bank_or_ewallet": False,
+                    "has_known_restricted_credit": False,
                     "known_accounts": [],
+                    "restricted_credit_accounts": [],
                     "unknown_balance_accounts": [],
                 },
             )
@@ -449,6 +458,13 @@ class IntelligenceDataset:
                 "account_type": acc.account_type,
                 "status": acc.status,
             }
+            if acc.account_type in NON_SPENDABLE_ACCOUNT_TYPES:
+                # Restricted Credit (store credit / gift card), Credit Cards, and Escrow NEVER inflate spendable bank/cash!
+                if acc.account_type == "Restricted Credit" and bal is not None:
+                    slot["restricted_credit_balance"] = q2(slot["restricted_credit_balance"] + bal)
+                    slot["has_known_restricted_credit"] = True
+                    slot["restricted_credit_accounts"].append({**acc_meta, "balance": bal})
+                continue
             if bal is None:
                 slot["unknown_balance_accounts"].append(acc_meta)
             else:
@@ -468,9 +484,11 @@ class IntelligenceDataset:
                 "total_verified_cash": s["total_verified_cash"] if s["has_known_balance"] else None,
                 "physical_cash_balance": s["physical_cash_balance"] if s["has_known_physical_cash"] else None,
                 "bank_and_ewallet_balance": s["bank_and_ewallet_balance"] if s["has_known_bank_or_ewallet"] else None,
+                "restricted_credit_balance": s["restricted_credit_balance"] if s["has_known_restricted_credit"] else None,
                 "balances_known": s["has_known_balance"],
                 "all_active_balances_known": s["has_known_balance"] and len(s["unknown_balance_accounts"]) == 0,
                 "known_accounts": s["known_accounts"],
+                "restricted_credit_accounts": s["restricted_credit_accounts"],
                 "unknown_balance_accounts": s["unknown_balance_accounts"],
             }
         return out
@@ -479,6 +497,8 @@ class IntelligenceDataset:
         totals: Dict[str, Decimal] = {}
         for acc in self.accounts:
             if active_only and acc.status != "Active":
+                continue
+            if acc.account_type in NON_SPENDABLE_ACCOUNT_TYPES:
                 continue
             bal = self.account_balances.get(acc.account_id)
             if bal is None:
@@ -722,6 +742,8 @@ def evaluate_obligation_state_as_of(
                 dated_forf_as_of += a_amt
             elif ev_type == "write_off":
                 dated_woff_as_of += a_amt
+            elif ev_type == "reversal":
+                settled = max(D_ZERO, q2(settled - a_amt))
             if active_adjustments is None:
                 active_adjustments = []
             active_adjustments.append(a)
@@ -775,6 +797,8 @@ def evaluate_obligation_state_as_of(
         st = "RESOLVED"
     elif settled > D_ZERO or eff_forf > D_ZERO or eff_woff > D_ZERO:
         st = "PARTIALLY RESOLVED"
+    elif active_adjustments and any(a.event_type == "denial" for a in active_adjustments):
+        st = "DENIED"
     else:
         st = "UNRESOLVED"
 
@@ -902,6 +926,18 @@ def evaluate_obligation_as_of(
     return st.settled_amount, st.remaining_amount, st.status, st.has_historical_adjustment_uncertainty
 
 
+def _refund_applies_to_purchase_leg(tx: TransactionRecord, rtx: TransactionRecord) -> bool:
+    """Scope linked refunds/reversals to the matching leg of a multi-leg (e.g. split-tender) purchase."""
+    if tx.event_leg_count is None or tx.event_leg_count <= 1:
+        return True
+    if rtx.account_id == tx.account_id:
+        return True
+    sibling_accs = sorted(set(tx.event_account_ids or ()))
+    if rtx.account_id in sibling_accs:
+        return False
+    return (not sibling_accs) or (tx.account_id == sibling_accs[0])
+
+
 def classify_tx_spending(
     tx: TransactionRecord,
     *,
@@ -947,21 +983,69 @@ def classify_tx_spending(
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "deposit", None, False)
     if tt in REIMBURSEMENT_SETTLEMENT_TYPES:
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "reimbursement", None, False)
+    if tt == "payment_reversal":
+        # Reversing a bounced cheque or withdrawing a provisional chargeback credit is not spending
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "reversal", None, False)
     if tt == "refund_pending":
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "pending_refund", None, False)
     if tt in REFUND_TRANSACTION_TYPES:
-        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, amt, amt, "refund", None, False)
+        return TxSpendingEffect(
+            D_ZERO,
+            D_ZERO,
+            D_ZERO,
+            amt,
+            amt,
+            "refund",
+            None,
+            False,
+            fx_difference_amount=tx.fx_difference_amount,
+        )
     if tt in GIFT_RECEIVED_TYPES:
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "gift_received", None, False)
 
-    # Compute linked refunds in the same currency occurring on or before as_of_date
+    # Compute net linked refunds (subtracting linked payment_reversals such as withdrawn provisional
+    # chargeback credits: Scenario 027/028) occurring on or before as_of_date
     linked_refund = D_ZERO
+    fx_diff_accum: Optional[Decimal] = None
+    norm_this_id = normalize_tx_id(tx.transaction_id)
     if refunds_by_original_tx:
         for ref_entry in refunds_by_original_tx.get(tx.transaction_id, ()):
             if as_of_date is not None and ref_entry.tx.local_date > as_of_date:
                 continue
-            if ref_entry.tx.currency.upper() == tx.currency.upper():
-                linked_refund = q2(linked_refund + q2(ref_entry.tx.verified_total))
+            rtx = ref_entry.tx
+            if not _refund_applies_to_purchase_leg(tx, rtx):
+                continue
+            if rtx.transaction_type == "payment_reversal":
+                if rtx.currency.upper() == tx.currency.upper():
+                    linked_refund = q2(linked_refund - q2(rtx.verified_total))
+                continue
+            if rtx.currency.upper() == tx.currency.upper():
+                if rtx.refund_allocations:
+                    alloc_amt = q2(
+                        sum(
+                            (
+                                q2(a["amount"])
+                                for a in rtx.refund_allocations
+                                if normalize_tx_id(str(a.get("tx_id") or "")) == norm_this_id
+                            ),
+                            D_ZERO,
+                        )
+                    )
+                    linked_refund = q2(linked_refund + alloc_amt)
+                else:
+                    linked_refund = q2(linked_refund + q2(rtx.verified_total))
+                if rtx.fx_difference_amount is not None:
+                    fx_diff_accum = q2((fx_diff_accum or D_ZERO) + q2(rtx.fx_difference_amount))
+            elif (
+                rtx.purchase_currency
+                and rtx.purchase_currency.upper() == tx.currency.upper()
+                and rtx.purchase_amount is not None
+            ):
+                # Cross-currency refund whose merchant/original currency matches the purchase currency (021/022)
+                linked_refund = q2(linked_refund + q2(rtx.purchase_amount))
+                if rtx.fx_difference_amount is not None:
+                    fx_diff_accum = q2((fx_diff_accum or D_ZERO) + q2(rtx.fx_difference_amount))
+    linked_refund = max(D_ZERO, linked_refund)
 
     # Friend's share fronted by owner (receivable_shared / subscription_shared) is NOT personal consumption.
     # Also capture explicit "Shared Payments" item rows (handles advance-funded shared subscriptions where
@@ -1024,9 +1108,31 @@ def classify_tx_spending(
         recoverable_deposit_share = min(amt, max(recoverable_deposit_share, dep_item_share))
 
     # Standard outgoing spending (purchase, shared_payment_i_paid, subscription_*, treat, gifts given, financial_charge)
+    # Also recognize realized non-monetary financial charges (e.g. intermediary fee retained out of a rejected remittance: 033)
+    if tt == "financial_charge" and tx.flow_direction == "non_monetary":
+        base_spendable = amt
+        applied_ref = min(base_spendable, linked_refund)
+        excess_ref = max(D_ZERO, q2(linked_refund - base_spendable))
+        net = q2(base_spendable - applied_ref)
+        return TxSpendingEffect(
+            gross_outflow=D_ZERO,
+            personal_net_spend=net,
+            friend_share=D_ZERO,
+            refunded_amount=applied_ref,
+            non_expenditure_amount=D_ZERO,
+            movement_class="spending",
+            is_essential=False,
+            is_financial_charge=True,
+            excess_refund_amount=excess_ref,
+            fx_difference_amount=fx_diff_accum,
+        )
+
     gross = amt if tx.flow_direction == "outgoing" else D_ZERO
-    net = max(D_ZERO, q2(gross - friend_share - recoverable_deposit_share - linked_refund))
-    if recoverable_deposit_share > D_ZERO and net == D_ZERO and friend_share == D_ZERO and linked_refund == D_ZERO:
+    base_spendable = max(D_ZERO, q2(gross - friend_share - recoverable_deposit_share))
+    applied_ref = min(base_spendable, linked_refund)
+    excess_ref = max(D_ZERO, q2(linked_refund - base_spendable))
+    net = q2(base_spendable - applied_ref)
+    if recoverable_deposit_share > D_ZERO and net == D_ZERO and friend_share == D_ZERO and applied_ref == D_ZERO:
         return TxSpendingEffect(
             gross_outflow=D_ZERO,
             personal_net_spend=D_ZERO,
@@ -1041,11 +1147,13 @@ def classify_tx_spending(
         gross_outflow=gross,
         personal_net_spend=net,
         friend_share=friend_share,
-        refunded_amount=linked_refund,
+        refunded_amount=applied_ref,
         non_expenditure_amount=recoverable_deposit_share,
         movement_class="spending",
         is_essential=is_ess,
         is_financial_charge=is_fin_charge,
+        excess_refund_amount=excess_ref,
+        fx_difference_amount=fx_diff_accum,
     )
 
 
@@ -1645,7 +1753,38 @@ def build_dataset_from_records(
     refunds_by_orig: Dict[str, List[TxEntry]] = {}
     unlinked_refunds: List[TxEntry] = []
     for e in canonical:
+        if e.tx.transaction_type == "payment_reversal":
+            # Attach provisional credit clawbacks / refund reversals to the linked original purchase (027/028)
+            for rid in e.tx.related_transaction_ids:
+                if rid in canonical_by_id and rid != e.tx.transaction_id:
+                    orig_t = canonical_by_id[rid].tx
+                    if orig_t.transaction_type not in REFUND_TRANSACTION_TYPES and orig_t.transaction_type != "refund_pending":
+                        refunds_by_orig.setdefault(rid, []).append(e)
+                        break
+            continue
         if e.tx.transaction_type in REFUND_TRANSACTION_TYPES:
+            # Scenario 030: If explicit multi-purchase refund_allocations exist, attach to EVERY allocated purchase!
+            if e.tx.refund_allocations:
+                attached_any = False
+                for alloc in e.tx.refund_allocations:
+                    raw_tid = str(alloc.get("tx_id") or "").strip()
+                    matched_orig_key = next(
+                        (
+                            cid
+                            for cid in canonical_by_id
+                            if normalize_tx_id(cid) == normalize_tx_id(raw_tid)
+                            and cid != e.tx.transaction_id
+                            and canonical_by_id[cid].tx.transaction_type != "refund_pending"
+                        ),
+                        None,
+                    )
+                    if matched_orig_key is not None:
+                        refunds_by_orig.setdefault(matched_orig_key, []).append(e)
+                        attached_any = True
+                if not attached_any:
+                    unlinked_refunds.append(e)
+                continue
+
             linked = [rid for rid in e.tx.related_transaction_ids if rid in canonical_by_id and rid != e.tx.transaction_id]
             target_orig_id: Optional[str] = None
             for rid in linked:
@@ -1874,6 +2013,10 @@ def personal_item_weights(
         if item_patterns:
             for ref_entry in linked_refs:
                 rtx = ref_entry.tx
+                if rtx.transaction_type == "payment_reversal":
+                    continue
+                if not _refund_applies_to_purchase_leg(tx, rtx):
+                    continue
                 if as_of_date is not None and rtx.local_date > as_of_date:
                     continue
                 if rtx.currency.upper() != tx_ccy:
