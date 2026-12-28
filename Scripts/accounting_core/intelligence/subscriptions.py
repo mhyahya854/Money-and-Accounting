@@ -178,6 +178,180 @@ def _serialize_recur_config(rc: RecurConfig) -> Dict[str, Any]:
         "end_occurrences": rc.end_occurrences,
         "skip_weekend": rc.skip_weekend,
         "weekend_solve_mode": rc.weekend_solve_mode,
+        "holidays": [h.isoformat() for h in rc.holidays],
+    }
+
+
+def match_renewal_payments_to_invoices(
+    invoices: Sequence[Dict[str, Any]],
+    payments: Sequence[Dict[str, Any]],
+    *,
+    currency: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Match renewal payments (including late retries after next invoice generation) to their actual
+    billing-period invoices and flag duplicate invoices for the same renewal period (Scenarios 077, 079).
+
+    Adapted conceptually from Kill Bill's invoice/payment allocation lifecycle (Apache-2.0 reference;
+    independently implemented offline with exact Decimal arithmetic).
+    """
+    parsed_invs: List[Dict[str, Any]] = []
+    for idx, raw_inv in enumerate(invoices):
+        if not isinstance(raw_inv, dict):
+            continue
+        inv_id = str(raw_inv.get("invoice_id") or f"INV-{idx + 1:03d}").strip()
+        inv_ccy = str(raw_inv.get("currency") or currency or "").strip().upper() or None
+        ps = _parse_optional_iso_date(raw_inv.get("billing_period_start") or raw_inv.get("period_start"))
+        pe = _parse_optional_iso_date(raw_inv.get("billing_period_end") or raw_inv.get("period_end"))
+        due = _parse_optional_iso_date(raw_inv.get("due_date") or raw_inv.get("issued_date"))
+        amt = q2(raw_inv.get("amount") or D_ZERO, currency=inv_ccy)
+        parsed_invs.append(
+            {
+                "invoice_id": inv_id,
+                "currency": inv_ccy,
+                "billing_period_start": ps,
+                "billing_period_end": pe,
+                "due_date": due,
+                "amount": amt,
+                "paid_amount": D_ZERO,
+                "matched_payment_ids": [],
+                "failed_payment_ids": [],
+                "status": "open",
+            }
+        )
+
+    parsed_invs.sort(
+        key=lambda x: (
+            x["billing_period_start"] or x["due_date"] or date.max,
+            x["billing_period_end"] or date.max,
+            x["invoice_id"],
+        )
+    )
+
+    # Scenario 079: Detect duplicate invoices targeting the same renewal billing period
+    by_period_key: Dict[Tuple[Optional[date], Optional[date]], List[Dict[str, Any]]] = defaultdict(list)
+    for inv in parsed_invs:
+        if inv["billing_period_start"] is not None or inv["billing_period_end"] is not None:
+            by_period_key[(inv["billing_period_start"], inv["billing_period_end"])].append(inv)
+
+    duplicate_invoice_groups: List[Dict[str, Any]] = []
+    duplicate_inv_ids: set[str] = set()
+    for (ps, pe), grp in sorted(by_period_key.items(), key=lambda kv: (kv[0][0] or date.max, kv[0][1] or date.max)):
+        if len(grp) >= 2:
+            ids = [g["invoice_id"] for g in grp]
+            duplicate_inv_ids.update(ids)
+            duplicate_invoice_groups.append(
+                {
+                    "billing_period_start": ps.isoformat() if ps else None,
+                    "billing_period_end": pe.isoformat() if pe else None,
+                    "invoice_ids": ids,
+                    "amounts": [money_str(g["amount"], currency=g["currency"]) for g in grp],
+                    "requires_owner_review": True,
+                    "reason": (
+                        f"{len(grp)} invoices ({', '.join(ids)}) cover the same renewal billing period "
+                        f"{ps.isoformat() if ps else '?'}..{pe.isoformat() if pe else '?'}; "
+                        "flagged as ambiguous and deduplicated in recurring forecasts."
+                    ),
+                }
+            )
+
+    failed_attempts: List[Dict[str, Any]] = []
+    unmatched_payments: List[Dict[str, Any]] = []
+    inv_by_id = {inv["invoice_id"]: inv for inv in parsed_invs}
+
+    def _pay_sort_key(p: Dict[str, Any]) -> Tuple[date, str]:
+        pd = _parse_optional_iso_date(p.get("date") or p.get("local_date")) or date.max
+        pid = str(p.get("transaction_id") or p.get("payment_id") or "")
+        return (pd, pid)
+
+    for raw_pay in sorted((p for p in payments if isinstance(p, dict)), key=_pay_sort_key):
+        pid = str(raw_pay.get("transaction_id") or raw_pay.get("payment_id") or "").strip() or "PAY"
+        p_ccy = str(raw_pay.get("currency") or currency or "").strip().upper() or None
+        p_date = _parse_optional_iso_date(raw_pay.get("date") or raw_pay.get("local_date"))
+        p_amt = q2(raw_pay.get("amount") or D_ZERO, currency=p_ccy)
+        p_status = str(raw_pay.get("status") or "posted").strip().lower()
+        target_inv_id = str(raw_pay.get("invoice_id") or "").strip() or None
+        p_ps = _parse_optional_iso_date(raw_pay.get("billing_period_start") or raw_pay.get("period_start"))
+        p_pe = _parse_optional_iso_date(raw_pay.get("billing_period_end") or raw_pay.get("period_end"))
+
+        if p_status in ("failed", "declined", "rejected", "returned", "reversed"):
+            failed_attempts.append(
+                {
+                    "payment_id": pid,
+                    "date": p_date.isoformat() if p_date else None,
+                    "amount": money_str(p_amt, currency=p_ccy),
+                    "status": p_status,
+                    "invoice_id": target_inv_id,
+                }
+            )
+            if target_inv_id and target_inv_id in inv_by_id:
+                inv_by_id[target_inv_id]["failed_payment_ids"].append(pid)
+            continue
+
+        # Scenario 077: Match successful payment/retry to its exact billing-period invoice
+        chosen: Optional[Dict[str, Any]] = None
+        if target_inv_id and target_inv_id in inv_by_id:
+            chosen = inv_by_id[target_inv_id]
+        elif p_ps is not None or p_pe is not None:
+            for inv in parsed_invs:
+                if inv["status"] != "paid" and inv["billing_period_start"] == p_ps and inv["billing_period_end"] == p_pe:
+                    chosen = inv
+                    break
+        if chosen is None:
+            # FIFO oldest unpaid invoice whose remaining balance matches payment amount
+            for inv in parsed_invs:
+                rem = q2(inv["amount"] - inv["paid_amount"], currency=inv["currency"])
+                if rem > D_ZERO and rem == p_amt:
+                    chosen = inv
+                    break
+        if chosen is None:
+            for inv in parsed_invs:
+                rem = q2(inv["amount"] - inv["paid_amount"], currency=inv["currency"])
+                if rem > D_ZERO:
+                    chosen = inv
+                    break
+
+        if chosen is None:
+            unmatched_payments.append(
+                {
+                    "payment_id": pid,
+                    "date": p_date.isoformat() if p_date else None,
+                    "amount": money_str(p_amt, currency=p_ccy),
+                    "reason": "no_open_invoice_found",
+                }
+            )
+            continue
+
+        chosen["paid_amount"] = q2(chosen["paid_amount"] + p_amt, currency=chosen["currency"])
+        chosen["matched_payment_ids"].append(pid)
+        chosen["status"] = "paid" if chosen["paid_amount"] >= chosen["amount"] else "partial"
+
+    serialized_invs = [
+        {
+            "invoice_id": inv["invoice_id"],
+            "currency": inv["currency"],
+            "billing_period_start": inv["billing_period_start"].isoformat() if inv["billing_period_start"] else None,
+            "billing_period_end": inv["billing_period_end"].isoformat() if inv["billing_period_end"] else None,
+            "due_date": inv["due_date"].isoformat() if inv["due_date"] else None,
+            "amount": money_str(inv["amount"], currency=inv["currency"]),
+            "paid_amount": money_str(inv["paid_amount"], currency=inv["currency"]),
+            "remaining_amount": money_str(max(D_ZERO, q2(inv["amount"] - inv["paid_amount"], currency=inv["currency"])), currency=inv["currency"]),
+            "status": inv["status"],
+            "matched_payment_ids": list(inv["matched_payment_ids"]),
+            "failed_payment_ids": list(inv["failed_payment_ids"]),
+            "is_duplicate_period_invoice": inv["invoice_id"] in duplicate_inv_ids,
+        }
+        for inv in parsed_invs
+    ]
+
+    unique_period_count = len(by_period_key) if by_period_key else len(parsed_invs)
+    return {
+        "invoices": serialized_invs,
+        "failed_attempts": failed_attempts,
+        "unmatched_payments": unmatched_payments,
+        "duplicate_invoice_ambiguity": bool(duplicate_invoice_groups),
+        "duplicate_invoice_groups": duplicate_invoice_groups,
+        "requires_owner_review": bool(duplicate_invoice_groups or unmatched_payments),
+        "deduplicated_renewal_period_count": unique_period_count,
     }
 
 
@@ -657,8 +831,35 @@ def _collect_owner_configured_entries(
             continue
         seen_ids.add(dedup_k)
 
-        rc, cad_from_rc = parse_recur_config_dict(raw.get("recurrence") or raw)
-        cad_explicit = str(raw.get("cadence") or cad_from_rc or "").strip().lower() or None
+        # Scenario 075: Effective-dated schedule_rule_history
+        schedule_rule_history: List[Dict[str, Any]] = []
+        eff_rc_source = raw.get("recurrence") or raw
+        eff_cad_raw = raw.get("cadence")
+        raw_srh = raw.get("schedule_rule_history")
+        if isinstance(raw_srh, (list, tuple)):
+            best_sr_d: Optional[date] = None
+            for sr in raw_srh:
+                if not isinstance(sr, dict):
+                    continue
+                eff_d = _parse_optional_iso_date(sr.get("effective_date"))
+                sr_rc, sr_cad = parse_recur_config_dict(sr.get("recurrence") or sr)
+                if eff_d is not None and eff_d <= effective_as_of:
+                    schedule_rule_history.append(
+                        {
+                            "effective_date": eff_d.isoformat(),
+                            "cadence": str(sr.get("cadence") or sr_cad or (sr_rc.frequency if sr_rc else "")).strip().lower() or None,
+                            "recurrence_rule": _serialize_recur_config(sr_rc) if sr_rc is not None else None,
+                        }
+                    )
+                    if best_sr_d is None or eff_d >= best_sr_d:
+                        best_sr_d = eff_d
+                        eff_rc_source = sr.get("recurrence") or sr
+                        if sr.get("cadence"):
+                            eff_cad_raw = sr.get("cadence")
+            schedule_rule_history.sort(key=lambda x: x["effective_date"])
+
+        rc, cad_from_rc = parse_recur_config_dict(eff_rc_source)
+        cad_explicit = str(eff_cad_raw or cad_from_rc or "").strip().lower() or None
         if cad_from_rc is not None and (not cad_explicit or cad_explicit not in _CADENCE_BY_NAME):
             cad_explicit = cad_from_rc
         elif cad_explicit and cad_explicit not in _CADENCE_BY_NAME and cad_explicit != "daily":
@@ -672,6 +873,8 @@ def _collect_owner_configured_entries(
             or raw.get("paid_date")
             or raw.get("settled_on")
         )
+        # Scenario 073: Distinguish cancellation date vs service end date (active until end of paid term)
+        service_end_date = _parse_optional_iso_date(raw.get("service_end_date") or raw.get("term_end_date"))
         raw_status = str(raw.get("status") or "").strip().lower()
         if cancelled_on is not None:
             is_cancelled_as_of = cancelled_on <= effective_as_of
@@ -686,14 +889,144 @@ def _collect_owner_configured_entries(
         else:
             is_cancelled_as_of = False
 
+        # Scenario 074: Pause periods and effective-dated price history
+        pause_periods_parsed: List[Dict[str, Any]] = []
+        active_pause_period: Optional[Dict[str, Any]] = None
+        for pp in (raw.get("pause_periods") or ()):
+            if not isinstance(pp, dict):
+                continue
+            ps = _parse_optional_iso_date(pp.get("start") or pp.get("start_date") or pp.get("paused_on"))
+            pe = _parse_optional_iso_date(pp.get("end") or pp.get("end_date") or pp.get("resumed_on"))
+            if ps is not None and ps <= effective_as_of:
+                rec_pp = {"start": ps.isoformat(), "end": pe.isoformat() if pe else None}
+                pause_periods_parsed.append(rec_pp)
+                if pe is None or effective_as_of <= pe:
+                    active_pause_period = rec_pp
+        is_paused_as_of = (active_pause_period is not None) or (raw_status == "paused" and not pause_periods_parsed)
+
+        # Scenario 074 / 080: Price history (effective as of cutoff vs upcoming future price steps)
+        effective_price_entry: Optional[Dict[str, Any]] = None
+        upcoming_price_changes: List[Dict[str, Any]] = []
+        best_ph_d: Optional[date] = None
+        for ph in (raw.get("price_history") or ()):
+            if not isinstance(ph, dict):
+                continue
+            phd = _parse_optional_iso_date(ph.get("effective_date"))
+            if phd is None:
+                continue
+            ph_amt = _parse_optional_money(ph.get("amount") if ph.get("amount") is not None else ph.get("expected_amount"))
+            ph_pers = _parse_optional_money(ph.get("personal_amount"))
+            ph_row = {
+                "effective_date": phd.isoformat(),
+                "amount": money_str(ph_amt, currency=ccy) if ph_amt is not None else None,
+                "personal_amount": money_str(ph_pers, currency=ccy) if ph_pers is not None else None,
+                "note": str(ph.get("note") or "").strip() or None,
+                "_amount_dec": ph_amt,
+                "_personal_dec": ph_pers,
+                "_date": phd,
+            }
+            if phd <= effective_as_of:
+                if best_ph_d is None or phd >= best_ph_d:
+                    best_ph_d = phd
+                    effective_price_entry = ph_row
+            else:
+                upcoming_price_changes.append(
+                    {k: v for k, v in ph_row.items() if not k.startswith("_")}
+                )
+        upcoming_price_changes.sort(key=lambda x: x["effective_date"])
+
+        # Scenario 078: Effective-dated payer & participant share history
+        active_payer_entry: Optional[Dict[str, Any]] = None
+        payer_history_parsed: List[Dict[str, Any]] = []
+        best_py_d: Optional[date] = None
+        for py in (raw.get("payer_history") or ()):
+            if not isinstance(py, dict):
+                continue
+            pyd = _parse_optional_iso_date(py.get("effective_date"))
+            if pyd is not None and pyd <= effective_as_of:
+                py_row = {
+                    "effective_date": pyd.isoformat(),
+                    "payer": str(py.get("payer") or "owner").strip(),
+                    "billing_role": str(py.get("billing_role") or "").strip() or None,
+                }
+                payer_history_parsed.append(py_row)
+                if best_py_d is None or pyd >= best_py_d:
+                    best_py_d = pyd
+                    active_payer_entry = py_row
+        payer_history_parsed.sort(key=lambda x: x["effective_date"])
+
+        active_share_entry: Optional[Dict[str, Any]] = None
+        share_history_parsed: List[Dict[str, Any]] = []
+        best_sh_d: Optional[date] = None
+        for sh in (raw.get("participant_share_history") or ()):
+            if not isinstance(sh, dict):
+                continue
+            shd = _parse_optional_iso_date(sh.get("effective_date"))
+            if shd is not None and shd <= effective_as_of:
+                o_sh = _parse_optional_money(sh.get("owner_share"))
+                raw_ps = sh.get("participant_shares") if isinstance(sh.get("participant_shares"), dict) else {}
+                clean_ps = {
+                    str(k).strip(): money_str(q2(v, currency=ccy), currency=ccy)
+                    for k, v in sorted(raw_ps.items())
+                    if str(k).strip() and v is not None
+                }
+                sh_row = {
+                    "effective_date": shd.isoformat(),
+                    "owner_share": money_str(o_sh, currency=ccy) if o_sh is not None else None,
+                    "participant_shares": clean_ps,
+                    "_owner_share_dec": o_sh,
+                }
+                share_history_parsed.append({k: v for k, v in sh_row.items() if not k.startswith("_")})
+                if best_sh_d is None or shd >= best_sh_d:
+                    best_sh_d = shd
+                    active_share_entry = sh_row
+        share_history_parsed.sort(key=lambda x: x["effective_date"])
+
+        # Scenario 076: Processor/merchant aliases
+        merchant_aliases_raw = [str(a).strip() for a in (raw.get("merchant_aliases") or ()) if str(a).strip()]
+        merchant_alias_keys = {normalize_key(a) for a in merchant_aliases_raw if normalize_key(a)}
+
+        # Scenario 071, 072, 077, 079, 080: Trial, contract, invoices, grace period & rent terms
+        trial_end_date = _parse_optional_iso_date(raw.get("trial_end_date"))
+        billing_timezone = str(raw.get("billing_timezone") or "").strip() or None
+        contract_id = str(raw.get("contract_id") or "").strip() or None
+        raw_invoices = [dict(inv) for inv in (raw.get("invoices") or ()) if isinstance(inv, dict)]
+        raw_failed_pays = [dict(fp) for fp in (raw.get("failed_payments") or raw.get("payment_attempts") or ()) if isinstance(fp, dict)]
+        raw_grace_days = raw.get("grace_period_days")
+        grace_period_days = int(raw_grace_days) if (isinstance(raw_grace_days, int) and not isinstance(raw_grace_days, bool) and raw_grace_days >= 0) else None
+        explicit_due_date = _parse_optional_iso_date(raw.get("due_date"))
+        explicit_grace_date = _parse_optional_iso_date(raw.get("grace_date"))
+        next_cycle_amount = _parse_optional_money(raw.get("next_cycle_amount"))
+        service_period_raw = raw.get("service_period") if isinstance(raw.get("service_period"), dict) else None
+        late_fee_tx_ids = {str(t).strip() for t in (raw.get("late_fee_transaction_ids") or ()) if str(t).strip()}
+
         tx_ids = {str(t).strip() for t in (raw.get("transaction_ids") or raw.get("posted_transaction_ids") or ()) if str(t).strip()}
         raw_lb = raw.get("lookback_days", DEFAULT_POSTED_LOOKBACK_DAYS)
         lb_days = max(0, min(30, raw_lb)) if (isinstance(raw_lb, int) and not isinstance(raw_lb, bool)) else DEFAULT_POSTED_LOOKBACK_DAYS
+
+        eff_exp_amt = (
+            effective_price_entry["_amount_dec"]
+            if (effective_price_entry is not None and effective_price_entry["_amount_dec"] is not None)
+            else _parse_optional_money(raw.get("expected_amount") if raw.get("expected_amount") is not None else raw.get("amount"))
+        )
+        eff_pers_amt = (
+            active_share_entry["_owner_share_dec"]
+            if (active_share_entry is not None and active_share_entry["_owner_share_dec"] is not None)
+            else (
+                effective_price_entry["_personal_dec"]
+                if (effective_price_entry is not None and effective_price_entry["_personal_dec"] is not None)
+                else _parse_optional_money(raw.get("personal_amount"))
+            )
+        )
+        participants_all = {str(p).strip() for p in (raw.get("participants") or ()) if str(p).strip()}
+        if active_share_entry is not None:
+            participants_all.update(active_share_entry["participant_shares"].keys())
 
         parsed.append(
             {
                 "source_kind": src_kind,
                 "config_id": cfg_id,
+                "contract_id": contract_id,
                 "service_key": skey,
                 "name": str(raw.get("name") or raw.get("service") or cfg_id).strip(),
                 "service_provider": str(raw.get("service_provider") or raw.get("merchant") or raw.get("name") or raw.get("service") or "").strip() or None,
@@ -704,20 +1037,43 @@ def _collect_owner_configured_entries(
                 "category": str(raw.get("category") or "Subscriptions").strip() or "Subscriptions",
                 "subcategory": str(raw.get("subcategory") or "Software").strip() or "Software",
                 "recur_config": rc,
+                "schedule_rule_history": schedule_rule_history,
                 "cadence": cad_explicit,
-                "expected_amount": _parse_optional_money(raw.get("expected_amount") if raw.get("expected_amount") is not None else raw.get("amount")),
-                "personal_amount": _parse_optional_money(raw.get("personal_amount")),
+                "expected_amount": eff_exp_amt,
+                "personal_amount": eff_pers_amt,
                 "reimbursable_amount": _parse_optional_money(raw.get("reimbursable_amount") or raw.get("friend_share")),
+                "effective_price_date": effective_price_entry["_date"] if effective_price_entry is not None else None,
+                "upcoming_price_changes": upcoming_price_changes,
                 "exact_date": bool(raw.get("exact_date", False)),
                 "lookback_days": lb_days,
                 "is_cancelled_as_of": is_cancelled_as_of,
                 "cancelled_on": cancelled_on.isoformat() if (cancelled_on is not None and is_cancelled_as_of) else None,
+                "service_end_date": service_end_date,
+                "is_paused_as_of": is_paused_as_of,
+                "pause_periods": pause_periods_parsed,
+                "active_pause_period": active_pause_period,
                 "confirmed_on": confirmed_on.isoformat() if confirmed_on is not None else None,
                 "transaction_ids": tx_ids,
                 "match_merchant": normalize_key(raw.get("match_merchant") or raw.get("service_provider")),
                 "match_description": normalize_key(raw.get("match_description") or raw.get("product_key")),
+                "merchant_aliases": merchant_aliases_raw,
+                "merchant_alias_keys": merchant_alias_keys,
                 "equivalent_service_group": str(raw.get("equivalent_service_group") or "").strip() or None,
-                "participants": sorted({str(p).strip() for p in (raw.get("participants") or ()) if str(p).strip()}),
+                "participants": sorted(participants_all),
+                "payer_history": payer_history_parsed,
+                "active_payer_entry": active_payer_entry,
+                "participant_share_history": share_history_parsed,
+                "active_share_entry": active_share_entry,
+                "trial_end_date": trial_end_date,
+                "billing_timezone": billing_timezone,
+                "invoices": raw_invoices,
+                "failed_payments": raw_failed_pays,
+                "grace_period_days": grace_period_days,
+                "due_date": explicit_due_date,
+                "grace_date": explicit_grace_date,
+                "next_cycle_amount": next_cycle_amount,
+                "service_period": service_period_raw,
+                "late_fee_transaction_ids": late_fee_tx_ids,
             }
         )
     return parsed
@@ -1320,10 +1676,24 @@ def _group_subscription_candidates(
             item_desc, prod_key = _primary_item_description(tx)
             m_key, _ = _clean_text_cached((tx.merchant or item_desc or tx.title or ""), text_cache)
             d_key, _ = _clean_text_cached((prod_key or item_desc or tx.title or ""), text_cache)
+            norm_tid = normalize_tx_id(tid)
             for cfg in owner_configs:
                 if cfg["currency"] != ccy:
                     continue
+                # Scenario 080: Keep separate late fees / financial charges distinct from contract base billing charges
+                lf_ids = cfg.get("late_fee_transaction_ids") or ()
+                if tid in lf_ids or (lf_ids and norm_tid in {normalize_tx_id(x) for x in lf_ids}):
+                    continue
+                if (
+                    tx.primary_category == "Financial Charges" or tx.transaction_type == "financial_charge"
+                ) and cfg["category"] != "Financial Charges":
+                    continue
                 if cfg["match_description"] and cfg["match_description"] == d_key:
+                    matched_cfg = cfg
+                    break
+                # Scenario 076: Processor-rename merchant aliases resolve to ONE subscription identity
+                alias_keys = cfg.get("merchant_alias_keys") or ()
+                if alias_keys and (m_key in alias_keys or d_key in alias_keys or normalize_key(tx.merchant or "") in alias_keys):
                     matched_cfg = cfg
                     break
                 if not cfg["match_description"] and (
@@ -1624,12 +1994,41 @@ def _evaluate_subscription_series(
         latest_personal = per_charge_metrics[-1]["personal"]
         latest_is_friend_paid = latest.tx.transaction_type == "shared_payment_friend_paid" if latest else False
         latest_is_treat = per_charge_metrics[-1]["has_treat"]
+        # Scenario 074 / 072: If an effective-dated price change takes effect after last observed charge
+        # (e.g., resuming from pause at a new price) or latest charge is a mid-cycle proration, anchor
+        # forward recurring expected amount to the effective configured plan price.
+        if owner_cfg is not None:
+            eff_pd = owner_cfg.get("effective_price_date")
+            latest_is_proration = bool(
+                latest is not None
+                and (
+                    "prorat" in f"{latest.tx.title or ''} {latest.tx.summary_description or ''}".lower()
+                    or any(
+                        "prorat" in f"{it.description} {it.note or ''}".lower()
+                        or (it.component_type or "").lower() in ("proration", "prorated_debit", "prorated_credit")
+                        for it in latest.tx.items
+                    )
+                )
+            )
+            if (eff_pd is not None and latest is not None and eff_pd > latest.tx.local_date) or (
+                latest_is_proration and owner_cfg["expected_amount"] is not None
+            ):
+                if owner_cfg["expected_amount"] is not None:
+                    latest_gross = owner_cfg["expected_amount"]
+                    if owner_cfg["personal_amount"] is not None:
+                        latest_personal = owner_cfg["personal_amount"]
+                    elif owner_cfg["reimbursable_amount"] is not None:
+                        latest_personal = max(D_ZERO, q2(latest_gross - owner_cfg["reimbursable_amount"], currency=ccy))
+                    else:
+                        latest_personal = latest_gross
+            if owner_cfg.get("active_share_entry") is not None and owner_cfg["active_share_entry"]["_owner_share_dec"] is not None:
+                latest_personal = owner_cfg["active_share_entry"]["_owner_share_dec"]
     elif owner_cfg is not None:
         latest_gross = owner_cfg["expected_amount"] if owner_cfg["expected_amount"] is not None else D_ZERO
         if owner_cfg["personal_amount"] is not None:
             latest_personal = owner_cfg["personal_amount"]
         elif owner_cfg["reimbursable_amount"] is not None:
-            latest_personal = max(D_ZERO, q2(latest_gross - owner_cfg["reimbursable_amount"]))
+            latest_personal = max(D_ZERO, q2(latest_gross - owner_cfg["reimbursable_amount"], currency=ccy))
         else:
             latest_personal = latest_gross
         latest_is_friend_paid = latest_is_treat = False
@@ -1649,6 +2048,15 @@ def _evaluate_subscription_series(
         else "owner_pays_all" if is_shared_sub
         else "individual"
     )
+    # Scenario 078: Apply effective-dated mid-month payer & participant share changes without duplicating identity
+    if owner_cfg is not None and owner_cfg.get("active_payer_entry") is not None:
+        ap = owner_cfg["active_payer_entry"]
+        if ap.get("billing_role"):
+            billing_role = ap["billing_role"]
+        elif ap.get("payer", "").lower() != "owner":
+            billing_role = "owner_reimburses_payer"
+        else:
+            billing_role = "owner_pays_all" if is_shared_sub else "individual"
 
     is_cancelled = bool(owner_cfg and owner_cfg["is_cancelled_as_of"]) or (
         active_rc is not None
@@ -1656,6 +2064,8 @@ def _evaluate_subscription_series(
         and active_rc.end_occurrences is not None
         and len(g_sorted) >= active_rc.end_occurrences
     )
+    service_end_d: Optional[date] = owner_cfg.get("service_end_date") if owner_cfg else None
+    is_paused = bool(owner_cfg and owner_cfg.get("is_paused_as_of") and not is_cancelled)
 
     obs_med_interval: Optional[int] = None
     if intervals and schedule_basis == "inferred_interval_days":
@@ -1665,10 +2075,17 @@ def _evaluate_subscription_series(
 
     expected_next: Optional[date] = None
     has_valid_cadence = cadence in _CADENCE_BY_NAME or active_rc is not None
-    if not is_cancelled and has_valid_cadence:
+    if not is_cancelled and not is_paused and has_valid_cadence:
         if latest is not None:
+            # If resumed after a pause period, advance next renewal past pause end date!
+            base_anchor_date = latest.tx.local_date
+            if owner_cfg and owner_cfg.get("pause_periods"):
+                for pp in owner_cfg["pause_periods"]:
+                    pe_d = _parse_optional_iso_date(pp.get("end"))
+                    if pe_d is not None and pe_d > base_anchor_date:
+                        base_anchor_date = pe_d
             expected_next = _next_renewal_date(
-                latest.tx.local_date,
+                base_anchor_date,
                 cadence,
                 anchor_day=cal_anchor_day,
                 start_date=pattern_start_d,
@@ -1683,7 +2100,7 @@ def _evaluate_subscription_series(
                     exact_date=bool(owner_cfg["exact_date"]) if owner_cfg else False,
                     lookback_days=owner_cfg["lookback_days"] if owner_cfg else DEFAULT_POSTED_LOOKBACK_DAYS,
                 )
-                posted_chk = [PostedScheduleTransaction(sid_chk, x.tx.local_date, x.tx.transaction_id, q2(x.tx.verified_total)) for x in g_sorted[-3:]]
+                posted_chk = [PostedScheduleTransaction(sid_chk, x.tx.local_date, x.tx.transaction_id, q2(x.tx.verified_total, currency=ccy)) for x in g_sorted[-3:]]
                 if is_schedule_occurrence_posted(spec_chk, expected_next, posted_chk):
                     expected_next = _next_renewal_date(
                         expected_next, cadence, anchor_day=cal_anchor_day, start_date=pattern_start_d,
@@ -1693,9 +2110,19 @@ def _evaluate_subscription_series(
             fut = get_schedule_dates(active_rc, start=active_rc.start, count=1)
             expected_next = fut[0] if fut else None
 
-    grace_days = max(5, (cadence_days or 30) // 5)
+    # Scenario 080: Honor explicit contract grace_period_days when configured
+    grace_days = (
+        owner_cfg["grace_period_days"]
+        if (owner_cfg is not None and owner_cfg.get("grace_period_days") is not None)
+        else max(5, (cadence_days or 30) // 5)
+    )
     if is_cancelled:
-        status, renewal_state, expected_next = "cancelled_confirmed", "ended_by_owner_confirmation", None
+        if service_end_d is not None and service_end_d > effective_as_of:
+            status, renewal_state, expected_next = "cancelled_active_until_term_end", "cancelled_active_until_service_end", None
+        else:
+            status, renewal_state, expected_next = "cancelled_confirmed", "ended_by_owner_confirmation", None
+    elif is_paused:
+        status, renewal_state, expected_next = "paused", "paused_by_owner", None
     elif cadence == "unknown" and len(g_sorted) <= 1 and not has_owner_cfg:
         status, renewal_state, expected_next = "insufficient_evidence", "insufficient_observations", None
     elif cadence in ("unknown", "irregular"):
@@ -1715,7 +2142,7 @@ def _evaluate_subscription_series(
     has_established_cost = (
         mo_mult is not None
         and yr_mult is not None
-        and status not in ("cancelled_confirmed", "insufficient_evidence", "cadence_unverified")
+        and status not in ("cancelled_confirmed", "cancelled_active_until_term_end", "paused", "insufficient_evidence", "cadence_unverified")
         and (bool(per_charge_metrics) or (owner_cfg is not None and owner_cfg["expected_amount"] is not None))
     )
     if has_established_cost:
@@ -1844,6 +2271,179 @@ def _evaluate_subscription_series(
     if not disp_name or disp_name.lower().startswith("tx_"):
         id_review_reasons.append("Merchant/service name is missing or generic; owner review required.")
 
+    # Scenario 071: Early free-trial conversion due to billing timezone
+    trial_info: Optional[Dict[str, Any]] = None
+    if owner_cfg is not None and owner_cfg.get("trial_end_date") is not None:
+        ted = owner_cfg["trial_end_date"]
+        first_paid = next((x for x in g_sorted if q2(x.tx.verified_total, currency=ccy) > D_ZERO), None)
+        early_flag = bool(first_paid is not None and first_paid.tx.local_date < ted)
+        diff_days = (ted - first_paid.tx.local_date).days if (early_flag and first_paid is not None) else 0
+        trial_info = {
+            "trial_end_date": ted.isoformat(),
+            "billing_timezone": owner_cfg.get("billing_timezone"),
+            "first_paid_charge_date": first_paid.tx.local_date.isoformat() if first_paid else None,
+            "early_trial_conversion_flag": early_flag,
+            "timing_difference_days": diff_days,
+            "note": (
+                f"Paid charge posted {diff_days} day(s) before local trial end ({ted.isoformat()}) "
+                f"under billing timezone {owner_cfg.get('billing_timezone') or 'unspecified'}; "
+                "only the posted charge is recognized."
+                if early_flag
+                else "No early trial-to-paid billing timing discrepancy observed."
+            ),
+        }
+
+    # Scenario 072: Mid-cycle upgrade prorated debit + linked prorated credit under ONE contract
+    proration_adjustments: List[Dict[str, Any]] = []
+    proration_net = D_ZERO
+    seen_pror_ids: set[str] = set()
+    for m_item in per_charge_metrics:
+        tx_p = m_item["entry"].tx
+        txt_p = f"{tx_p.title or ''} {tx_p.summary_description or ''} " + " ".join(
+            f"{it.description} {it.note or ''} {it.component_type or ''}" for it in tx_p.items
+        )
+        if "prorat" in txt_p.lower():
+            seen_pror_ids.add(tx_p.transaction_id)
+            proration_net += m_item["gross"]
+            proration_adjustments.append(
+                {
+                    "transaction_id": tx_p.transaction_id,
+                    "date": tx_p.local_date.isoformat(),
+                    "direction": "debit",
+                    "amount": money_str(m_item["gross"], currency=ccy),
+                    "description": tx_p.title,
+                }
+            )
+        for ref_e in dataset.refunds_by_original_tx.get(tx_p.transaction_id, ()):
+            if ref_e.tx.local_date <= effective_as_of and ref_e.tx.transaction_id not in seen_pror_ids:
+                r_txt = f"{ref_e.tx.title or ''} {ref_e.tx.summary_description or ''} " + " ".join(
+                    f"{it.description} {it.note or ''} {it.component_type or ''}" for it in ref_e.tx.items
+                )
+                if "prorat" in r_txt.lower() or "upgrade" in r_txt.lower() or "credit" in r_txt.lower():
+                    seen_pror_ids.add(ref_e.tx.transaction_id)
+                    r_amt = q2(ref_e.tx.verified_total, currency=ccy)
+                    proration_net -= r_amt
+                    proration_adjustments.append(
+                        {
+                            "transaction_id": ref_e.tx.transaction_id,
+                            "date": ref_e.tx.local_date.isoformat(),
+                            "direction": "credit",
+                            "amount": money_str(r_amt, currency=ccy),
+                            "linked_to_tx_id": tx_p.transaction_id,
+                            "description": ref_e.tx.title,
+                        }
+                    )
+
+    # Scenario 076: Processor-rename history across observed merchant descriptors
+    merchant_descriptors_observed: List[str] = []
+    processor_rename_history: List[Dict[str, Any]] = []
+    prev_merch: Optional[str] = None
+    for x in g_sorted:
+        m_raw = (x.tx.merchant or "").strip()
+        if not m_raw:
+            continue
+        if m_raw not in merchant_descriptors_observed:
+            merchant_descriptors_observed.append(m_raw)
+        if prev_merch is not None and m_raw.lower() != prev_merch.lower():
+            processor_rename_history.append(
+                {
+                    "from_merchant": prev_merch,
+                    "to_merchant": m_raw,
+                    "effective_date": x.tx.local_date.isoformat(),
+                    "transaction_id": x.tx.transaction_id,
+                }
+            )
+        prev_merch = m_raw
+
+    # Scenarios 077 & 079: Invoice-to-payment matching (retries & duplicate annual invoices)
+    invoice_reconciliation: Optional[Dict[str, Any]] = None
+    if owner_cfg is not None and owner_cfg.get("invoices"):
+        pay_rows: List[Dict[str, Any]] = []
+        for x in g_sorted:
+            p_inv_id = (x.tx.metadata_provenance or {}).get("invoice_id") if isinstance(x.tx.metadata_provenance, dict) else None
+            pay_rows.append(
+                {
+                    "transaction_id": x.tx.transaction_id,
+                    "date": x.tx.local_date.isoformat(),
+                    "amount": money_str(q2(x.tx.verified_total, currency=ccy), currency=ccy),
+                    "currency": ccy,
+                    "status": x.tx.payment_status or "posted",
+                    "invoice_id": p_inv_id,
+                }
+            )
+        for fp in owner_cfg.get("failed_payments") or ():
+            fp_d = _parse_optional_iso_date(fp.get("date") or fp.get("local_date"))
+            if fp_d is None or fp_d <= effective_as_of:
+                pay_rows.append(fp)
+        invoice_reconciliation = match_renewal_payments_to_invoices(
+            owner_cfg["invoices"], pay_rows, currency=ccy
+        )
+        if invoice_reconciliation["duplicate_invoice_ambiguity"]:
+            id_review_reasons.append(
+                "Duplicate renewal invoices detected for the same billing period; "
+                "flagged for owner review and deduplicated so forecasts do not project two plans."
+            )
+
+    # Scenario 080: Separate amount, service period, due date, grace date, overdue flag, and late fees
+    contract_billing_terms: Optional[Dict[str, Any]] = None
+    if owner_cfg is not None and (
+        owner_cfg.get("grace_period_days") is not None
+        or owner_cfg.get("due_date") is not None
+        or owner_cfg.get("grace_date") is not None
+        or owner_cfg.get("service_period") is not None
+        or owner_cfg.get("next_cycle_amount") is not None
+        or owner_cfg.get("upcoming_price_changes")
+        or owner_cfg.get("late_fee_transaction_ids")
+    ):
+        eff_due_d = owner_cfg.get("due_date") or expected_next
+        eff_grace_d = owner_cfg.get("grace_date") or (
+            eff_due_d + timedelta(days=grace_days) if eff_due_d is not None else None
+        )
+        paid_for_due = bool(
+            eff_due_d is not None
+            and any(
+                abs((x.tx.local_date - eff_due_d).days) <= max(grace_days, DEFAULT_POSTED_LOOKBACK_DAYS)
+                and x.tx.local_date >= eff_due_d - timedelta(days=DEFAULT_POSTED_LOOKBACK_DAYS)
+                for x in g_sorted
+            )
+        )
+        is_past_due_d = bool(eff_due_d is not None and not paid_for_due and effective_as_of > eff_due_d)
+        is_overdue_d = bool(eff_grace_d is not None and not paid_for_due and effective_as_of > eff_grace_d)
+        upc_next_amt = owner_cfg.get("next_cycle_amount")
+        upc_next_date: Optional[str] = None
+        if upc_next_amt is None and owner_cfg.get("upcoming_price_changes"):
+            upc0 = owner_cfg["upcoming_price_changes"][0]
+            upc_next_amt = _parse_optional_money(upc0.get("amount"))
+            upc_next_date = upc0.get("effective_date")
+        elif owner_cfg.get("upcoming_price_changes"):
+            upc_next_date = owner_cfg["upcoming_price_changes"][0].get("effective_date")
+
+        late_fee_ids = owner_cfg.get("late_fee_transaction_ids") or set()
+        late_fees_obs: List[Dict[str, Any]] = []
+        if late_fee_ids:
+            for e_all in dataset.canonical_entries:
+                if e_all.tx.local_date <= effective_as_of and e_all.tx.transaction_id in late_fee_ids:
+                    late_fees_obs.append(
+                        {
+                            "transaction_id": e_all.tx.transaction_id,
+                            "date": e_all.tx.local_date.isoformat(),
+                            "amount": money_str(q2(e_all.tx.verified_total, currency=ccy), currency=ccy),
+                            "description": e_all.tx.title,
+                        }
+                    )
+        contract_billing_terms = {
+            "current_amount": money_str(latest_gross, currency=ccy),
+            "next_cycle_amount": money_str(upc_next_amt, currency=ccy) if upc_next_amt is not None else None,
+            "next_cycle_effective_date": upc_next_date,
+            "service_period": owner_cfg.get("service_period"),
+            "due_date": eff_due_d.isoformat() if eff_due_d else None,
+            "grace_period_days": grace_days,
+            "grace_date": eff_grace_d.isoformat() if eff_grace_d else None,
+            "is_past_due_date": is_past_due_d,
+            "is_overdue": is_overdue_d,
+            "late_fees_observed": late_fees_obs,
+        }
+
     latest_acct_id = latest.account.account_id if latest is not None else (owner_cfg["account_id"] or "unassigned")
     latest_acct_disp = (
         latest.account.display_name if latest is not None
@@ -1918,6 +2518,29 @@ def _evaluate_subscription_series(
         "status": status,
         "renewal_state": renewal_state,
         "cancelled_on": owner_cfg["cancelled_on"] if (owner_cfg and is_cancelled) else None,
+        "service_end_date": service_end_d.isoformat() if service_end_d is not None else None,
+        "is_paused": is_paused,
+        "active_pause_period": owner_cfg["active_pause_period"] if owner_cfg else None,
+        "pause_periods": owner_cfg["pause_periods"] if owner_cfg else [],
+        "contract_id": owner_cfg["contract_id"] if owner_cfg else None,
+        "upcoming_price_changes": owner_cfg["upcoming_price_changes"] if owner_cfg else [],
+        "schedule_rule_history": owner_cfg["schedule_rule_history"] if owner_cfg else [],
+        "merchant_descriptors_observed": merchant_descriptors_observed,
+        "processor_rename_history": processor_rename_history,
+        "trial_conversion": trial_info,
+        "proration_adjustments": proration_adjustments,
+        "net_proration_adjustment": money_str(q2(proration_net, currency=ccy), currency=ccy) if proration_adjustments else None,
+        "payer_history": owner_cfg["payer_history"] if owner_cfg else [],
+        "active_payer": owner_cfg["active_payer_entry"]["payer"] if (owner_cfg and owner_cfg.get("active_payer_entry")) else None,
+        "participant_share_history": owner_cfg["participant_share_history"] if owner_cfg else [],
+        "active_participant_shares": (
+            owner_cfg["active_share_entry"]["participant_shares"]
+            if (owner_cfg and owner_cfg.get("active_share_entry"))
+            else None
+        ),
+        "invoice_reconciliation": invoice_reconciliation,
+        "duplicate_invoice_ambiguity": bool(invoice_reconciliation and invoice_reconciliation["duplicate_invoice_ambiguity"]),
+        "contract_billing_terms": contract_billing_terms,
         "equivalent_service_group": owner_cfg["equivalent_service_group"] if owner_cfg else None,
         "identity_review_required": bool(id_rev_flag or id_review_reasons),
         "identity_review_reasons": id_review_reasons,
@@ -2132,8 +2755,10 @@ def analyze_subscriptions(
                     missing_pers_yr += py_val
                 if outcome["missing_renewal"] is not None:
                     missing_renewals.append(outcome["missing_renewal"])
-            elif status == "cancelled_confirmed":
+            elif status in ("cancelled_confirmed", "cancelled_active_until_term_end"):
                 cancelled_count += 1
+            elif status == "paused":
+                pass
             elif status == "insufficient_evidence":
                 insufficient_count += 1
                 unknown_cadence_count += 1

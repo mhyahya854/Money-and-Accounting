@@ -25,10 +25,12 @@ Audit Round 2 upgrades (Sections 1, 3, 4, 5, 10, 11):
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import openpyxl
 
@@ -77,7 +79,7 @@ from .json_records import (
 )
 from .locking import ExecutionLock
 from .models import AccountRecord, EvidenceItem, TransactionRecord, ValidationReport
-from .money import ZERO, quantize_money
+from .money import ZERO, money_str, quantize_money
 from .numbering import (
     assign_item_ids,
     build_evidence_filename,
@@ -410,7 +412,7 @@ def get_account_prior_year_closing_balance(
             wb_path, _pre_scanned_workbooks=_pre_scanned_workbooks
         )
         if bal is not None:
-            return quantize_money(bal), yr
+            return quantize_money(bal, currency=account.currency), yr
     return None, None
 
 
@@ -721,24 +723,24 @@ def _validate_leg_preview(
 
     if wb_read_ok:
         if latest_bal is not None:
-            if quantize_money(latest_bal) != quantize_money(leg_tx.balance_before):
+            if quantize_money(latest_bal, currency=acc.currency) != quantize_money(leg_tx.balance_before, currency=acc.currency):
                 report.add_error(
                     f"{pfx}{'balance' if is_counterparty else 'Balance'} continuity error for {acc.display_name}: "
-                    f"canonical workbook latest balance is {quantize_money(latest_bal):.2f} {acc.currency}, "
+                    f"canonical workbook latest balance is {money_str(latest_bal, currency=acc.currency)} {acc.currency}, "
                     f"but {'balance_before' if is_counterparty else 'transaction balance_before'} is "
-                    f"{quantize_money(leg_tx.balance_before):.2f} {acc.currency}."
+                    f"{money_str(leg_tx.balance_before, currency=acc.currency)} {acc.currency}."
                 )
         else:
             prior_bal, prior_yr = get_account_prior_year_closing_balance(
                 paths, acc, leg_tx.year, _pre_scanned_workbooks=_canonical_scan
             )
             if prior_bal is not None:
-                if quantize_money(prior_bal) != quantize_money(leg_tx.balance_before):
+                if quantize_money(prior_bal, currency=acc.currency) != quantize_money(leg_tx.balance_before, currency=acc.currency):
                     report.add_error(
                         f"{pfx}{'cross-year balance' if is_counterparty else 'Cross-year balance'} continuity error "
-                        f"for {acc.display_name}: year {prior_yr} closed at {quantize_money(prior_bal):.2f} "
+                        f"for {acc.display_name}: year {prior_yr} closed at {money_str(prior_bal, currency=acc.currency)} "
                         f"{acc.currency}, but year {leg_tx.year} balance_before is "
-                        f"{quantize_money(leg_tx.balance_before):.2f} {acc.currency}."
+                        f"{money_str(leg_tx.balance_before, currency=acc.currency)} {acc.currency}."
                     )
             elif opening_balance is None:
                 if wb_path.exists():
@@ -1617,6 +1619,7 @@ def correct_posted_transaction(
             )
 
         session = TemporaryRollbackSession(paths, updated_tx.transaction_id, target_acc.account_id)
+        session.operation_type = "posted_correction"
         session.start(
             extra_meta={
                 "account_id": target_acc.account_id,
@@ -2853,6 +2856,90 @@ def _plan_and_start_commit_session(
     )
 
 
+_COMMITTED_REQUESTS_FILENAME = ".committed_requests.json"
+
+
+def _committed_requests_path(paths: ProjectPaths) -> Path:
+    return paths.master_records_dir / _COMMITTED_REQUESTS_FILENAME
+
+
+def _load_committed_requests(paths: ProjectPaths) -> Dict[str, Any]:
+    p = _committed_requests_path(paths)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_committed_request(paths: ProjectPaths, request_id: str, record: Dict[str, Any]) -> None:
+    paths.master_records_dir.mkdir(parents=True, exist_ok=True)
+    store = _load_committed_requests(paths)
+    store[request_id] = record
+    atomic_write_json(_committed_requests_path(paths), store)
+
+
+def _assert_workbooks_unlocked_preflight(target_paths: Sequence[Path]) -> None:
+    """Fail safely BEFORE mutating any workbook if any target workbook is open/locked (Scenario 116)."""
+    seen: set[Path] = set()
+    for p in target_paths:
+        if p is None:
+            continue
+        res_p = p.resolve()
+        if res_p in seen:
+            continue
+        seen.add(res_p)
+        lo_lock = res_p.parent / f".~lock.{res_p.name}#"
+        excel_lock = res_p.parent / f"~${res_p.name}"
+        if lo_lock.exists():
+            raise PermissionError(
+                f"WORKBOOK LOCKED / OPEN: LibreOffice lock file '{lo_lock.name}' detected for "
+                f"'{res_p.name}'. Close the workbook before committing so no partial posting occurs."
+            )
+        if excel_lock.exists():
+            raise PermissionError(
+                f"WORKBOOK LOCKED / OPEN: Excel lock file '{excel_lock.name}' detected for "
+                f"'{res_p.name}'. Close the workbook before committing so no partial posting occurs."
+            )
+        if res_p.exists() and res_p.is_file():
+            fd: Optional[int] = None
+            try:
+                fd = os.open(str(res_p), os.O_RDWR)
+                if os.name == "nt":
+                    import msvcrt
+
+                    size = os.fstat(fd).st_size
+                    if size > 0:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        try:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            except (PermissionError, OSError) as exc:
+                raise PermissionError(
+                    f"WORKBOOK LOCKED / OPEN: Cannot acquire exclusive write access to '{res_p.name}' "
+                    f"({exc}). Close the workbook before committing so no partial posting occurs."
+                ) from exc
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+
 def commit_transaction(
     paths: ProjectPaths,
     registry: AccountRegistry,
@@ -2875,6 +2962,9 @@ def commit_transaction(
     sync_master: bool = True,
     allow_revised_evidence_match: bool = False,
     allow_closed_account_trailing: bool = False,
+    request_id: Optional[str] = None,
+    expected_ledger_revision: Optional[int] = None,
+    expected_registry_sha256: Optional[str] = None,
     simulate_interrupt_at_stage: Optional[str] = None,
     on_mutation_step: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
@@ -2911,6 +3001,38 @@ def commit_transaction(
             f"Only Regular Allowance may start a new income cycle; transaction type is '{tx.transaction_type}'."
         )
 
+    # Scenario 112: Idempotent retry after timeout — if request_id already committed with identical payload, return prior result!
+    clean_req_id = str(request_id).strip() if request_id is not None and str(request_id).strip() else None
+    req_op_digest: Optional[str] = None
+    if clean_req_id is not None:
+        from .approvals import build_canonical_approval_document, canonical_payload_digest
+
+        op_doc, _ = build_canonical_approval_document(
+            paths,
+            tx,
+            source_evidence_files=source_evidence_files,
+            counterparty_tx=counterparty_tx,
+            additional_legs=additional_legs_list or None,
+            settlement_targets=settlement_targets,
+            opening_balance_if_uninitialized=opening_balance_if_uninitialized,
+            counterparty_opening_balance=counterparty_opening_balance,
+            additional_opening_balances=additional_opening_balances,
+            start_new_income_cycle=start_new_income_cycle,
+            previous_income_cycle=previous_income_cycle,
+        )
+        req_op_digest = canonical_payload_digest(op_doc)
+        prior_req = _load_committed_requests(paths).get(clean_req_id)
+        if isinstance(prior_req, dict):
+            if prior_req.get("operation_sha256") != req_op_digest:
+                raise ValueError(
+                    f"IDEMPOTENCY CONFLICT: request_id '{clean_req_id}' was already committed for a different "
+                    f"operation (Tx '{prior_req.get('transaction_id')}'); refusing conflicting retry."
+                )
+            replay_res = dict(prior_req.get("result") or {})
+            replay_res["idempotent_replay"] = True
+            replay_res["request_id"] = clean_req_id
+            return replay_res
+
     # Fast-fail pre-lock check: never commit while a prior interruption remains unresolved!
     assert_no_unresolved_recovery_state(paths, operation=f"commit Transaction {tx.transaction_id}")
 
@@ -2941,9 +3063,46 @@ def commit_transaction(
             on_mutation_step(step_name)
 
     with ExecutionLock(paths.temporary_dir, owner_script="Transaction.py", wait_timeout=5.0):
+        # Scenario 112: Re-check idempotency log INSIDE ExecutionLock for concurrent retries
+        if clean_req_id is not None and req_op_digest is not None:
+            prior_req_locked = _load_committed_requests(paths).get(clean_req_id)
+            if isinstance(prior_req_locked, dict):
+                if prior_req_locked.get("operation_sha256") != req_op_digest:
+                    raise ValueError(
+                        f"IDEMPOTENCY CONFLICT: request_id '{clean_req_id}' was already committed for a different "
+                        f"operation (Tx '{prior_req_locked.get('transaction_id')}'); refusing conflicting retry."
+                    )
+                replay_res = dict(prior_req_locked.get("result") or {})
+                replay_res["idempotent_replay"] = True
+                replay_res["request_id"] = clean_req_id
+                return replay_res
+
         # CRITICAL (Audit Round 3 Section 2): Re-verify zero unresolved recovery state INSIDE ExecutionLock!
         assert_no_unresolved_recovery_state(paths, operation=f"commit Transaction {tx.transaction_id}")
+        # Scenario 113: Detect competing cloud-sync conflicts & stale snapshot preconditions before writing!
+        registry.assert_snapshot_precondition(
+            expected_revision=expected_ledger_revision,
+            expected_registry_sha256=expected_registry_sha256,
+            operation=f"commit Transaction {tx.transaction_id}",
+        )
         registry.assert_ledger_compatible(operation=f"commit Transaction {tx.transaction_id}")
+
+        # Scenario 116: Early open/locked workbook preflight BEFORE scanning or mutating any file!
+        early_lock_targets: List[Path] = [paths.account_registry]
+        _p_acc = registry.get_account(tx.account_id)
+        if _p_acc is not None:
+            early_lock_targets.append(paths.account_workbook(_p_acc.relative_folder, tx.year))
+        if counterparty_tx is not None:
+            _cp_acc = registry.get_account(counterparty_tx.account_id)
+            if _cp_acc is not None:
+                early_lock_targets.append(paths.account_workbook(_cp_acc.relative_folder, counterparty_tx.year))
+        for _al in additional_legs_list:
+            _al_acc = registry.get_account(_al.account_id)
+            if _al_acc is not None:
+                early_lock_targets.append(paths.account_workbook(_al_acc.relative_folder, _al.year))
+        if sync_master:
+            early_lock_targets.append(paths.master_workbook(tx.year))
+        _assert_workbooks_unlocked_preflight(early_lock_targets)
 
         # Single locked canonical scan shared across approval replay, state freshness, preview,
         # settlements, registration, Master sync (unchanged workbooks), and final verification!
@@ -2959,6 +3118,14 @@ def commit_transaction(
                 f"Incomplete canonical transaction scan ({len(pre_scan['errors'])} unreadable workbook(s)): "
                 + "; ".join(pre_scan["errors"]),
                 errors=pre_scan["errors"],
+            )
+        # Scenario 117: Catch restored older Account Registry paired with newer account workbooks BEFORE writing!
+        stale_reg_errs = registry.detect_stale_registry_vs_workbooks(canonical_txs=pre_scan["occurrences"])
+        if stale_reg_errs:
+            raise CanonicalIntegrityError(
+                f"Cannot commit Transaction {tx.transaction_id}: stale/mismatched Account Registry detected: "
+                + "; ".join(stale_reg_errs),
+                errors=stale_reg_errs,
             )
         registry.assert_ledger_compatible(
             operation=f"commit Transaction {tx.transaction_id}",
@@ -3060,6 +3227,20 @@ def commit_transaction(
         )
 
         try:
+            # 0. Scenario 116: Preflight check ALL planned workbooks are unlocked BEFORE mutating Leg 1!
+            preflight_wbs: List[Path] = [paths.account_registry, wb_path]
+            if cp_wb_path is not None:
+                preflight_wbs.append(cp_wb_path)
+            for _, _, add_wb_p, _, _ in additional_leg_specs:
+                preflight_wbs.append(add_wb_p)
+            preflight_wbs.extend(cycle_provision_workbooks)
+            for s_path in settlement_snapshot_paths:
+                if s_path.suffix.lower() == ".xlsx":
+                    preflight_wbs.append(s_path)
+            for m_year in sorted(affected_master_years):
+                preflight_wbs.append(paths.master_workbook(m_year))
+            _assert_workbooks_unlocked_preflight(preflight_wbs)
+
             # 1. Snapshot EVERY existing file in the complete mutation plan BEFORE modifying ANYTHING!
             session.snapshot_existing_file(paths.account_registry)
             session.snapshot_existing_file(wb_path)
@@ -3417,11 +3598,12 @@ def commit_transaction(
                 if len(active_res_rows) > registry._effective_max_active_reservation_rows():
                     registry.archive_finalized_reservations()
 
-            return {
+            commit_result = {
                 "ok": True,
                 "transaction_id": tx.transaction_id,
                 "account_id": tx.account_id,
                 "commit_approval_id": commit_approval_id,
+                "ledger_revision": registry.get_ledger_revision(),
                 "workbook": paths.to_relative_posix(wb_path),
                 "json_record": paths.to_relative_posix(json_path),
                 "html_proof": paths.to_relative_posix(final_html_path) if final_html_path else None,
@@ -3437,6 +3619,35 @@ def commit_transaction(
                 "retained_raw_files": retained_raw_files,
                 "final_verification": final_verify,
             }
+            if clean_req_id is not None and req_op_digest is not None:
+                _save_committed_request(
+                    paths,
+                    clean_req_id,
+                    {
+                        "request_id": clean_req_id,
+                        "operation_sha256": req_op_digest,
+                        "transaction_id": tx.transaction_id,
+                        "account_id": tx.account_id,
+                        "ledger_revision": commit_result["ledger_revision"],
+                        "committed_at": datetime.now().isoformat(timespec="seconds"),
+                        "result": {
+                            "ok": True,
+                            "transaction_id": tx.transaction_id,
+                            "account_id": tx.account_id,
+                            "commit_approval_id": commit_approval_id,
+                            "ledger_revision": commit_result["ledger_revision"],
+                            "workbook": commit_result["workbook"],
+                            "json_record": commit_result["json_record"],
+                            "html_proof": commit_result["html_proof"],
+                            "html_proof_sha256": commit_result["html_proof_sha256"],
+                            "counterparty_workbook": commit_result["counterparty_workbook"],
+                            "counterparty_json": commit_result["counterparty_json"],
+                        },
+                    },
+                )
+                commit_result["request_id"] = clean_req_id
+                commit_result["idempotent_replay"] = False
+            return commit_result
 
         except InterruptedError:
             raise

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -198,8 +199,35 @@ STATE_KEYS_DEFAULTS = [
         "Audit log of explicit, reconciled, owner-approved Canonical Accounting Start Date migrations.",
     ),
     ("External Backup Root", "", "Optional external backup root verified prior to irreversible raw evidence deletion."),
+    ("Ledger Revision", "0", "Monotonic registry write revision for multi-computer sync conflict detection."),
+    ("Last Writer Host", "", "Hostname of the last computer that updated Account Registry.xlsx."),
     ("Registry Schema Version", "1.0.0", "Account Registry workbook format version."),
 ]
+
+_SYNC_CONFLICT_FILE_RE = re.compile(
+    r"(?:conflicted\s+copy|sync[-_.]conflict|conflict\s+copy|[-_.]conflict[-_.])",
+    re.IGNORECASE,
+)
+
+
+def detect_sync_conflict_files(paths: ProjectPaths) -> List[str]:
+    """Detect cloud-sync conflict duplicate files (Dropbox/Syncthing/OneDrive/iCloud) before writes."""
+    conflicts: List[str] = []
+    scan_roots: List[Path] = []
+    if paths.root.exists():
+        for entry in sorted(paths.root.iterdir()):
+            if entry.is_file() and _SYNC_CONFLICT_FILE_RE.search(entry.name):
+                conflicts.append(paths.to_relative_posix(entry))
+    for sub in (paths.accounts_dir, paths.master_records_dir):
+        if sub.exists():
+            scan_roots.append(sub)
+    for base in scan_roots:
+        for root_str, _dirs, files in os.walk(base):
+            r_path = Path(root_str)
+            for fname in sorted(files):
+                if _SYNC_CONFLICT_FILE_RE.search(fname):
+                    conflicts.append(paths.to_relative_posix(r_path / fname))
+    return sorted(set(conflicts))
 
 _REG_HDR_FILL = PatternFill("solid", fgColor="1F3A5F")
 _REG_HDR_FONT = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
@@ -521,10 +549,202 @@ class AccountRegistry:
                 f"Account Registry is locked or open in another application: {self.registry_path}"
             ) from exc
 
+    def _bump_revision_in_wb(self, wb: openpyxl.Workbook) -> int:
+        if "System State" not in wb.sheetnames:
+            return 0
+        ws_state = wb["System State"]
+        rev_row: Optional[int] = None
+        host_row: Optional[int] = None
+        cur_rev = 0
+        for row_idx in range(3, ws_state.max_row + 1):
+            k = str(ws_state.cell(row=row_idx, column=1).value or "").strip()
+            if k == "Ledger Revision":
+                rev_row = row_idx
+                raw_v = str(ws_state.cell(row=row_idx, column=2).value or "0").strip()
+                cur_rev = int(raw_v) if raw_v.isdigit() else 0
+            elif k == "Last Writer Host":
+                host_row = row_idx
+        new_rev = cur_rev + 1
+        host = socket.gethostname()
+        if rev_row is not None:
+            set_text_cell(ws_state, rev_row, 2, str(new_rev))
+        else:
+            nr = ws_state.max_row + 1
+            set_text_cell(ws_state, nr, 1, "Ledger Revision")
+            set_text_cell(ws_state, nr, 2, str(new_rev))
+            set_text_cell(ws_state, nr, 3, "Monotonic registry write revision for multi-computer sync conflict detection.")
+            _style_data_row(ws_state, nr, 3, zebra=(nr % 2 == 0))
+        if host_row is not None:
+            set_text_cell(ws_state, host_row, 2, host)
+        else:
+            nr = ws_state.max_row + 1
+            set_text_cell(ws_state, nr, 1, "Last Writer Host")
+            set_text_cell(ws_state, nr, 2, host)
+            set_text_cell(ws_state, nr, 3, "Hostname of the last computer that updated Account Registry.xlsx.")
+            _style_data_row(ws_state, nr, 3, zebra=(nr % 2 == 0))
+        return new_rev
+
     def _save_wb(self, wb: openpyxl.Workbook) -> None:
+        self._bump_revision_in_wb(wb)
         atomic_save_workbook(wb, self.registry_path)
         self._snap_sha = None
         self._snap_res_parsed = None
+
+    def get_ledger_revision(self, wb: Optional[openpyxl.Workbook] = None) -> int:
+        state, _ = self._get_state_and_rows(wb)
+        raw = str(state.get("Ledger Revision") or "0").strip()
+        return int(raw) if raw.isdigit() else 0
+
+    def get_registry_sha256(self) -> str:
+        self._read_snapshot()
+        assert self._snap_sha is not None
+        return self._snap_sha
+
+    def assert_snapshot_precondition(
+        self,
+        *,
+        expected_revision: Optional[int] = None,
+        expected_registry_sha256: Optional[str] = None,
+        check_conflict_files: bool = True,
+        operation: str = "write to ledger",
+    ) -> None:
+        """Fail closed when cloud-sync conflict artifacts exist or registry snapshot changed (Scenario 113)."""
+        if check_conflict_files:
+            conflict_files = detect_sync_conflict_files(self.paths)
+            if conflict_files:
+                raise CanonicalIntegrityError(
+                    f"SYNC CONFLICT DETECTED before {operation}: cloud-sync conflict file(s) present: "
+                    f"{conflict_files}. Reconcile competing copies manually before writing."
+                )
+        if expected_revision is not None:
+            actual_rev = self.get_ledger_revision()
+            if actual_rev != int(expected_revision):
+                raise CanonicalIntegrityError(
+                    f"SYNC CONFLICT DETECTED before {operation}: expected Ledger Revision "
+                    f"{expected_revision}, but Account Registry is at revision {actual_rev} "
+                    f"(last writer host: {self.get_state('Last Writer Host') or 'unknown'})."
+                )
+        if expected_registry_sha256 is not None:
+            actual_sha = self.get_registry_sha256()
+            if actual_sha.lower() != str(expected_registry_sha256).strip().lower():
+                raise CanonicalIntegrityError(
+                    f"SYNC CONFLICT DETECTED before {operation}: Account Registry SHA-256 changed "
+                    f"(expected {str(expected_registry_sha256)[:12]}..., actual {actual_sha[:12]}...)."
+                )
+
+    def detect_stale_registry_vs_workbooks(
+        self,
+        *,
+        wb: Optional[openpyxl.Workbook] = None,
+        canonical_txs: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[str]:
+        """Catch restored older Account Registry paired with newer account workbooks (Scenario 117)."""
+        errors: List[str] = []
+        state, _ = self._get_state_and_rows(wb)
+        reg_counter = _parse_counter_value(state.get("Last Assigned Canonical Transaction Number"))
+        cur_rev = self.get_ledger_revision(wb=wb)
+
+        # 1. Check reservations counter consistency
+        has_archives = bool(self.get_reservation_archive_index(wb))
+        try:
+            reservations = self.list_reservations(wb, include_archives=has_archives)
+        except Exception:
+            reservations = []
+        committed_norm_ids: set[str] = set()
+        max_res_num = 0
+        for r in reservations:
+            if r["tx_num"] is not None:
+                max_res_num = max(max_res_num, int(r["tx_num"]))
+            if r["status"].upper() == "COMMITTED":
+                committed_norm_ids.add(r["normalized_tx_id"])
+        if max_res_num > reg_counter:
+            errors.append(
+                f"STALE REGISTRY COUNTER: Number Reservations contain canonical Tx #{max_res_num} "
+                f"exceeding System State counter ({reg_counter})."
+            )
+
+        # 2. Check app-committed canonical transactions (carrying `appr=`) ahead of registry counter/reservations
+        if canonical_txs is None:
+            tx_list, _ = self.scan_all_canonical_transactions_detailed(wb)
+        else:
+            tx_list = canonical_txs
+        seen_stale_ids: set[str] = set()
+        for occ in tx_list:
+            tx_num = occ.get("tx_num")
+            if tx_num is None or occ.get("stored_is_canonical") is False:
+                continue
+            if not occ.get("commit_approval_id"):
+                continue  # Hand-authored manual Excel block (never treated as restored-registry drift)
+            norm_id = occ["normalized_tx_id"]
+            if norm_id in seen_stale_ids:
+                continue
+            if tx_num > reg_counter:
+                seen_stale_ids.add(norm_id)
+                errors.append(
+                    f"STALE REGISTRY / SNAPSHOT MISMATCH: Account workbook '{occ['workbook_rel']}' contains "
+                    f"app-committed canonical Tx '{occ['tx_id']}' (#{tx_num}) ahead of Account Registry "
+                    f"counter ({reg_counter}). Restore the matching newer Account Registry before writing."
+                )
+            elif norm_id not in committed_norm_ids:
+                seen_stale_ids.add(norm_id)
+                errors.append(
+                    f"STALE REGISTRY / MISSING RESERVATION: Account workbook '{occ['workbook_rel']}' contains "
+                    f"app-committed canonical Tx '{occ['tx_id']}' absent from Account Registry COMMITTED reservations."
+                )
+
+        # 3. Check for unregistered account folders under Accounts/ containing canonical yearly workbooks
+        accounts = (
+            self._accounts_from_wb(wb, include_closed=True)
+            if wb is not None
+            else self.list_accounts(include_closed=True)
+        )
+        registered_folders = {
+            str(a.relative_folder or "").strip().replace("\\", "/").rstrip("/").lower()
+            for a in accounts
+            if a.relative_folder
+        }
+        if self.paths.accounts_dir.exists():
+            for wb_file in sorted(self.paths.accounts_dir.rglob("*.xlsx")):
+                if wb_file.name.startswith(("~$", ".")):
+                    continue
+                stem = wb_file.stem
+                if not (len(stem) == 4 and stem.isdigit() and wb_file.parent.name == stem):
+                    continue
+                acc_folder_rel = self.paths.to_relative_posix(wb_file.parent.parent).rstrip("/")
+                if acc_folder_rel.lower() not in registered_folders:
+                    errors.append(
+                        f"STALE REGISTRY / UNREGISTERED ACCOUNT WORKBOOK: Canonical workbook "
+                        f"'{self.paths.to_relative_posix(wb_file)}' exists under '{acc_folder_rel}' "
+                        "which is missing from Account Registry.xlsx."
+                    )
+
+        # 4. Check persisted idempotency/commit ledger receipt log if newer than restored registry
+        req_log = self.paths.master_records_dir / ".committed_requests.json"
+        if req_log.exists():
+            try:
+                log_data = json.loads(req_log.read_text(encoding="utf-8"))
+                if isinstance(log_data, dict):
+                    for req_id, entry in log_data.items():
+                        if not isinstance(entry, dict):
+                            continue
+                        rec_tid = str(entry.get("transaction_id") or "")
+                        rec_num = parse_canonical_tx_number(rec_tid)
+                        rec_rev = entry.get("ledger_revision")
+                        if rec_num is not None and rec_num > reg_counter:
+                            errors.append(
+                                f"STALE REGISTRY SNAPSHOT: Committed request '{req_id}' recorded Tx '{rec_tid}' "
+                                f"(#{rec_num}) ahead of restored Account Registry counter ({reg_counter})."
+                            )
+                            break
+                        if isinstance(rec_rev, int) and rec_rev > cur_rev:
+                            errors.append(
+                                f"STALE REGISTRY SNAPSHOT: Committed request '{req_id}' recorded Ledger Revision "
+                                f"{rec_rev} ahead of restored Account Registry revision ({cur_rev})."
+                            )
+                            break
+            except Exception:
+                pass
+        return errors
 
     def _read_snapshot(self) -> None:
         """Refresh in-memory read snapshot only when `Account Registry.xlsx` bytes change."""
@@ -1401,6 +1621,7 @@ class AccountRegistry:
                                 "workbook_rel": wb_rel,
                                 "local_date": None,
                                 "stored_is_canonical": stored_can,
+                                "commit_approval_id": None,
                                 "_start_row": row_idx,
                             }
                             continue
@@ -1450,6 +1671,8 @@ class AccountRegistry:
                                     current["stored_is_canonical"] = False
                                 elif c_tok == "yes" and current["stored_is_canonical"] is None:
                                     current["stored_is_canonical"] = True
+                            elif s.startswith("appr="):
+                                current["commit_approval_id"] = s[5:].strip() or None
                 if current is not None:
                     discovered.append(current)
         finally:
@@ -2218,6 +2441,14 @@ class AccountRegistry:
             wb = self._load_wb()
             try:
                 tx_list = canonical_txs if canonical_txs is not None else self.scan_all_canonical_transactions(wb)
+                self.assert_snapshot_precondition(operation=f"reserve transaction number for {account_id}")
+                stale_errs = self.detect_stale_registry_vs_workbooks(wb=wb, canonical_txs=tx_list)
+                if stale_errs:
+                    raise CanonicalIntegrityError(
+                        f"Refusing to reserve transaction number with stale/mismatched Account Registry: "
+                        + "; ".join(stale_errs),
+                        errors=stale_errs,
+                    )
                 start_d = self.assert_ledger_compatible(
                     operation=f"reserve transaction number for {account_id}",
                     wb=wb,

@@ -94,13 +94,19 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
         "currency": tx.currency,
         "foreign_currency": {
             "purchase_currency": tx.purchase_currency,
-            "purchase_amount": money_str(tx.purchase_amount) if tx.purchase_amount is not None else None,
+            "purchase_amount": (
+                money_str(tx.purchase_amount, currency=tx.purchase_currency or tx.currency)
+                if tx.purchase_amount is not None
+                else None
+            ),
             "exchange_rate": str(tx.exchange_rate) if tx.exchange_rate is not None else None,
             **({"quoted_exchange_rate": str(tx.quoted_exchange_rate)} if tx.quoted_exchange_rate is not None else {}),
             **({"fee_breakdown_status": tx.fee_breakdown_status} if tx.fee_breakdown_status else {}),
             **(
                 {
-                    "fx_difference_amount": money_str(tx.fx_difference_amount),
+                    "fx_difference_amount": money_str(
+                        tx.fx_difference_amount, currency=tx.fx_difference_currency or tx.currency
+                    ),
                     "fx_difference_currency": tx.fx_difference_currency or tx.currency,
                 }
                 if tx.fx_difference_amount is not None
@@ -108,31 +114,61 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
             ),
         },
         "amounts": {
-            "receipt_subtotal": money_str(tx.receipt_subtotal) if tx.receipt_subtotal is not None else None,
-            "receipt_tax_total": money_str(tx.receipt_tax_total) if tx.receipt_tax_total is not None else None,
-            "receipt_final_total": money_str(tx.receipt_final_total) if tx.receipt_final_total is not None else None,
-            "receipt_discount_total": money_str(tx.receipt_discount_total),
-            "receipt_service_charge": money_str(tx.receipt_service_charge),
-            "receipt_rounding_adjustment": money_str(tx.receipt_rounding_adjustment),
-            "verified_total": money_str(tx.verified_total),
-            "bank_deduction": money_str(tx.bank_deduction) if tx.bank_deduction is not None else None,
-            **({"tip_amount": money_str(tx.tip_amount)} if tx.tip_amount is not None else {}),
+            "receipt_subtotal": (
+                money_str(tx.receipt_subtotal, currency=tx.purchase_currency or tx.currency)
+                if tx.receipt_subtotal is not None
+                else None
+            ),
+            "receipt_tax_total": (
+                money_str(tx.receipt_tax_total, currency=tx.purchase_currency or tx.currency)
+                if tx.receipt_tax_total is not None
+                else None
+            ),
+            "receipt_final_total": (
+                money_str(tx.receipt_final_total, currency=tx.purchase_currency or tx.currency)
+                if tx.receipt_final_total is not None
+                else None
+            ),
+            "receipt_discount_total": money_str(tx.receipt_discount_total, currency=tx.currency),
+            "receipt_service_charge": money_str(tx.receipt_service_charge, currency=tx.currency),
+            "receipt_rounding_adjustment": money_str(tx.receipt_rounding_adjustment, currency=tx.currency),
+            "verified_total": money_str(tx.verified_total, currency=tx.currency),
+            "bank_deduction": (
+                money_str(tx.bank_deduction, currency=tx.currency)
+                if tx.bank_deduction is not None
+                else None
+            ),
+            **(
+                {"tip_amount": money_str(tx.tip_amount, currency=tx.currency)}
+                if tx.tip_amount is not None
+                else {}
+            ),
             **({"excess_refund_reason": tx.excess_refund_reason} if tx.excess_refund_reason else {}),
             **({"excess_refund_classification": tx.excess_refund_classification} if tx.excess_refund_classification else {}),
             **({"refund_allocations": list(tx.refund_allocations)} if tx.refund_allocations else {}),
-            **({"gift_card_cost_basis": money_str(tx.gift_card_cost_basis)} if tx.gift_card_cost_basis is not None else {}),
-            **({"gift_card_face_value": money_str(tx.gift_card_face_value)} if tx.gift_card_face_value is not None else {}),
+            **(
+                {"gift_card_cost_basis": money_str(tx.gift_card_cost_basis, currency=tx.currency)}
+                if tx.gift_card_cost_basis is not None
+                else {}
+            ),
+            **(
+                {"gift_card_face_value": money_str(tx.gift_card_face_value, currency=tx.currency)}
+                if tx.gift_card_face_value is not None
+                else {}
+            ),
         },
         "balances": {
-            "balance_before": money_str(tx.balance_before),
-            "balance_after": money_str(tx.balance_after),
+            "balance_before": money_str(tx.balance_before, currency=tx.currency),
+            "balance_after": money_str(tx.balance_after, currency=tx.currency),
         },
         "transfer": {
             "counterparty_account_id": tx.counterparty_account_id,
             "counterparty_account_display": tx.counterparty_account_display,
             "counterparty_currency": tx.counterparty_currency,
             "counterparty_amount": (
-                money_str(tx.counterparty_amount) if tx.counterparty_amount is not None else None
+                money_str(tx.counterparty_amount, currency=tx.counterparty_currency or tx.currency)
+                if tx.counterparty_amount is not None
+                else None
             ),
             "canonical_evidence_account_id": tx.canonical_evidence_account_id,
             **(
@@ -146,7 +182,7 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
             ),
             **({"cross_date_sweep": True} if tx.cross_date_sweep else {}),
         },
-        "items": [item.to_dict() for item in tx.items],
+        "items": [item.to_dict(currency=tx.currency) for item in tx.items],
         "related_transaction_ids": list(tx.related_transaction_ids),
         "obligations": [ob.to_dict() for ob in tx.obligations],
         "evidence": {
@@ -202,7 +238,11 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
     else:
         raise ValueError(f"Unsupported timestamps.time_precision: {time_precision!r}")
 
-    items = [TransactionItem.from_dict(i) for i in (data.get("items") or [])]
+    tx_ccy = str(data["currency"])
+    p_ccy = fx.get("purchase_currency") or tx_ccy
+    cp_ccy = trf.get("counterparty_currency") or tx_ccy
+    fxd_ccy = fx.get("fx_difference_currency") or tx_ccy
+    items = [TransactionItem.from_dict(i, currency=tx_ccy) for i in (data.get("items") or [])]
     obligations = [ObligationRecord.from_dict(o) for o in (data.get("obligations") or [])]
     evidence_list: List[EvidenceItem] = []
     for ef in ev_block.get("files") or []:
@@ -240,9 +280,9 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         country=str(loc.get("country") or ""),
         income_cycle=str(data.get("income_cycle") or ""),
         items=items,
-        verified_total=quantize_money(amts["verified_total"]),
-        balance_before=quantize_money(bals["balance_before"]),
-        balance_after=quantize_money(bals["balance_after"]),
+        verified_total=quantize_money(amts["verified_total"], currency=tx_ccy),
+        balance_before=quantize_money(bals["balance_before"], currency=tx_ccy),
+        balance_after=quantize_money(bals["balance_after"], currency=tx_ccy),
         local_timezone=ts.get("local_timezone"),
         utc_offset=ts.get("utc_offset"),
         bank_timestamp=ts.get("bank_timestamp"),
@@ -255,30 +295,30 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         bank_recipient_name=refs.get("bank_recipient_name") or None,
         attribution_confirmed=bool(refs.get("attribution_confirmed", False)),
         receipt_subtotal=(
-            quantize_money(amts["receipt_subtotal"])
+            quantize_money(amts["receipt_subtotal"], currency=p_ccy)
             if amts.get("receipt_subtotal") is not None
             else None
         ),
         receipt_tax_total=(
-            quantize_money(amts["receipt_tax_total"])
+            quantize_money(amts["receipt_tax_total"], currency=p_ccy)
             if amts.get("receipt_tax_total") is not None
             else None
         ),
         receipt_final_total=(
-            quantize_money(amts["receipt_final_total"])
+            quantize_money(amts["receipt_final_total"], currency=p_ccy)
             if amts.get("receipt_final_total") is not None
             else None
         ),
-        receipt_discount_total=quantize_money(amts.get("receipt_discount_total") or ZERO),
-        receipt_service_charge=quantize_money(amts.get("receipt_service_charge") or ZERO),
-        receipt_rounding_adjustment=quantize_money(amts.get("receipt_rounding_adjustment") or ZERO),
+        receipt_discount_total=quantize_money(amts.get("receipt_discount_total") or ZERO, currency=tx_ccy),
+        receipt_service_charge=quantize_money(amts.get("receipt_service_charge") or ZERO, currency=tx_ccy),
+        receipt_rounding_adjustment=quantize_money(amts.get("receipt_rounding_adjustment") or ZERO, currency=tx_ccy),
         bank_deduction=(
-            quantize_money(amts["bank_deduction"])
+            quantize_money(amts["bank_deduction"], currency=tx_ccy)
             if amts.get("bank_deduction") is not None
             else None
         ),
         tip_amount=(
-            quantize_money(amts["tip_amount"])
+            quantize_money(amts["tip_amount"], currency=tx_ccy)
             if amts.get("tip_amount") is not None
             else None
         ),
@@ -286,7 +326,7 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         late_capture_flag=bool(refs.get("late_capture_flag", False)),
         purchase_currency=fx.get("purchase_currency"),
         purchase_amount=(
-            quantize_money(fx["purchase_amount"])
+            quantize_money(fx["purchase_amount"], currency=p_ccy)
             if fx.get("purchase_amount") is not None
             else None
         ),
@@ -300,7 +340,7 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         ),
         fee_breakdown_status=fx.get("fee_breakdown_status") or None,
         fx_difference_amount=(
-            quantize_money(fx["fx_difference_amount"])
+            quantize_money(fx["fx_difference_amount"], currency=fxd_ccy)
             if fx.get("fx_difference_amount") is not None
             else None
         ),
@@ -314,12 +354,12 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         correction_history=list(data.get("correction_history") or []),
         cancellation_policy=data.get("cancellation_policy") or None,
         gift_card_cost_basis=(
-            quantize_money(amts["gift_card_cost_basis"])
+            quantize_money(amts["gift_card_cost_basis"], currency=tx_ccy)
             if amts.get("gift_card_cost_basis") is not None
             else None
         ),
         gift_card_face_value=(
-            quantize_money(amts["gift_card_face_value"])
+            quantize_money(amts["gift_card_face_value"], currency=tx_ccy)
             if amts.get("gift_card_face_value") is not None
             else None
         ),
@@ -329,7 +369,7 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         counterparty_account_display=trf.get("counterparty_account_display"),
         counterparty_currency=trf.get("counterparty_currency"),
         counterparty_amount=(
-            quantize_money(trf["counterparty_amount"])
+            quantize_money(trf["counterparty_amount"], currency=cp_ccy)
             if trf.get("counterparty_amount") is not None
             else None
         ),
@@ -406,10 +446,11 @@ def find_json_for_tx_id(evidence_dir: Path, tx_id: str) -> Optional[Path]:
 
 def _diff_single_obligation_vs_json(eo: ObligationRecord, jo: ObligationRecord, *, full: bool) -> List[str]:
     out: List[str] = []
-    e_set = [(s.settlement_tx_id, s.local_date, str(quantize_money(s.amount))) for s in eo.settlements]
-    j_set = [(s.settlement_tx_id, s.local_date, str(quantize_money(s.amount))) for s in jo.settlements]
-    e_adj = [(a.settlement_tx_id, a.event_type, a.local_date, str(quantize_money(a.amount))) for a in eo.adjustments]
-    j_adj = [(a.settlement_tx_id, a.event_type, a.local_date, str(quantize_money(a.amount))) for a in jo.adjustments]
+    ccy = eo.currency
+    e_set = [(s.settlement_tx_id, s.local_date, str(quantize_money(s.amount, currency=ccy))) for s in eo.settlements]
+    j_set = [(s.settlement_tx_id, s.local_date, str(quantize_money(s.amount, currency=ccy))) for s in jo.settlements]
+    e_adj = [(a.settlement_tx_id, a.event_type, a.local_date, str(quantize_money(a.amount, currency=ccy))) for a in eo.adjustments]
+    j_adj = [(a.settlement_tx_id, a.event_type, a.local_date, str(quantize_money(a.amount, currency=ccy))) for a in jo.adjustments]
     e_dh = [(d.effective_date, d.due_date) for d in eo.due_date_history]
     j_dh = [(d.effective_date, d.due_date) for d in jo.due_date_history]
     if full:
@@ -422,7 +463,7 @@ def _diff_single_obligation_vs_json(eo: ObligationRecord, jo: ObligationRecord, 
         if (eo.due_date or None) != (jo.due_date or None):
             out.append(f"obligation {eo.obligation_id} due_date: Excel={eo.due_date} vs JSON={jo.due_date}")
         for ob_f in ("original_amount", "settled_amount", "forfeited_amount", "written_off_amount", "remaining_amount"):
-            if quantize_money(getattr(eo, ob_f)) != quantize_money(getattr(jo, ob_f)):
+            if quantize_money(getattr(eo, ob_f), currency=ccy) != quantize_money(getattr(jo, ob_f), currency=ccy):
                 out.append(
                     f"obligation {eo.obligation_id} {ob_f}: Excel={getattr(eo, ob_f)} vs JSON={getattr(jo, ob_f)}"
                 )
@@ -436,11 +477,11 @@ def _diff_single_obligation_vs_json(eo: ObligationRecord, jo: ObligationRecord, 
         eo.obligation_id != jo.obligation_id
         or eo.currency.upper() != jo.currency.upper()
         or eo.status != jo.status
-        or quantize_money(eo.original_amount) != quantize_money(jo.original_amount)
-        or quantize_money(eo.settled_amount) != quantize_money(jo.settled_amount)
-        or quantize_money(eo.forfeited_amount) != quantize_money(jo.forfeited_amount)
-        or quantize_money(eo.written_off_amount) != quantize_money(jo.written_off_amount)
-        or quantize_money(eo.remaining_amount) != quantize_money(jo.remaining_amount)
+        or quantize_money(eo.original_amount, currency=ccy) != quantize_money(jo.original_amount, currency=ccy)
+        or quantize_money(eo.settled_amount, currency=ccy) != quantize_money(jo.settled_amount, currency=ccy)
+        or quantize_money(eo.forfeited_amount, currency=ccy) != quantize_money(jo.forfeited_amount, currency=ccy)
+        or quantize_money(eo.written_off_amount, currency=ccy) != quantize_money(jo.written_off_amount, currency=ccy)
+        or quantize_money(eo.remaining_amount, currency=ccy) != quantize_money(jo.remaining_amount, currency=ccy)
         or (eo.due_date or None) != (jo.due_date or None)
         or e_set != j_set
         or e_adj != j_adj
@@ -475,11 +516,14 @@ def compare_excel_vs_json(
         if excel_tx.currency.upper() != json_tx.currency.upper():
             diffs.append(f"currency: Excel={excel_tx.currency} vs JSON={json_tx.currency}")
 
+    tx_ccy = excel_tx.currency
     for field_name in ("verified_total", "balance_before", "balance_after"):
-        ev = quantize_money(getattr(excel_tx, field_name))
-        jv = quantize_money(getattr(json_tx, field_name))
+        ev = quantize_money(getattr(excel_tx, field_name), currency=tx_ccy)
+        jv = quantize_money(getattr(json_tx, field_name), currency=tx_ccy)
         if ev != jv:
-            diffs.append(f"{field_name}: Excel={ev:.2f} vs JSON={jv:.2f}")
+            diffs.append(
+                f"{field_name}: Excel={money_str(ev, currency=tx_ccy)} vs JSON={money_str(jv, currency=tx_ccy)}"
+            )
 
     if excel_tx.local_date != json_tx.local_date:
         diffs.append(f"local_date: Excel={excel_tx.local_date} vs JSON={json_tx.local_date}")
@@ -511,10 +555,12 @@ def compare_excel_vs_json(
         )
 
     if full:
+        p_ccy = excel_tx.purchase_currency or tx_ccy
         for field_name in ("receipt_subtotal", "receipt_tax_total", "receipt_final_total", "bank_deduction"):
             ev = getattr(excel_tx, field_name)
             jv = getattr(json_tx, field_name)
-            if ev is not None and (jv is None or quantize_money(ev) != quantize_money(jv)):
+            f_ccy = tx_ccy if field_name == "bank_deduction" else p_ccy
+            if ev is not None and (jv is None or quantize_money(ev, currency=f_ccy) != quantize_money(jv, currency=f_ccy)):
                 diffs.append(f"{field_name}: Excel={ev} vs JSON={jv}")
 
     exempt_ids = exempt_obligation_ids or set()
@@ -587,17 +633,20 @@ def compare_excel_vs_json(
                 diffs.append(
                     f"item {ei.item_id} category: Excel=({ei.category}/{ei.subcategory}) vs JSON=({ji.category}/{ji.subcategory})"
                 )
-            if quantize_money(ei.final_price) != quantize_money(ji.final_price):
+            if quantize_money(ei.final_price, currency=tx_ccy) != quantize_money(ji.final_price, currency=tx_ccy):
                 diffs.append(
-                    f"item {ei.item_id} final_price: Excel={quantize_money(ei.final_price):.2f} vs JSON={quantize_money(ji.final_price):.2f}"
+                    f"item {ei.item_id} final_price: Excel={money_str(ei.final_price, currency=tx_ccy)} "
+                    f"vs JSON={money_str(ji.final_price, currency=tx_ccy)}"
                 )
             for opt_f in ("pre_tax_price", "tax_amount"):
                 ev = getattr(ei, opt_f)
                 jv = getattr(ji, opt_f)
-                if (ev is not None) != (jv is not None) or (ev is not None and quantize_money(ev) != quantize_money(jv)):
+                if (ev is not None) != (jv is not None) or (
+                    ev is not None and quantize_money(ev, currency=tx_ccy) != quantize_money(jv, currency=tx_ccy)
+                ):
                     diffs.append(f"item {ei.item_id} {opt_f}: Excel={ev} vs JSON={jv}")
             if full and (ei.running_balance is not None and ji.running_balance is not None) and (
-                quantize_money(ei.running_balance) != quantize_money(ji.running_balance)
+                quantize_money(ei.running_balance, currency=tx_ccy) != quantize_money(ji.running_balance, currency=tx_ccy)
             ):
                 diffs.append(
                     f"item {ei.item_id} running_balance: Excel={ei.running_balance} vs JSON={ji.running_balance}"

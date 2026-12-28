@@ -63,7 +63,9 @@ from .fava_primitives import (
 )
 
 
-def _allocate_item_amounts(total_amt: Decimal, weights: Sequence[Decimal]) -> List[Decimal]:
+def _allocate_item_amounts(
+    total_amt: Decimal, weights: Sequence[Decimal], *, currency: Optional[str] = None
+) -> List[Decimal]:
     if not weights:
         return []
     if total_amt == D_ZERO:
@@ -76,7 +78,7 @@ def _allocate_item_amounts(total_amt: Decimal, weights: Sequence[Decimal]) -> Li
         return pos_weights
     if w_sum == D_ZERO:
         pos_weights = [Decimal("1") for _ in weights]
-    return allocate_proportional(total_amt, pos_weights)
+    return allocate_proportional(total_amt, pos_weights, currency=currency)
 
 
 def _resolve_spending_interval_ranges(
@@ -301,7 +303,7 @@ def analyze_spending(
                     "account_display": tx.account_display_name,
                     "currency": ccy,
                     "flow": tx.flow_direction,
-                    "amount": money_str(eff.non_expenditure_amount),
+                    "amount": money_str(eff.non_expenditure_amount, currency=ccy),
                 }
             )
             if eff.movement_class == "transfer":
@@ -439,10 +441,10 @@ def analyze_spending(
             gross_weights = (
                 net_weights
                 if tx.transaction_type in TRANSFER_TRANSACTION_TYPES
-                else [q2(it.final_price) for it in items]
+                else [q2(it.final_price, currency=ccy) for it in items]
             )
-            net_allocs = _allocate_item_amounts(eff.personal_net_spend, net_weights)
-            gross_allocs = _allocate_item_amounts(eff.gross_outflow, gross_weights)
+            net_allocs = _allocate_item_amounts(eff.personal_net_spend, net_weights, currency=ccy)
+            gross_allocs = _allocate_item_amounts(eff.gross_outflow, gross_weights, currency=ccy)
             line_specs = [
                 (
                     (it.category or tx.primary_category or "Uncategorized").strip(),
@@ -601,15 +603,16 @@ def analyze_spending(
     for ccy in sorted(by_ccy):
         slot = by_ccy[ccy]
         cat_denom = q2(
-            slot["essential_net_spend"] + slot["discretionary_net_spend"] + slot["financial_charges_net_spend"]
+            slot["essential_net_spend"] + slot["discretionary_net_spend"] + slot["financial_charges_net_spend"],
+            currency=ccy,
         )
 
         # Derive exact hierarchical category & subcategory totals directly from Fava Tree
         cat_rows_raw: List[Tuple[Decimal, str, Dict[str, Any], Decimal]] = []
         for cat_name, cat_meta in slot["by_category"].items():
             cat_path = join_category_path(cat_name)
-            cat_net = q2(net_tree.get(cat_path).balance_children.get(ccy, D_ZERO))
-            cat_gross = q2(gross_tree.get(cat_path).balance_children.get(ccy, D_ZERO))
+            cat_net = q2(net_tree.get(cat_path).balance_children.get(ccy, D_ZERO), currency=ccy)
+            cat_gross = q2(gross_tree.get(cat_path).balance_children.get(ccy, D_ZERO), currency=ccy)
             cat_rows_raw.append((cat_net, cat_name, cat_meta, cat_gross))
         cat_rows_raw.sort(key=lambda item: (-item[0], item[1]))
 
@@ -618,8 +621,8 @@ def analyze_spending(
             sub_rows_raw: List[Tuple[Decimal, str, int, Decimal]] = []
             for sub_name, sub_item_count in cat_meta["subcategories"].items():
                 sub_path = join_category_path(cat_name, sub_name)
-                sub_net = q2(net_tree.get(sub_path).balance_children.get(ccy, D_ZERO))
-                sub_gross = q2(gross_tree.get(sub_path).balance_children.get(ccy, D_ZERO))
+                sub_net = q2(net_tree.get(sub_path).balance_children.get(ccy, D_ZERO), currency=ccy)
+                sub_gross = q2(gross_tree.get(sub_path).balance_children.get(ccy, D_ZERO), currency=ccy)
                 sub_rows_raw.append((sub_net, sub_name, sub_item_count, sub_gross))
             sub_rows_raw.sort(key=lambda item: (-item[0], item[1]))
 
@@ -627,16 +630,16 @@ def analyze_spending(
                 {
                     "category": cat_name,
                     "classification": cat_meta["classification"],
-                    "gross_outflow": money_str(cat_gross),
-                    "personal_net_spend": money_str(cat_net),
+                    "gross_outflow": money_str(cat_gross, currency=ccy),
+                    "personal_net_spend": money_str(cat_net, currency=ccy),
                     "share_pct": str(pct(cat_net, cat_denom)) if cat_denom > D_ZERO else None,
                     "item_count": cat_meta["item_count"],
                     "tx_count": cat_meta["tx_count"],
                     "subcategories": [
                         {
                             "subcategory": sub_name,
-                            "gross_outflow": money_str(sub_gross),
-                            "personal_net_spend": money_str(sub_net),
+                            "gross_outflow": money_str(sub_gross, currency=ccy),
+                            "personal_net_spend": money_str(sub_net, currency=ccy),
                             "share_of_category_pct": (
                                 str(pct(sub_net, cat_net)) if cat_net > D_ZERO else None
                             ),
@@ -660,11 +663,11 @@ def analyze_spending(
                 "category": p["category"],
                 "subcategory": p["subcategory"],
                 "unit_count": p["unit_count"],
-                "gross_outflow": money_str(p["gross_outflow"]),
-                "personal_net_spend": money_str(p["personal_net_spend"]),
-                "avg_unit_paid": money_str(q2(p["personal_net_spend"] / Decimal(p["unit_count"]))),
-                "min_unit_paid": money_str(p["min_unit_paid"]),
-                "max_unit_paid": money_str(p["max_unit_paid"]),
+                "gross_outflow": money_str(p["gross_outflow"], currency=ccy),
+                "personal_net_spend": money_str(p["personal_net_spend"], currency=ccy),
+                "avg_unit_paid": money_str(q2(p["personal_net_spend"] / Decimal(p["unit_count"]), currency=ccy), currency=ccy),
+                "min_unit_paid": money_str(p["min_unit_paid"], currency=ccy),
+                "max_unit_paid": money_str(p["max_unit_paid"], currency=ccy),
                 "transaction_ids": p["transaction_ids"],
             }
             for p in prods_sorted
@@ -678,20 +681,20 @@ def analyze_spending(
         cycs_ser: List[Dict[str, Any]] = []
         prev_net: Optional[Decimal] = None
         for c in cycs_sorted:
-            delta = q2(c["personal_net_spend"] - prev_net) if prev_net is not None else None
+            delta = q2(c["personal_net_spend"] - prev_net, currency=ccy) if prev_net is not None else None
             delta_pct = pct(delta, prev_net) if (delta is not None and prev_net and prev_net > D_ZERO) else None
             cycs_ser.append(
                 {
                     "income_cycle": c["income_cycle"],
                     "first_date": c["first_date"].isoformat(),
                     "last_date": c["last_date"].isoformat(),
-                    "gross_outflow": money_str(c["gross_outflow"]),
-                    "personal_net_spend": money_str(c["personal_net_spend"]),
-                    "essential_net_spend": money_str(c["essential_net_spend"]),
-                    "discretionary_net_spend": money_str(c["discretionary_net_spend"]),
-                    "financial_charges_net_spend": money_str(c["financial_charges_net_spend"]),
+                    "gross_outflow": money_str(c["gross_outflow"], currency=ccy),
+                    "personal_net_spend": money_str(c["personal_net_spend"], currency=ccy),
+                    "essential_net_spend": money_str(c["essential_net_spend"], currency=ccy),
+                    "discretionary_net_spend": money_str(c["discretionary_net_spend"], currency=ccy),
+                    "financial_charges_net_spend": money_str(c["financial_charges_net_spend"], currency=ccy),
                     "tx_count": c["tx_count"],
-                    "change_vs_previous_cycle": money_str(delta) if delta is not None else None,
+                    "change_vs_previous_cycle": money_str(delta, currency=ccy) if delta is not None else None,
                     "change_vs_previous_cycle_pct": str(delta_pct) if delta_pct is not None else None,
                 }
             )
@@ -708,7 +711,7 @@ def analyze_spending(
         else:
             first_v = cycs_sorted[0]["personal_net_spend"]
             last_v = cycs_sorted[-1]["personal_net_spend"]
-            diff_v = q2(last_v - first_v)
+            diff_v = q2(last_v - first_v, currency=ccy)
             chg_pct = pct(diff_v, first_v) if first_v > D_ZERO else None
             direction = "increasing" if diff_v > D_ZERO else ("decreasing" if diff_v < D_ZERO else "flat")
             trend_summary = {
@@ -716,15 +719,15 @@ def analyze_spending(
                 "cycles_compared": len(cycs_sorted),
                 "first_cycle": cycs_sorted[0]["income_cycle"],
                 "latest_cycle": cycs_sorted[-1]["income_cycle"],
-                "net_change": money_str(diff_v),
+                "net_change": money_str(diff_v, currency=ccy),
                 "net_change_pct": str(chg_pct) if chg_pct is not None else None,
             }
 
         years_ser = [
             {
                 "year": y["year"],
-                "gross_outflow": money_str(y["gross_outflow"]),
-                "personal_net_spend": money_str(y["personal_net_spend"]),
+                "gross_outflow": money_str(y["gross_outflow"], currency=ccy),
+                "personal_net_spend": money_str(y["personal_net_spend"], currency=ccy),
                 "tx_count": y["tx_count"],
             }
             for y in sorted(slot["by_year"].values(), key=lambda x: x["year"])
@@ -733,8 +736,8 @@ def analyze_spending(
             {
                 "account_id": a["account_id"],
                 "account_display": a["account_display"],
-                "gross_outflow": money_str(a["gross_outflow"]),
-                "personal_net_spend": money_str(a["personal_net_spend"]),
+                "gross_outflow": money_str(a["gross_outflow"], currency=ccy),
+                "personal_net_spend": money_str(a["personal_net_spend"], currency=ccy),
                 "tx_count": a["tx_count"],
             }
             for a in sorted(slot["by_account"].values(), key=lambda x: (-x["personal_net_spend"], x["account_id"]))
@@ -742,8 +745,8 @@ def analyze_spending(
         countries_ser = [
             {
                 "country": ct["country"],
-                "gross_outflow": money_str(ct["gross_outflow"]),
-                "personal_net_spend": money_str(ct["personal_net_spend"]),
+                "gross_outflow": money_str(ct["gross_outflow"], currency=ccy),
+                "personal_net_spend": money_str(ct["personal_net_spend"], currency=ccy),
                 "tx_count": ct["tx_count"],
             }
             for ct in sorted(slot["by_country"].values(), key=lambda x: (-x["personal_net_spend"], x["country"]))
@@ -751,7 +754,7 @@ def analyze_spending(
 
         excl_ccy = {
             k: {
-                "amount": money_str(v["amount"]),
+                "amount": money_str(v["amount"], currency=ccy),
                 "tx_count": v["tx_count"],
                 "tx_ids": v["tx_ids"],
             }
@@ -766,7 +769,7 @@ def analyze_spending(
             iv_net = row.personal_net.get(ccy, D_ZERO)
             iv_gross = row.gross_outflow.get(ccy, D_ZERO)
             iv_cats = {
-                cat_k: money_str(cat_inv[ccy])
+                cat_k: money_str(cat_inv[ccy], currency=ccy)
                 for cat_k, cat_inv in sorted(row.category_net_totals.items())
                 if ccy in cat_inv
             }
@@ -775,8 +778,8 @@ def analyze_spending(
                     "label": row.date_range.label(interval_obj),
                     "begin": row.date_range.begin.isoformat(),
                     "end_inclusive": row.date_range.end_inclusive.isoformat(),
-                    "personal_net_spend": money_str(iv_net),
-                    "gross_outflow": money_str(iv_gross),
+                    "personal_net_spend": money_str(iv_net, currency=ccy),
+                    "gross_outflow": money_str(iv_gross, currency=ccy),
                     "by_category": iv_cats,
                 }
             )
@@ -795,8 +798,8 @@ def analyze_spending(
             cur_gross = pt.gross_outflow.get(ccy, D_ZERO)
             if prev_cum_net is None or cur_net != prev_cum_net or cur_gross != prev_cum_gross:
                 cum_dates.append(pt.date.isoformat())
-                cum_net_vals.append(money_str(cur_net))
-                cum_gross_vals.append(money_str(cur_gross))
+                cum_net_vals.append(money_str(cur_net, currency=ccy))
+                cum_gross_vals.append(money_str(cur_gross, currency=ccy))
                 prev_cum_net = cur_net
                 prev_cum_gross = cur_gross
 
@@ -804,38 +807,38 @@ def analyze_spending(
             "currency": ccy,
             "data_kind": "actual",
             "totals": {
-                "gross_outflow": money_str(slot["gross_outflow"]),
-                "personal_net_spend": money_str(slot["personal_net_spend"]),
-                "friend_shares_fronted": money_str(slot["friend_shares_fronted"]),
-                "refunds_applied": money_str(slot["refunds_applied"]),
+                "gross_outflow": money_str(slot["gross_outflow"], currency=ccy),
+                "personal_net_spend": money_str(slot["personal_net_spend"], currency=ccy),
+                "friend_shares_fronted": money_str(slot["friend_shares_fronted"], currency=ccy),
+                "refunds_applied": money_str(slot["refunds_applied"], currency=ccy),
                 **(
-                    {"excess_refunds_disclosed": money_str(slot["excess_refunds_disclosed"])}
+                    {"excess_refunds_disclosed": money_str(slot["excess_refunds_disclosed"], currency=ccy)}
                     if slot["excess_refunds_disclosed"] > D_ZERO
                     else {}
                 ),
                 **(
-                    {"fx_refund_difference_total": money_str(slot["fx_refund_difference_total"])}
+                    {"fx_refund_difference_total": money_str(slot["fx_refund_difference_total"], currency=ccy)}
                     if slot["fx_refund_difference_total"] != D_ZERO
                     else {}
                 ),
-                "unlinked_refunds_deducted": money_str(slot["unlinked_refunds_deducted"]),
-                "essential_net_spend": money_str(slot["essential_net_spend"]),
-                "discretionary_net_spend": money_str(slot["discretionary_net_spend"]),
-                "financial_charges_net_spend": money_str(slot["financial_charges_net_spend"]),
+                "unlinked_refunds_deducted": money_str(slot["unlinked_refunds_deducted"], currency=ccy),
+                "essential_net_spend": money_str(slot["essential_net_spend"], currency=ccy),
+                "discretionary_net_spend": money_str(slot["discretionary_net_spend"], currency=ccy),
+                "financial_charges_net_spend": money_str(slot["financial_charges_net_spend"], currency=ccy),
                 "essential_share_pct": (
                     str(pct(slot["essential_net_spend"], cat_denom)) if cat_denom > D_ZERO else None
                 ),
                 "discretionary_share_pct": (
                     str(pct(slot["discretionary_net_spend"], cat_denom)) if cat_denom > D_ZERO else None
                 ),
-                "verified_income_total": money_str(slot["income_total"]),
+                "verified_income_total": money_str(slot["income_total"], currency=ccy),
                 **(
-                    {"cashback_rewards_total": money_str(slot["cashback_rewards_total"])}
+                    {"cashback_rewards_total": money_str(slot["cashback_rewards_total"], currency=ccy)}
                     if slot["cashback_rewards_total"] != D_ZERO
                     else {}
                 ),
                 **(
-                    {"cash_discrepancies_total": money_str(slot["cash_discrepancies_total"])}
+                    {"cash_discrepancies_total": money_str(slot["cash_discrepancies_total"], currency=ccy)}
                     if slot["cash_discrepancies_total"] != D_ZERO
                     else {}
                 ),
@@ -943,7 +946,7 @@ _CADENCE_MONTH_STEPS: Dict[str, Tuple[str, int]] = {
     "semiannual": ("monthly", 6),
     "annual": ("yearly", 1),
 }
-_COMPLETED_COMMITMENT_STATUSES = frozenset({"paid", "completed", "cancelled", "canceled", "settled", "received", "ended", "inactive", "stopped"})
+_COMPLETED_COMMITMENT_STATUSES = frozenset({"paid", "completed", "cancelled", "canceled", "settled", "received", "ended", "inactive", "stopped", "paused"})
 
 
 def _is_schedule_completed_as_of(item: Dict[str, Any], effective_as_of: date) -> bool:
@@ -958,6 +961,16 @@ def _is_schedule_completed_as_of(item: Dict[str, Any], effective_as_of: date) ->
     )
     if done_d is not None:
         return done_d <= effective_as_of
+    # Scenario 074: Suppress forecasts while inside an explicit pause window; resume after pause end
+    raw_pauses = item.get("pause_periods")
+    if isinstance(raw_pauses, (list, tuple)):
+        for pp in raw_pauses:
+            if not isinstance(pp, dict):
+                continue
+            p_start = _parse_optional_iso_date(pp.get("start") or pp.get("start_date") or pp.get("paused_on"))
+            p_end = _parse_optional_iso_date(pp.get("end") or pp.get("end_date") or pp.get("resumed_on"))
+            if p_start is not None and p_start <= effective_as_of and (p_end is None or effective_as_of <= p_end):
+                return True
     if item.get("completed") is True or str(item.get("status") or "").strip().lower() in _COMPLETED_COMMITMENT_STATUSES:
         rec = item.get("recurrence") if isinstance(item.get("recurrence"), dict) else item
         if str(rec.get("end_mode") or "").strip().lower() == "on_date":
@@ -1238,12 +1251,41 @@ def _build_recurring_schedules_for_currency(
         if added_d is not None and added_d > effective_as_of:
             continue
 
-        recur, recur_cadence = parse_recur_config_dict(cfg.get("recurrence") or cfg)
+        # Scenario 075: Support effective-dated schedule_rule_history
+        eff_rec_src = cfg.get("recurrence") or cfg
+        eff_cad_override = cfg.get("cadence")
+        raw_srh = cfg.get("schedule_rule_history")
+        if isinstance(raw_srh, (list, tuple)):
+            best_sr_d: Optional[date] = None
+            for sr in raw_srh:
+                if not isinstance(sr, dict):
+                    continue
+                sd = _parse_optional_iso_date(sr.get("effective_date"))
+                if sd is not None and sd <= effective_as_of and (best_sr_d is None or sd >= best_sr_d):
+                    best_sr_d = sd
+                    eff_rec_src = sr.get("recurrence") or sr
+                    if sr.get("cadence"):
+                        eff_cad_override = sr.get("cadence")
+        recur, recur_cadence = parse_recur_config_dict(eff_rec_src)
         if recur is None:
             continue
 
         try:
-            amt = _resolve_personal_amount(cfg)
+            # Scenario 074 / 080: Apply effective-dated price_history as of effective_as_of
+            eff_price_cfg = cfg
+            raw_ph = cfg.get("price_history")
+            if isinstance(raw_ph, (list, tuple)):
+                best_ph_d: Optional[date] = None
+                for ph in raw_ph:
+                    if not isinstance(ph, dict):
+                        continue
+                    pd_v = _parse_optional_iso_date(ph.get("effective_date"))
+                    if pd_v is not None and pd_v <= effective_as_of and (best_ph_d is None or pd_v >= best_ph_d):
+                        best_ph_d = pd_v
+                        eff_price_cfg = ph
+            amt = _resolve_personal_amount(eff_price_cfg)
+            if amt is None:
+                amt = _resolve_personal_amount(cfg)
             if amt is None:
                 continue
         except Exception:
@@ -1281,7 +1323,7 @@ def _build_recurring_schedules_for_currency(
                     currency=ccy,
                     amount=amt,
                     date_rule=recur,
-                    cadence=str(cfg.get("cadence") or recur_cadence or recur.frequency),
+                    cadence=str(eff_cad_override or recur_cadence or recur.frequency),
                     exact_date=bool(cfg.get("exact_date", False)),
                     lookback_days=lb_days,
                     service_key=skey,
@@ -1298,7 +1340,13 @@ def _build_recurring_schedules_for_currency(
         if skey and skey in configured_service_keys:
             continue
         sub_status = str(sub.get("status") or "").strip().lower()
-        if sub_status in ("missing_expected_renewal", "cancelled_confirmed", "ended_confirmed"):
+        if sub_status in (
+            "missing_expected_renewal",
+            "cancelled_confirmed",
+            "ended_confirmed",
+            "cancelled_active_until_term_end",
+            "paused",
+        ):
             continue
         if sub_status in ("insufficient_evidence", "cadence_unverified"):
             rule_counts["unverified_cadence_subscriptions"] += 1

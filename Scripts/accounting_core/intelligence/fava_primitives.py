@@ -120,8 +120,8 @@ class SimpleCounterInventory(dict[str, Decimal]):
         """Serialize as `{currency: '0.00'}` without mixing currencies."""
         if currency is not None:
             val = self.get(currency)
-            return {currency: money_str(val)} if val is not None else {}
-        return {ccy: money_str(self[ccy]) for ccy in sorted(self)}
+            return {currency: money_str(val, currency=currency)} if val is not None else {}
+        return {ccy: money_str(self[ccy], currency=ccy) for ccy in sorted(self)}
 
 
 # =============================================================================

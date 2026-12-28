@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .constants import validate_supported_schema_version
 from .models import EvidenceItem, TransactionRecord
-from .money import quantize_money
+from .money import currency_minor_units, money_str, quantize_money
 from .numbering import build_transaction_artifact_stem, evidence_sort_key, tx_ids_equivalent
 from .paths import atomic_write_text
 
@@ -256,14 +256,15 @@ def build_html_proof(
         ),
         "country": tx.country,
         "currency": tx.currency,
-        "verified_total": f"{quantize_money(tx.verified_total):.2f}",
+        "verified_total": money_str(tx.verified_total, currency=tx.currency),
         "files": manifest_files,
     }
     manifest_json = json.dumps(manifest_obj, ensure_ascii=False).replace("</", "<\\/")
 
     date_display = tx.local_date.strftime("%d/%m/%Y")
     time_display = tx.observed_time_human()
-    amount_display = f"{quantize_money(tx.verified_total):,.2f} {tx.currency}"
+    dp_html = currency_minor_units(tx.currency)
+    amount_display = f"{quantize_money(tx.verified_total, currency=tx.currency):,.{dp_html}f} {tx.currency}"
     tx_id_esc = html.escape(tx.transaction_id)
 
     doc_html = f"""<!DOCTYPE html>

@@ -123,6 +123,7 @@ class RecurConfig:
     end_occurrences: Optional[int] = None
     skip_weekend: bool = False
     weekend_solve_mode: Optional[str] = None  # before | after
+    holidays: Tuple[date, ...] = ()
 
     def __post_init__(self) -> None:
         freq = (self.frequency or "").strip().lower()
@@ -155,6 +156,10 @@ class RecurConfig:
             if wm not in _VALID_WEEKEND_MODES:
                 raise ValueError("`weekend_solve_mode` ('before' or 'after') is required when `skip_weekend` is set")
             object.__setattr__(self, "weekend_solve_mode", wm)
+
+        if self.holidays:
+            norm_hols = tuple(sorted({d for d in self.holidays if isinstance(d, date)}))
+            object.__setattr__(self, "holidays", norm_hols)
 
 
 def _parse_iso_date_strict(raw: Any) -> Optional[date]:
@@ -239,6 +244,13 @@ def parse_recur_config_dict(raw: Any) -> Tuple[Optional[RecurConfig], Optional[s
         end_occ = _parse_strict_int(raw.get("end_occurrences"))
         skip_wknd = bool(raw.get("skip_weekend", False))
         wknd_mode = raw.get("weekend_solve_mode")
+        raw_hols = raw.get("holidays") or ()
+        parsed_hols: List[date] = []
+        if isinstance(raw_hols, (list, tuple, set)):
+            for hd in raw_hols:
+                pd = _parse_iso_date_strict(hd)
+                if pd is not None:
+                    parsed_hols.append(pd)
         rc = RecurConfig(
             frequency=freq,
             start=start_d,
@@ -249,6 +261,7 @@ def parse_recur_config_dict(raw: Any) -> Tuple[Optional[RecurConfig], Optional[s
             end_occurrences=end_occ,
             skip_weekend=skip_wknd,
             weekend_solve_mode=str(wknd_mode).strip().lower() if wknd_mode else None,
+            holidays=tuple(sorted(set(parsed_hols))),
         )
     except (ValueError, TypeError):
         return None, None
@@ -315,21 +328,85 @@ class ForecastDateContext:
     overrun_days: int = 0
 
 
-def adjust_for_weekend(d: date, solve_mode: str) -> date:
-    """Move a Saturday/Sunday occurrence to Friday (`before`) or Monday (`after`).
+def adjust_for_weekend(
+    d: date, solve_mode: str, holidays: Sequence[date] = ()
+) -> date:
+    """Move a Saturday/Sunday (and optional public holiday) occurrence to the nearest working day.
 
-    Adapted from Actual Budget `getDateWithSkippedWeekend` (`shared/schedules.ts`).
+    Adapted from Actual Budget `getDateWithSkippedWeekend` (`shared/schedules.ts`),
+    extended with optional explicit public-holiday shifting for last-working-day bills (Scenario 075).
     """
-    wd = d.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
-    if wd < 5:
-        return d
-    if solve_mode == "after":
-        shift = 7 - wd  # Sat(+2)->Mon, Sun(+1)->Mon
-        return d + timedelta(days=shift) if d <= date.max - timedelta(days=shift) else date.max
-    if solve_mode == "before":
-        shift = wd - 4  # Sat(-1)->Fri, Sun(-2)->Fri
-        return d - timedelta(days=shift) if d >= date.min + timedelta(days=shift) else date.min
-    raise ValueError(f"Unknown weekend_solve_mode: {solve_mode!r}")
+    if solve_mode not in ("before", "after"):
+        raise ValueError(f"Unknown weekend_solve_mode: {solve_mode!r}")
+    hol_set = set(holidays) if holidays else set()
+    cur = d
+    step = ONE_DAY if solve_mode == "after" else -ONE_DAY
+    for _ in range(60):
+        if cur.weekday() < 5 and cur not in hol_set:
+            return cur
+        if solve_mode == "after":
+            if cur >= date.max:
+                return date.max
+            cur = cur + step
+        else:
+            if cur <= date.min:
+                return date.min
+            cur = cur + step
+    return cur
+
+
+def expand_effective_dated_schedule(
+    schedule_history: Sequence[Dict[str, Any]],
+    *,
+    start: date,
+    end: date,
+    max_occurrences: int = MAX_SCHEDULE_OCCURRENCES,
+) -> List[Dict[str, Any]]:
+    """Expand an effective-dated sequence of recurrence rules without rewriting historical rule dates (Scenario 075).
+
+    Each entry in `schedule_history` supplies `effective_date` (ISO YYYY-MM-DD) and a recurrence dict
+    (parsed via `parse_recur_config_dict`), plus optional `label` / `note`.
+    """
+    parsed_rules: List[Tuple[date, RecurConfig, str, Dict[str, Any]]] = []
+    for raw in schedule_history:
+        if not isinstance(raw, dict):
+            continue
+        eff_d = _parse_iso_date_strict(raw.get("effective_date") or raw.get("start"))
+        rc, cad = parse_recur_config_dict(raw.get("recurrence") or raw)
+        if eff_d is None or rc is None:
+            continue
+        parsed_rules.append((eff_d, rc, cad or rc.frequency, raw))
+    if not parsed_rules:
+        return []
+    parsed_rules.sort(key=lambda item: item[0])
+
+    out: List[Dict[str, Any]] = []
+    seen_dates: set[date] = set()
+    for idx, (eff_d, rc, cad, raw) in enumerate(parsed_rules):
+        win_s = max(start, eff_d)
+        next_eff = parsed_rules[idx + 1][0] if idx + 1 < len(parsed_rules) else None
+        win_e = min(end, next_eff - ONE_DAY) if next_eff is not None else end
+        if win_e < win_s:
+            continue
+        dates = get_schedule_dates(rc, start=win_s, end=win_e, max_occurrences=max_occurrences)
+        for d in dates:
+            if d in seen_dates:
+                continue
+            seen_dates.add(d)
+            out.append(
+                {
+                    "date": d,
+                    "rule_effective_date": eff_d.isoformat(),
+                    "cadence": cad,
+                    "day_of_month": rc.day_of_month,
+                    "skip_weekend": rc.skip_weekend,
+                    "weekend_solve_mode": rc.weekend_solve_mode,
+                    "holidays_applied": [h.isoformat() for h in rc.holidays],
+                    "label": str(raw.get("label") or "").strip() or None,
+                }
+            )
+    out.sort(key=lambda item: item["date"])
+    return out
 
 
 def _raw_occurrence_at_step(config: RecurConfig, step_index: int) -> Optional[date]:
@@ -492,7 +569,11 @@ def get_schedule_dates(
         if raw_stop_date is not None and raw_d > raw_stop_date:
             break
 
-        eff_d = adjust_for_weekend(raw_d, date_rule.weekend_solve_mode) if (date_rule.skip_weekend and date_rule.weekend_solve_mode) else raw_d
+        eff_d = (
+            adjust_for_weekend(raw_d, date_rule.weekend_solve_mode, holidays=date_rule.holidays)
+            if (date_rule.skip_weekend and date_rule.weekend_solve_mode)
+            else raw_d
+        )
 
         if needs_count_from_start:
             if eff_d == last_total_date:
@@ -506,8 +587,8 @@ def get_schedule_dates(
         # Stop once even a 'before'-shifted date cannot fall inside `end_limit`
         if end_limit is not None:
             if eff_d > end_limit:
-                # For weekend solve 'before', raw_d could be 2 days ahead; if raw_d > end_limit + 2d, all future raw_d are strictly past end_limit
-                pad_check = raw_d - timedelta(days=2) if raw_d > date.min + timedelta(days=2) else date.min
+                max_shift_pad = 2 + len(date_rule.holidays)
+                pad_check = raw_d - timedelta(days=max_shift_pad) if raw_d > date.min + timedelta(days=max_shift_pad) else date.min
                 if not date_rule.skip_weekend or pad_check > end_limit:
                     break
                 continue

@@ -39,7 +39,7 @@ from ..models import (
     SettlementPaymentRecord,
     TransactionRecord,
 )
-from ..money import ZERO, money_str, quantize_money
+from ..money import ZERO, currency_minor_units, money_str, quantize_money
 from ..numbering import normalize_tx_id
 from ..paths import (
     ProjectPaths,
@@ -161,15 +161,16 @@ HELD_FUNDS_OBLIGATION_TYPES = frozenset(
 )
 
 
-def q2(value: Decimal | int | str) -> Decimal:
-    return quantize_money(value)
+def q2(value: Decimal | int | str, *, currency: Optional[str] = None) -> Decimal:
+    return quantize_money(value, currency=currency)
 
 
-def q2_fast(val: Any) -> Decimal:
-    """Return `val` directly when already a finite 2-dp Decimal, else `q2(val)`."""
-    if isinstance(val, Decimal) and val.is_finite() and val.as_tuple().exponent == -2:
+def q2_fast(val: Any, *, currency: Optional[str] = None) -> Decimal:
+    """Return `val` directly when already a finite Decimal matching the currency's scale, else `q2`."""
+    exp = -currency_minor_units(currency)
+    if isinstance(val, Decimal) and val.is_finite() and val.as_tuple().exponent == exp:
         return val
-    return q2(val)
+    return q2(val, currency=currency)
 
 
 def q4(value: Decimal) -> Decimal:
@@ -1067,7 +1068,8 @@ def classify_tx_spending(
 ) -> TxSpendingEffect:
     """Deterministically classify a transaction's gross cash outflow vs actual personal spending."""
     tt = tx.transaction_type
-    amt = q2(tx.verified_total)
+    tx_ccy = tx.currency.upper()
+    amt = q2(tx.verified_total, currency=tx_ccy)
     is_fin_charge = tt == "financial_charge" or tx.primary_category == "Financial Charges"
 
     if tt in TRANSFER_TRANSACTION_TYPES:
@@ -1076,12 +1078,13 @@ def classify_tx_spending(
         if tx.flow_direction == "outgoing" and tx.items:
             fee_amt = q2(
                 sum(
-                    (q2(it.final_price) for it in tx.items if (it.category or "").strip() == "Financial Charges"),
+                    (q2(it.final_price, currency=tx_ccy) for it in tx.items if (it.category or "").strip() == "Financial Charges"),
                     D_ZERO,
-                )
+                ),
+                currency=tx_ccy,
             )
             if fee_amt > D_ZERO:
-                principal_amt = max(D_ZERO, q2(amt - fee_amt))
+                principal_amt = max(D_ZERO, q2(amt - fee_amt, currency=tx_ccy))
                 return TxSpendingEffect(
                     gross_outflow=fee_amt,
                     personal_net_spend=fee_amt,
@@ -1101,13 +1104,14 @@ def classify_tx_spending(
             fee_amt = q2(
                 sum(
                     (
-                        q2(it.final_price)
+                        q2(it.final_price, currency=tx_ccy)
                         for it in tx.items
                         if (it.category or "").strip() == "Financial Charges"
                         and (it.component_type or "").strip().lower() == "deduction"
                     ),
                     D_ZERO,
-                )
+                ),
+                currency=tx_ccy,
             )
             if fee_amt > D_ZERO:
                 return TxSpendingEffect(
@@ -1136,12 +1140,13 @@ def classify_tx_spending(
             realized_amt = q2(
                 sum(
                     (
-                        q2(it.final_price)
+                        q2(it.final_price, currency=tx_ccy)
                         for it in tx.items
                         if (it.component_type or "").strip().lower() in ("deposit_applied", "rejected_reimbursement")
                     ),
                     D_ZERO,
-                )
+                ),
+                currency=tx_ccy,
             )
             if realized_amt > D_ZERO:
                 is_ess_adj = any(
@@ -1154,7 +1159,7 @@ def classify_tx_spending(
                     personal_net_spend=realized_amt,
                     friend_share=D_ZERO,
                     refunded_amount=D_ZERO,
-                    non_expenditure_amount=max(D_ZERO, q2(amt - realized_amt)),
+                    non_expenditure_amount=max(D_ZERO, q2(amt - realized_amt, currency=tx_ccy)),
                     movement_class="spending",
                     is_essential=is_ess_adj,
                     is_financial_charge=False,
@@ -1165,13 +1170,14 @@ def classify_tx_spending(
         if tx.items:
             fee_amt = q2(
                 sum(
-                    (q2(it.final_price) for it in tx.items if (it.category or "").strip() == "Financial Charges"),
+                    (q2(it.final_price, currency=tx_ccy) for it in tx.items if (it.category or "").strip() == "Financial Charges"),
                     D_ZERO,
-                )
+                ),
+                currency=tx_ccy,
             )
             if fee_amt > D_ZERO:
                 gross_fee = fee_amt if tx.flow_direction == "outgoing" else D_ZERO
-                non_exp = max(D_ZERO, q2(amt - gross_fee))
+                non_exp = max(D_ZERO, q2(amt - gross_fee, currency=tx_ccy))
                 return TxSpendingEffect(
                     gross_outflow=gross_fee,
                     personal_net_spend=fee_amt,
@@ -1268,25 +1274,25 @@ def classify_tx_spending(
     # Friend's share fronted by owner (receivable_shared / subscription_shared) is NOT personal consumption.
     # Also capture explicit "Shared Payments" item rows (handles advance-funded shared subscriptions where
     # participant shares settle a prior advance_held obligation rather than creating a new receivable).
-    tx_ccy = tx.currency.upper()
     friend_share = D_ZERO
     rejected_personal_restore = D_ZERO
     for ob in tx.obligations:
         if ob.obligation_type in ("receivable_shared", "subscription_shared") and ob.currency.upper() == tx_ccy:
-            friend_share = q2(friend_share + q2(ob.original_amount))
+            friend_share = q2(friend_share + q2(ob.original_amount, currency=tx_ccy), currency=tx_ccy)
             if ob.rejected_claim_personal_cost and ob.written_off_amount > D_ZERO:
                 # Scenario 085: Employer rejected part of an expense claim -> restore rejected portion to personal cost
-                rejected_personal_restore = q2(rejected_personal_restore + q2(ob.written_off_amount))
+                rejected_personal_restore = q2(rejected_personal_restore + q2(ob.written_off_amount, currency=tx_ccy), currency=tx_ccy)
     if tt in ("shared_payment_i_paid", "subscription_shared") and tx.items:
         shared_item_share = q2(
             sum(
-                (q2(it.final_price) for it in tx.items if (it.category or "").strip() == "Shared Payments"),
+                (q2(it.final_price, currency=tx_ccy) for it in tx.items if (it.category or "").strip() == "Shared Payments"),
                 D_ZERO,
-            )
+            ),
+            currency=tx_ccy,
         )
         friend_share = min(amt, max(friend_share, shared_item_share))
     if rejected_personal_restore > D_ZERO:
-        friend_share = max(D_ZERO, q2(friend_share - rejected_personal_restore))
+        friend_share = max(D_ZERO, q2(friend_share - rejected_personal_restore, currency=tx_ccy))
 
     is_ess = tx.primary_category in essential_cats if not is_fin_charge else False
 
@@ -1295,20 +1301,21 @@ def classify_tx_spending(
         payable_share = q2(
             sum(
                 (
-                    q2(ob.original_amount)
+                    q2(ob.original_amount, currency=tx_ccy)
                     for ob in tx.obligations
                     if ob.obligation_type == "payable_shared" and ob.currency.upper() == tx_ccy
                 ),
                 D_ZERO,
-            )
+            ),
+            currency=tx_ccy,
         )
         base_personal = payable_share if payable_share > D_ZERO else amt
-        net = max(D_ZERO, q2(base_personal - linked_refund))
+        net = max(D_ZERO, q2(base_personal - linked_refund, currency=tx_ccy))
         return TxSpendingEffect(D_ZERO, net, D_ZERO, linked_refund, D_ZERO, "spending", is_ess, is_fin_charge)
 
     if tt == "deposit_forfeited":
         # Realized loss of previously paid deposit (no new cash outflow today)
-        net = max(D_ZERO, q2(amt - linked_refund))
+        net = max(D_ZERO, q2(amt - linked_refund, currency=tx_ccy))
         return TxSpendingEffect(D_ZERO, net, D_ZERO, linked_refund, D_ZERO, "spending", False, False)
 
     # Refundable security deposit bundled inside a single debit (e.g. rent + refundable deposit)
@@ -1316,18 +1323,19 @@ def classify_tx_spending(
     recoverable_deposit_share = D_ZERO
     for ob in tx.obligations:
         if ob.obligation_type == "deposit_recoverable" and ob.currency.upper() == tx_ccy:
-            recoverable_deposit_share = q2(recoverable_deposit_share + q2(ob.original_amount))
+            recoverable_deposit_share = q2(recoverable_deposit_share + q2(ob.original_amount, currency=tx_ccy), currency=tx_ccy)
     if tx.items:
         dep_item_share = q2(
             sum(
                 (
-                    q2(it.final_price)
+                    q2(it.final_price, currency=tx_ccy)
                     for it in tx.items
                     if (it.category or "").strip() == "Refundable Deposits"
                     and (it.subcategory or "").strip() == "Deposit Paid"
                 ),
                 D_ZERO,
-            )
+            ),
+            currency=tx_ccy,
         )
         recoverable_deposit_share = min(amt, max(recoverable_deposit_share, dep_item_share))
 
@@ -1336,8 +1344,8 @@ def classify_tx_spending(
     if tt == "financial_charge" and tx.flow_direction == "non_monetary":
         base_spendable = amt
         applied_ref = min(base_spendable, linked_refund)
-        excess_ref = max(D_ZERO, q2(linked_refund - base_spendable))
-        net = q2(base_spendable - applied_ref)
+        excess_ref = max(D_ZERO, q2(linked_refund - base_spendable, currency=tx_ccy))
+        net = q2(base_spendable - applied_ref, currency=tx_ccy)
         return TxSpendingEffect(
             gross_outflow=D_ZERO,
             personal_net_spend=net,
@@ -1357,18 +1365,19 @@ def classify_tx_spending(
         financed_principal = q2(
             sum(
                 (
-                    q2(it.final_price)
+                    q2(it.final_price, currency=tx_ccy)
                     for it in tx.items
                     if (it.component_type or "").strip().lower() == "financed_principal"
                 ),
                 D_ZERO,
-            )
+            ),
+            currency=tx_ccy,
         )
     gross = amt if tx.flow_direction == "outgoing" else D_ZERO
-    base_spendable = max(D_ZERO, q2(gross + financed_principal - friend_share - recoverable_deposit_share))
+    base_spendable = max(D_ZERO, q2(gross + financed_principal - friend_share - recoverable_deposit_share, currency=tx_ccy))
     applied_ref = min(base_spendable, linked_refund)
-    excess_ref = max(D_ZERO, q2(linked_refund - base_spendable))
-    net = q2(base_spendable - applied_ref)
+    excess_ref = max(D_ZERO, q2(linked_refund - base_spendable, currency=tx_ccy))
+    net = q2(base_spendable - applied_ref, currency=tx_ccy)
     if recoverable_deposit_share > D_ZERO and net == D_ZERO and friend_share == D_ZERO and applied_ref == D_ZERO:
         return TxSpendingEffect(
             gross_outflow=D_ZERO,

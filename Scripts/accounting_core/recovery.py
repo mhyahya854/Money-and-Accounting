@@ -48,15 +48,16 @@ from .formula_eval import (
     WorkbookFormulaEvaluator,
     validate_workbook_formulas,
 )
-from .html_proof import sha256_file, verify_html_proof
+from .html_proof import extract_embedded_files, read_html_proof_manifest, sha256_file, verify_html_proof
 from .json_records import (
     compare_excel_vs_json,
+    deserialize_transaction,
     index_transaction_jsons_in_dir,
     read_transaction_json,
 )
 from .locking import ConcurrencyLockError, ExecutionLock
 from .models import AccountRecord, ObligationRecord, TransactionRecord, strip_inflight_obligation_events
-from .money import quantize_money
+from .money import money_str, quantize_money
 from .numbering import (
     is_retired_reservation_status,
     normalize_tx_id,
@@ -454,8 +455,12 @@ def rollback_from_checkpoint(
                 exp_sha = entry.get("original_sha256")
                 if exp_sha and sha256_file(backup) != exp_sha:
                     raise RuntimeError(f"Snapshot backup corrupted for {t_key}")
-                atomic_copy_file(backup, target)
-                restored.append(paths.to_relative_posix(target))
+                if exp_sha and target.exists() and sha256_file(target) == exp_sha:
+                    # Target was never modified (e.g. an open/locked workbook that aborted pre-write): skip overwrite!
+                    restored.append(paths.to_relative_posix(target))
+                else:
+                    atomic_copy_file(backup, target)
+                    restored.append(paths.to_relative_posix(target))
             elif target.exists():
                 target.unlink()
                 removed.append(paths.to_relative_posix(target))
@@ -672,7 +677,7 @@ def scan_canonical_workbooks(
                     "sheets": list(lb_raw.get("sheets") or []),
                     "by_cycle": dict(lb_raw.get("by_cycle") or {}),
                     "by_sheet": {
-                        sn: (quantize_money(pair[0]) if pair[0] is not None else None, int(pair[1]))
+                        sn: (quantize_money(pair[0], currency=acc.currency) if pair[0] is not None else None, int(pair[1]))
                         for sn, pair in (lb_raw.get("by_sheet") or {}).items()
                     },
                 }
@@ -776,8 +781,8 @@ def scan_canonical_workbooks(
                         "local_timezone": lt.local_timezone,
                         "utc_offset": lt.utc_offset,
                         "income_cycle": lt.income_cycle,
-                        "balance_before": str(quantize_money(lt.balance_before)),
-                        "balance_after": str(quantize_money(lt.balance_after)),
+                        "balance_before": str(quantize_money(lt.balance_before, currency=acc.currency)),
+                        "balance_after": str(quantize_money(lt.balance_after, currency=acc.currency)),
                     }
                 derived_cache.setdefault("workbooks", {})[wb_rel] = {
                     "sha256": wb_sha,
@@ -896,14 +901,16 @@ def _find_all_committed_transactions(
 
 
 def _diff_single_obligation_vs_master(eo: ObligationRecord, mo: Dict[str, Any]) -> List[str]:
+    ccy = eo.currency
+    zero_s = money_str(Decimal("0"), currency=ccy)
     ob_checks: List[Tuple[str, Any, Any]] = [
         ("obligation_id", eo.obligation_id, mo["obligation_id"]),
-        ("original_amount", f"{quantize_money(eo.original_amount):.2f}", mo["original_amount"]),
+        ("original_amount", money_str(eo.original_amount, currency=ccy), mo["original_amount"]),
         ("status", eo.status, mo["status"]),
-        ("settled_amount", f"{quantize_money(eo.settled_amount):.2f}", mo["settled_amount"]),
-        ("forfeited_amount", f"{quantize_money(eo.forfeited_amount):.2f}", mo.get("forfeited_amount", "0.00")),
-        ("written_off_amount", f"{quantize_money(eo.written_off_amount):.2f}", mo.get("written_off_amount", "0.00")),
-        ("remaining_amount", f"{quantize_money(eo.remaining_amount):.2f}", mo["remaining_amount"]),
+        ("settled_amount", money_str(eo.settled_amount, currency=ccy), mo["settled_amount"]),
+        ("forfeited_amount", money_str(eo.forfeited_amount, currency=ccy), mo.get("forfeited_amount", zero_s)),
+        ("written_off_amount", money_str(eo.written_off_amount, currency=ccy), mo.get("written_off_amount", zero_s)),
+        ("remaining_amount", money_str(eo.remaining_amount, currency=ccy), mo["remaining_amount"]),
     ]
     if "currency" in mo and mo["currency"]:
         ob_checks.append(("currency", eo.currency.upper(), str(mo["currency"]).upper()))
@@ -916,14 +923,14 @@ def _diff_single_obligation_vs_master(eo: ObligationRecord, mo: Dict[str, Any]) 
     if "settlements" in mo:
         m_setts = mo.get("settlements") or []
         if any("local_date" in s for s in m_setts):
-            exp_s = [(s.settlement_tx_id, s.local_date, f"{quantize_money(s.amount):.2f}") for s in eo.settlements]
+            exp_s = [(s.settlement_tx_id, s.local_date, money_str(s.amount, currency=ccy)) for s in eo.settlements]
             got_s = [(s.get("settlement_tx_id"), s.get("local_date"), s.get("amount")) for s in m_setts]
         else:
-            exp_s = [(s.settlement_tx_id, f"{quantize_money(s.amount):.2f}") for s in eo.settlements]
+            exp_s = [(s.settlement_tx_id, money_str(s.amount, currency=ccy)) for s in eo.settlements]
             got_s = [(s.get("settlement_tx_id"), s.get("amount")) for s in m_setts]
         ob_checks.append(("settlements", exp_s, got_s))
     if "adjustments" in mo:
-        exp_adj = [(a.settlement_tx_id, a.event_type, a.local_date, f"{quantize_money(a.amount):.2f}") for a in eo.adjustments]
+        exp_adj = [(a.settlement_tx_id, a.event_type, a.local_date, money_str(a.amount, currency=ccy)) for a in eo.adjustments]
         got_adj = [(a.get("settlement_tx_id"), a.get("event_type"), a.get("local_date"), a.get("amount")) for a in (mo.get("adjustments") or [])]
         ob_checks.append(("adjustments", exp_adj, got_adj))
     return [
@@ -942,7 +949,8 @@ def _compare_expected_vs_master_record(
 ) -> List[str]:
     """Compare expected canonical consolidation against actual Master workbook block record."""
     diffs: List[str] = []
-    exp_bal_after = f"{quantize_money(expected.balance_after):.2f}"
+    ccy = expected.currency
+    exp_bal_after = money_str(expected.balance_after, currency=ccy)
     header_checks = [
         ("income_cycle", expected.income_cycle.strip(), (master_rec.get("income_cycle") or master_rec["sheet_name"]).strip()),
         ("account_display", expected.account_display_name, master_rec["account_display_name"]),
@@ -950,8 +958,8 @@ def _compare_expected_vs_master_record(
         ("flow_direction", expected.flow_direction, master_rec["flow_direction"]),
         ("date", expected.local_date.isoformat(), master_rec["local_date"]),
         ("country", expected.country, master_rec["country"]),
-        ("verified_total", f"{quantize_money(expected.verified_total):.2f}", master_rec["verified_total"]),
-        ("balance_before", f"{quantize_money(expected.balance_before):.2f}", master_rec["balance_before"]),
+        ("verified_total", money_str(expected.verified_total, currency=ccy), master_rec["verified_total"]),
+        ("balance_before", money_str(expected.balance_before, currency=ccy), master_rec["balance_before"]),
         ("balance_after", exp_bal_after, master_rec["balance_after"]),
         ("total_row_balance", exp_bal_after, master_rec["total_row_balance"]),
         ("proof hyperlink", expected.html_proof_relative_path or None, master_rec["html_proof_relative_path"] or None),
@@ -995,12 +1003,12 @@ def _compare_expected_vs_master_record(
                 ("item_id", ei.item_id, mi["item_id"]),
                 ("description", ei.description, mi["description"]),
                 ("category", (ei.category, ei.subcategory), (mi["category"], mi["subcategory"])),
-                ("final_price", f"{quantize_money(ei.final_price):.2f}", mi["final_price"]),
-                ("pre_tax_price", f"{quantize_money(ei.pre_tax_price):.2f}" if ei.pre_tax_price is not None else None, mi["pre_tax_price"]),
-                ("tax_amount", f"{quantize_money(ei.tax_amount):.2f}" if ei.tax_amount is not None else None, mi["tax_amount"]),
+                ("final_price", money_str(ei.final_price, currency=ccy), mi["final_price"]),
+                ("pre_tax_price", money_str(ei.pre_tax_price, currency=ccy) if ei.pre_tax_price is not None else None, mi["pre_tax_price"]),
+                ("tax_amount", money_str(ei.tax_amount, currency=ccy) if ei.tax_amount is not None else None, mi["tax_amount"]),
             ]
             if ei.running_balance is not None:
-                item_checks.append(("running_balance", f"{quantize_money(ei.running_balance):.2f}", mi["running_balance"]))
+                item_checks.append(("running_balance", money_str(ei.running_balance, currency=ccy), mi["running_balance"]))
             for label, exp_v, got_v in item_checks:
                 if exp_v != got_v:
                     diffs.append(f"Master item {ei.item_id} {label} mismatch: expected {exp_v!r}, found {got_v!r}.")
@@ -1060,18 +1068,19 @@ def _verify_single_account_wb(
         opening_closing: Tuple[Optional[Decimal], Optional[Decimal]] = (None, None)
         first_open: Optional[Decimal] = None
         last_close: Optional[Decimal] = None
+        acc_ccy = account.currency if account is not None else None
         for sn in wb.sheetnames:
             ws = wb[sn]
             h4_v = ev.get_cell_value(sn, "H4")
             if first_open is None and h4_v is not None:
-                first_open = quantize_money(h4_v)
+                first_open = quantize_money(h4_v, currency=acc_ccy)
             blks = find_transaction_blocks(ws)
             if blks:
                 v_last = ev.get_cell_value(sn, f"H{blks[-1]['bal_after_row']}")
                 if v_last is not None:
-                    last_close = quantize_money(v_last)
+                    last_close = quantize_money(v_last, currency=acc_ccy)
             elif h4_v is not None:
-                last_close = quantize_money(h4_v)
+                last_close = quantize_money(h4_v, currency=acc_ccy)
         opening_closing = (first_open, last_close)
         txs: List[TransactionRecord] = []
         if parse_txs and account is not None:
@@ -1708,6 +1717,10 @@ def verify_all_canonical_records(paths: ProjectPaths, registry: AccountRegistry)
                 f"in {[l['account'].account_id for l in legs]}, but Account Registry marks it '{retired_norm_ids[norm_id]}'."
             )
 
+    stale_registry_errors = registry.detect_stale_registry_vs_workbooks(canonical_txs=canonical_occurrences)
+    if stale_registry_errors:
+        reservation_errors.extend(stale_registry_errors)
+
     if reservation_errors:
         workbook_errors.extend(reservation_errors)
         all_ok = False
@@ -2300,7 +2313,7 @@ def _recover_transaction_checkpoint(
                 action_result = rollback_from_checkpoint(paths, cp_file)
                 if not action_result["ok"]:
                     halted = True
-                elif tx_id:
+                elif tx_id and op_type != "posted_correction":
                     registry.mark_reservation_status(tx_id, "ROLLED_BACK_ID_RETIRED")
     elif stage in (
         "RENAMING", "RESERVED", "DISCOVERED", "STAGED", "HTML_GENERATED",
@@ -2316,7 +2329,7 @@ def _recover_transaction_checkpoint(
             if not action_result["ok"]:
                 halted = True
             else:
-                if tx_id:
+                if tx_id and op_type != "posted_correction":
                     registry.mark_reservation_status(tx_id, "ROLLED_BACK_ID_RETIRED")
                 for d_tid in deferred_late_rewrite_prior_tids:
                     post_chk = verify_transaction_integrity(
@@ -2637,3 +2650,353 @@ def inspect_and_recover_interruption(
             "halt_required": halt_required,
             "reports": reports,
         }
+
+
+def _is_absolute_or_uri_link(target: str) -> bool:
+    t = str(target or "").strip()
+    if not t:
+        return False
+    low = t.lower()
+    if low.startswith(("file://", "http://", "https://", "\\\\")):
+        return True
+    if len(t) >= 2 and t[0].isalpha() and t[1] == ":":
+        return True
+    if t.startswith("/"):
+        return True
+    return False
+
+
+def audit_and_repair_proof_links(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    *,
+    repair: bool = False,
+    approved: bool = False,
+) -> Dict[str, Any]:
+    """Audit and optionally repair moved/absolute proof hyperlinks across canonical workbooks (Scenario 118).
+
+    - Detects absolute Windows (`C:\\...`, `\\\\...`), POSIX (`/Users/...`, `/home/...`), `file://` URIs,
+      and broken relative proof links across every canonical workbook and derived JSON sidecar.
+    - When `repair=True` (requires `approved=True`), relocates proof HTML files inside the moved
+      ledger's `Transaction Evidence/` tree by filename / transaction ID, rewrites workbook hyperlinks
+      atomically to portable relative POSIX paths, updates JSON sidecars, and discloses every proof
+      that still cannot be opened.
+    """
+    from .excel_engine import atomic_save_workbook
+
+    if repair and not approved:
+        raise PermissionError(
+            "Repairing proof hyperlinks in canonical workbooks requires explicit owner approval (`approved=True`)."
+        )
+
+    accounts = registry.list_accounts(include_closed=True)
+    found_wbs, discover_errors = discover_account_workbooks(paths, accounts)
+
+    # Index all existing HTML proof files inside the moved ledger by lowercase filename and by tx_id
+    proof_by_name: Dict[str, List[Path]] = {}
+    proof_by_tx_id: Dict[str, List[Path]] = {}
+    for acc in accounts:
+        try:
+            acc_dir = paths.account_folder(acc.relative_folder)
+        except ValueError:
+            continue
+        if not acc_dir.exists():
+            continue
+        for y_dir in sorted(p for p in acc_dir.iterdir() if is_year_dir(p)):
+            ev_dir = y_dir / "Transaction Evidence"
+            if not ev_dir.exists():
+                continue
+            for hp in sorted(ev_dir.glob("*_Proof.html")):
+                if hp.is_file():
+                    proof_by_name.setdefault(hp.name.lower(), []).append(hp.resolve())
+                    try:
+                        man = read_html_proof_manifest(hp)
+                        tid = normalize_tx_id(str(man.get("transaction_id") or ""))
+                        if tid:
+                            proof_by_tx_id.setdefault(tid, []).append(hp.resolve())
+                    except Exception:
+                        pass
+
+    findings: List[Dict[str, Any]] = []
+    repaired: List[Dict[str, Any]] = []
+    unopenable_proofs: List[Dict[str, Any]] = []
+    verified_ok_count = 0
+
+    for acc, year_num, y_dir, wb_path in found_wbs:
+        wb_rel = paths.to_relative_posix(wb_path)
+        wb = openpyxl.load_workbook(wb_path, data_only=False)
+        wb_modified = False
+        try:
+            for sn in wb.sheetnames:
+                ws = wb[sn]
+                for blk in find_transaction_blocks(ws):
+                    norm_tid = normalize_tx_id(blk["tx_id"])
+                    link_cells: List[Any] = []
+                    for rr in range(blk["header_row"] + 1, blk["end_row"] + 1):
+                        b_val = str(ws.cell(rr, 2).value or "").strip()
+                        if b_val == "META" or b_val.startswith("OB-") or b_val.startswith("↳"):
+                            break
+                        c_j = ws.cell(rr, 10)
+                        if c_j.hyperlink and c_j.hyperlink.target:
+                            link_cells.append(c_j)
+                    if not link_cells:
+                        continue
+                    targets = sorted({str(c.hyperlink.target) for c in link_cells})
+                    for raw_tgt in targets:
+                        is_abs = _is_absolute_or_uri_link(raw_tgt)
+                        resolved_ok = False
+                        if not is_abs:
+                            cand_p = (wb_path.parent / raw_tgt).resolve()
+                            if cand_p.exists() and cand_p.is_file():
+                                resolved_ok = True
+                        if resolved_ok and not is_abs:
+                            verified_ok_count += 1
+                            continue
+
+                        # Broken or non-portable absolute link -> try to locate matching proof in moved ledger
+                        from urllib.parse import unquote
+
+                        clean_name = Path(unquote(raw_tgt).replace("\\", "/").split("#", 1)[0]).name.lower()
+                        candidates = list(proof_by_name.get(clean_name, ()))
+                        if not candidates and norm_tid in proof_by_tx_id:
+                            candidates = list(proof_by_tx_id[norm_tid])
+                        # Prefer proof under the same account/year when multiple candidates exist
+                        chosen: Optional[Path] = None
+                        if len(candidates) == 1:
+                            chosen = candidates[0]
+                        elif len(candidates) > 1:
+                            same_dir = [p for p in candidates if p.parent == (y_dir / "Transaction Evidence").resolve()]
+                            if len(same_dir) == 1:
+                                chosen = same_dir[0]
+
+                        finding = {
+                            "account_id": acc.account_id,
+                            "workbook_rel": wb_rel,
+                            "sheet_name": sn,
+                            "transaction_id": norm_tid,
+                            "original_link": raw_tgt,
+                            "is_absolute_path": is_abs,
+                            "reason": "non_portable_absolute_link" if is_abs else "broken_relative_link",
+                            "relocated_target": paths.to_relative_posix(chosen) if chosen is not None else None,
+                        }
+                        findings.append(finding)
+
+                        if repair and chosen is not None:
+                            new_rel_link = paths.relative_hyperlink(wb_path, chosen)
+                            for c_j in link_cells:
+                                if str(c_j.hyperlink.target) == raw_tgt:
+                                    c_j.hyperlink = new_rel_link
+                                    wb_modified = True
+                            repaired.append(
+                                {
+                                    "account_id": acc.account_id,
+                                    "workbook_rel": wb_rel,
+                                    "transaction_id": norm_tid,
+                                    "old_link": raw_tgt,
+                                    "new_link": new_rel_link,
+                                    "resolved_proof": paths.to_relative_posix(chosen),
+                                }
+                            )
+                        else:
+                            unopenable_proofs.append(
+                                {
+                                    "account_id": acc.account_id,
+                                    "workbook_rel": wb_rel,
+                                    "sheet_name": sn,
+                                    "transaction_id": norm_tid,
+                                    "broken_link": raw_tgt,
+                                    "reason": (
+                                        "target_proof_missing_after_move"
+                                        if chosen is None
+                                        else "requires_approved_repair_to_rewrite_absolute_link"
+                                    ),
+                                }
+                            )
+            if wb_modified and repair:
+                atomic_save_workbook(wb, wb_path)
+                val_res = validate_workbook_formulas(wb_path)
+                if not val_res.ok:
+                    raise RuntimeError(f"Repaired workbook failed formula validation: {val_res.errors}")
+        finally:
+            wb.close()
+
+        # Also update JSON sidecars when repair=True and a link was repaired
+        if repair and repaired:
+            ev_dir = y_dir / "Transaction Evidence"
+            if ev_dir.exists():
+                repaired_by_tid = {
+                    r["transaction_id"]: r["resolved_proof"]
+                    for r in repaired
+                    if r["workbook_rel"] == wb_rel
+                }
+                for jp in sorted(ev_dir.glob("*.json")):
+                    if jp.name.startswith("."):
+                        continue
+                    try:
+                        jdata = json.loads(jp.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    jtid = normalize_tx_id(str(jdata.get("transaction_id") or ""))
+                    if jtid in repaired_by_tid:
+                        ev_blk = jdata.get("evidence")
+                        if isinstance(ev_blk, dict):
+                            ev_blk["html_proof_relative_path"] = repaired_by_tid[jtid]
+                            atomic_write_json(jp, jdata)
+
+    return {
+        "ok": len(unopenable_proofs) == 0 and len(discover_errors) == 0,
+        "repair_requested": repair,
+        "verified_links_ok": verified_ok_count,
+        "findings_count": len(findings),
+        "repaired_count": len(repaired),
+        "unopenable_count": len(unopenable_proofs),
+        "findings": findings,
+        "repaired": repaired,
+        "unopenable_proofs": unopenable_proofs,
+        "discover_errors": discover_errors,
+    }
+
+
+def recover_from_proof_and_json(
+    paths: ProjectPaths,
+    html_proof_path: Path,
+    json_path: Optional[Path] = None,
+    *,
+    output_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Verify offline extraction & restoration when only embedded HTML proof + derived JSON survive (Scenario 120).
+
+    Explicitly verifies every embedded binary against its SHA-256 manifest and derived JSON hashes,
+    optionally writes byte-exact restored original files into `output_dir`, reconstructs the
+    transaction record from the derived JSON (if provided), and discloses BOTH what IS recoverable
+    offline and what CANNOT be recovered without the canonical workbook / Account Registry.
+    """
+    proof_p = paths.resolve_relative(html_proof_path) if not html_proof_path.is_absolute() else html_proof_path
+    proof_verify = verify_html_proof(proof_p)
+    if not proof_verify["ok"]:
+        return {
+            "ok": False,
+            "errors": list(proof_verify["errors"]),
+            "html_proof": str(proof_p),
+            "extracted_files": [],
+            "reconstructed_transaction": None,
+            "recovery_disclosure": {
+                "recoverable": [],
+                "not_recoverable_without_workbook": [
+                    "HTML proof integrity check failed; embedded originals cannot be trusted."
+                ],
+            },
+        }
+
+    manifest = read_html_proof_manifest(proof_p)
+    embedded = extract_embedded_files(proof_p)
+    errors: List[str] = []
+    extracted_summary: List[Dict[str, Any]] = []
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+    for item in embedded:
+        restored_path: Optional[str] = None
+        if output_dir is not None:
+            safe_name = Path(item["standardized_filename"] or item["original_filename"]).name
+            out_file = output_dir / safe_name
+            out_file.write_bytes(item["bytes"])
+            if sha256_file(out_file) != item["actual_sha256"]:
+                errors.append(f"Extracted file '{safe_name}' failed post-write SHA-256 verification.")
+            restored_path = str(out_file)
+        extracted_summary.append(
+            {
+                "sequence": item["sequence"],
+                "evidence_type": item["evidence_type"],
+                "original_filename": item["original_filename"],
+                "standardized_filename": item["standardized_filename"],
+                "mime_type": item["mime_type"],
+                "size_bytes": len(item["bytes"]),
+                "sha256": item["actual_sha256"],
+                "sha256_verified": item["actual_sha256"] == item["expected_sha256"],
+                "restored_file_path": restored_path,
+            }
+        )
+
+    reconstructed_tx: Optional[Dict[str, Any]] = None
+    json_cross_check_ok: Optional[bool] = None
+    if json_path is not None:
+        jp = paths.resolve_relative(json_path) if not json_path.is_absolute() else json_path
+        if not jp.exists():
+            errors.append(f"Derived JSON sidecar missing: {jp}")
+        else:
+            raw_j = json.loads(jp.read_text(encoding="utf-8"))
+            tx_rec = deserialize_transaction(raw_j)
+            reconstructed_tx = {
+                "transaction_id": tx_rec.transaction_id,
+                "account_id": tx_rec.account_id,
+                "account_display_name": tx_rec.account_display_name,
+                "currency": tx_rec.currency,
+                "transaction_type": tx_rec.transaction_type,
+                "local_date": tx_rec.local_date.isoformat(),
+                "local_time": tx_rec.observed_time_iso(),
+                "verified_total": money_str(tx_rec.verified_total, currency=tx_rec.currency),
+                "balance_before": money_str(tx_rec.balance_before, currency=tx_rec.currency),
+                "balance_after": money_str(tx_rec.balance_after, currency=tx_rec.currency),
+                "item_count": len(tx_rec.items),
+                "obligation_count": len(tx_rec.obligations),
+            }
+            # Cross-check manifest against derived JSON
+            if not tx_ids_equivalent(str(manifest.get("transaction_id") or ""), tx_rec.transaction_id):
+                errors.append(
+                    f"Transaction ID mismatch between HTML proof ({manifest.get('transaction_id')}) "
+                    f"and derived JSON ({tx_rec.transaction_id})."
+                )
+            if tx_rec.html_proof_sha256 and tx_rec.html_proof_sha256 != proof_verify["html_sha256"]:
+                errors.append(
+                    f"HTML proof SHA-256 mismatch vs derived JSON: "
+                    f"JSON={tx_rec.html_proof_sha256[:12]}..., actual={proof_verify['html_sha256'][:12]}..."
+                )
+            emb_by_std = {it["standardized_filename"]: it["actual_sha256"] for it in embedded}
+            for ev in tx_rec.evidence:
+                if ev.standardized_filename not in emb_by_std:
+                    errors.append(f"JSON evidence file '{ev.standardized_filename}' missing from HTML proof.")
+                elif ev.sha256 and emb_by_std[ev.standardized_filename] != ev.sha256:
+                    errors.append(
+                        f"Evidence SHA-256 mismatch for '{ev.standardized_filename}': "
+                        f"JSON={ev.sha256[:12]}..., HTML={emb_by_std[ev.standardized_filename][:12]}..."
+                    )
+            json_cross_check_ok = len(errors) == 0
+
+    recoverable_items = [
+        f"Byte-exact original evidence files ({len(extracted_summary)} file(s)) verified offline via SHA-256.",
+        "Embedded HTML proof manifest metadata (transaction_id, account_id, date, time, country, currency, verified_total).",
+    ]
+    if reconstructed_tx is not None:
+        recoverable_items.append(
+            "Derived JSON financial details (items, categories, taxes, balances, obligations, OCR verification, approval metadata)."
+        )
+
+    not_recoverable = [
+        "Other transactions, running-balance chain, and Excel formulas across the rest of the account workbook (requires canonical .xlsx or full backup).",
+        "Global Account Registry number reservations, retired IDs, and other accounts' balances (requires Account Registry.xlsx).",
+        "Unembedded external files or manual Excel-only edits never synced to the derived JSON sidecar.",
+    ]
+    if reconstructed_tx is None:
+        not_recoverable.insert(
+            0,
+            "Line-item breakdown, categories, taxes, obligations, and balance before/after (no derived JSON sidecar provided).",
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "offline_verified": True,
+        "html_proof": str(proof_p),
+        "html_sha256": proof_verify["html_sha256"],
+        "manifest_transaction_id": manifest.get("transaction_id"),
+        "manifest_account_id": manifest.get("account_id"),
+        "json_cross_check_ok": json_cross_check_ok,
+        "extracted_files": extracted_summary,
+        "reconstructed_transaction": reconstructed_tx,
+        "recovery_disclosure": {
+            "recoverable": recoverable_items,
+            "not_recoverable_without_workbook": not_recoverable,
+        },
+        "errors": errors,
+    }

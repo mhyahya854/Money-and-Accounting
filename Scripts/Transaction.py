@@ -140,8 +140,10 @@ from accounting_core.ocr_engine import (  # noqa: E402
 )
 from accounting_core.recovery import (  # noqa: E402
     assert_no_unresolved_recovery_state,
+    audit_and_repair_proof_links,
     inspect_and_recover_interruption,
     list_pending_checkpoints,
+    recover_from_proof_and_json,
     scan_canonical_workbooks,
     verify_all_canonical_records,
     verify_transaction_integrity,
@@ -559,15 +561,16 @@ def _build_counterparty_tx_from_payload(
     cp_amount = quantize_money(
         payload["counterparty_amount"]
         if payload.get("counterparty_amount") is not None
-        else tx.verified_total
+        else tx.verified_total,
+        currency=cp_acc.currency,
     )
     cp_wb = paths.account_workbook(cp_acc.relative_folder, tx.local_date.year)
     cp_opening: Optional[Decimal] = None
     if payload.get("counterparty_balance_before") is not None:
-        cp_bal_before = quantize_money(payload["counterparty_balance_before"])
+        cp_bal_before = quantize_money(payload["counterparty_balance_before"], currency=cp_acc.currency)
     else:
         cp_latest, _, _ = get_latest_account_balance(
-            cp_wb, tx.income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks
+            cp_wb, tx.income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks, currency=cp_acc.currency
         )
         if cp_latest is not None:
             cp_bal_before = cp_latest
@@ -578,7 +581,7 @@ def _build_counterparty_tx_from_payload(
             if cp_prior_bal is not None:
                 cp_bal_before = cp_prior_bal
             elif payload.get("counterparty_opening_balance") is not None:
-                cp_bal_before = quantize_money(payload["counterparty_opening_balance"])
+                cp_bal_before = quantize_money(payload["counterparty_opening_balance"], currency=cp_acc.currency)
                 cp_opening = cp_bal_before
             else:
                 raise ValueError(
@@ -591,9 +594,9 @@ def _build_counterparty_tx_from_payload(
         or ("incoming" if tx.flow_direction == "outgoing" else "outgoing")
     )
     cp_bal_after = (
-        quantize_money(cp_bal_before + cp_amount)
+        quantize_money(cp_bal_before + cp_amount, currency=cp_acc.currency)
         if cp_flow == "incoming"
-        else quantize_money(cp_bal_before - cp_amount)
+        else quantize_money(cp_bal_before - cp_amount, currency=cp_acc.currency)
     )
 
     tx.counterparty_account_id = cp_acc.account_id
@@ -712,9 +715,9 @@ def _build_additional_legs_from_payload(
                 pre = raw_it.get("pre_tax_price")
                 tax = raw_it.get("tax_amount")
                 tax_mode = str(raw_it.get("tax_mode") or ("not_applicable" if tax in (None, "0", "0.00", 0) else "exclusive"))
-                final_p = quantize_money(raw_it["final_price"]) if raw_it.get("final_price") is not None else quantize_money(pre)
-                pre_d = quantize_money(pre) if pre is not None else final_p
-                tax_d = quantize_money(tax) if tax is not None else (ZERO if tax_mode in ("exempt", "not_applicable") else None)
+                final_p = quantize_money(raw_it["final_price"], currency=leg_ccy) if raw_it.get("final_price") is not None else quantize_money(pre, currency=leg_ccy)
+                pre_d = quantize_money(pre, currency=leg_ccy) if pre is not None else final_p
+                tax_d = quantize_money(tax, currency=leg_ccy) if tax is not None else (quantize_money(ZERO, currency=leg_ccy) if tax_mode in ("exempt", "not_applicable") else None)
                 leg_items.append(
                     TransactionItem(
                         description=str(raw_it["description"]),
@@ -725,7 +728,7 @@ def _build_additional_legs_from_payload(
                         tax_mode=tax_mode,
                         final_price=final_p,
                         original_currency=raw_it.get("original_currency"),
-                        original_amount=quantize_money(raw_it["original_amount"]) if raw_it.get("original_amount") is not None else None,
+                        original_amount=quantize_money(raw_it["original_amount"], currency=raw_it.get("original_currency") or leg_ccy) if raw_it.get("original_amount") is not None else None,
                         note=raw_it.get("note"),
                     )
                 )
@@ -733,7 +736,7 @@ def _build_additional_legs_from_payload(
         if not leg_items:
             if raw_leg.get("verified_total") is None:
                 raise ValueError(f"Additional leg ({leg_acc.account_id}) requires items or verified_total.")
-            l_amt = quantize_money(raw_leg["verified_total"])
+            l_amt = quantize_money(raw_leg["verified_total"], currency=leg_ccy)
             def_cat = TRANSACTION_TYPES[leg_type].get("default_category") or "Transfers"
             def_sub = TRANSACTION_TYPES[leg_type].get("default_subcategory") or "Currency Exchange"
             leg_items.append(
@@ -742,26 +745,26 @@ def _build_additional_legs_from_payload(
                     category=str(raw_leg.get("primary_category") or def_cat),
                     subcategory=str(raw_leg.get("primary_subcategory") or def_sub),
                     pre_tax_price=l_amt,
-                    tax_amount=ZERO,
+                    tax_amount=quantize_money(ZERO, currency=leg_ccy),
                     tax_mode="not_applicable",
                     final_price=l_amt,
                 )
             )
 
         leg_verified = (
-            quantize_money(raw_leg["verified_total"])
+            quantize_money(raw_leg["verified_total"], currency=leg_ccy)
             if raw_leg.get("verified_total") is not None
-            else quantize_money(sum((i.final_price for i in leg_items), ZERO))
+            else quantize_money(sum((i.final_price for i in leg_items), quantize_money(ZERO, currency=leg_ccy)), currency=leg_ccy)
         )
 
         leg_wb = paths.account_workbook(leg_acc.relative_folder, tx.local_date.year)
         if raw_leg.get("balance_before") is not None:
-            leg_bal_before = quantize_money(raw_leg["balance_before"])
+            leg_bal_before = quantize_money(raw_leg["balance_before"], currency=leg_ccy)
             if raw_leg.get("opening_balance") is not None:
-                open_map[leg_acc.account_id] = quantize_money(raw_leg["opening_balance"])
+                open_map[leg_acc.account_id] = quantize_money(raw_leg["opening_balance"], currency=leg_ccy)
         else:
             leg_latest, _, _ = get_latest_account_balance(
-                leg_wb, tx.income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks
+                leg_wb, tx.income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks, currency=leg_ccy
             )
             if leg_latest is not None:
                 leg_bal_before = leg_latest
@@ -772,7 +775,7 @@ def _build_additional_legs_from_payload(
                 if leg_prior is not None:
                     leg_bal_before = leg_prior
                 elif raw_leg.get("opening_balance") is not None:
-                    leg_bal_before = quantize_money(raw_leg["opening_balance"])
+                    leg_bal_before = quantize_money(raw_leg["opening_balance"], currency=leg_ccy)
                     open_map[leg_acc.account_id] = leg_bal_before
                 else:
                     raise ValueError(
@@ -781,9 +784,9 @@ def _build_additional_legs_from_payload(
                     )
 
         leg_bal_after = (
-            quantize_money(leg_bal_before + leg_verified)
+            quantize_money(leg_bal_before + leg_verified, currency=leg_ccy)
             if leg_flow == "incoming"
-            else (quantize_money(leg_bal_before - leg_verified) if leg_flow == "outgoing" else leg_bal_before)
+            else (quantize_money(leg_bal_before - leg_verified, currency=leg_ccy) if leg_flow == "outgoing" else leg_bal_before)
         )
         leg_cp_id = raw_leg.get("counterparty_account_id")
         leg_cp_acc = registry.get_account(str(leg_cp_id)) if leg_cp_id else None
@@ -793,7 +796,7 @@ def _build_additional_legs_from_payload(
             else (leg_cp_acc.currency if leg_cp_acc is not None else None)
         )
         leg_cp_amt = (
-            quantize_money(raw_leg["counterparty_amount"])
+            quantize_money(raw_leg["counterparty_amount"], currency=leg_cp_ccy or leg_ccy)
             if raw_leg.get("counterparty_amount") is not None
             else None
         )
@@ -982,19 +985,19 @@ def build_transaction_from_payload(
             tax_mode = str(
                 raw_item.get("tax_mode") or ("unknown" if tax is None and tax_rate is None else "exclusive")
             )
-            disc = quantize_money(raw_item.get("discount_amount") or ZERO)
-            svc = quantize_money(raw_item.get("service_charge_amount") or ZERO)
+            disc = quantize_money(raw_item.get("discount_amount") or ZERO, currency=currency)
+            svc = quantize_money(raw_item.get("service_charge_amount") or ZERO, currency=currency)
 
             if "final_price" in raw_item and raw_item["final_price"] is not None:
-                final_p = quantize_money(raw_item["final_price"])
+                final_p = quantize_money(raw_item["final_price"], currency=currency)
                 if pre is None and tax is None and tax_mode == "inclusive" and tax_rate is not None:
-                    pre_dec, tax_dec = compute_tax_inclusive_split(final_p, to_decimal(tax_rate))
+                    pre_dec, tax_dec = compute_tax_inclusive_split(final_p, to_decimal(tax_rate), currency=currency)
                 else:
-                    pre_dec = quantize_money(pre) if pre is not None else final_p
+                    pre_dec = quantize_money(pre, currency=currency) if pre is not None else final_p
                     if tax is not None:
-                        tax_dec = quantize_money(tax)
+                        tax_dec = quantize_money(tax, currency=currency)
                     elif tax_mode in ("exempt", "not_applicable"):
-                        tax_dec = ZERO
+                        tax_dec = quantize_money(ZERO, currency=currency)
                     else:
                         tax_dec = None
             else:
@@ -1002,16 +1005,16 @@ def build_transaction_from_payload(
                     raise ValueError(
                         f"Item '{raw_item.get('description')}' is missing both pre_tax_price and final_price."
                     )
-                pre_dec = quantize_money(pre)
+                pre_dec = quantize_money(pre, currency=currency)
                 if tax is not None:
-                    tax_dec = quantize_money(tax)
+                    tax_dec = quantize_money(tax, currency=currency)
                 elif tax_rate is not None and tax_mode == "exclusive":
-                    tax_dec, _ = compute_tax_exclusive(pre_dec, to_decimal(tax_rate))
+                    tax_dec, _ = compute_tax_exclusive(pre_dec, to_decimal(tax_rate), currency=currency)
                 elif tax_mode in ("exempt", "not_applicable"):
-                    tax_dec = ZERO
+                    tax_dec = quantize_money(ZERO, currency=currency)
                 else:
                     tax_dec = None
-                final_p = quantize_money(pre_dec + (tax_dec or ZERO) - disc + svc)
+                final_p = quantize_money(pre_dec + (tax_dec or ZERO) - disc + svc, currency=currency)
 
             items.append(
                 TransactionItem(
@@ -1038,7 +1041,7 @@ def build_transaction_from_payload(
                     final_price=final_p,
                     original_currency=raw_item.get("original_currency"),
                     original_amount=(
-                        quantize_money(raw_item["original_amount"])
+                        quantize_money(raw_item["original_amount"], currency=raw_item.get("original_currency") or currency)
                         if raw_item.get("original_amount") is not None
                         else None
                     ),
@@ -1057,9 +1060,9 @@ def build_transaction_from_payload(
         and payload.get("allocate_fx_to_items", False)
         and items
     ):
-        debit = quantize_money(payload["bank_deduction"])
+        debit = quantize_money(payload["bank_deduction"], currency=currency)
         weights = [it.original_amount if it.original_amount is not None else it.final_price for it in items]
-        allocated = allocate_proportional(debit, weights)
+        allocated = allocate_proportional(debit, weights, currency=currency)
         for it, alloc_amt in zip(items, allocated):
             if it.original_currency is None:
                 it.original_currency = str(payload["purchase_currency"]).upper()
@@ -1069,18 +1072,19 @@ def build_transaction_from_payload(
             it.tax_amount = None
             it.tax_mode = "unknown"
 
+    p_ccy_payload = str(payload.get("purchase_currency") or currency).upper()
     receipt_final_total = (
-        quantize_money(payload["receipt_final_total"])
+        quantize_money(payload["receipt_final_total"], currency=p_ccy_payload)
         if payload.get("receipt_final_total") is not None
         else None
     )
     bank_deduction = (
-        quantize_money(payload["bank_deduction"])
+        quantize_money(payload["bank_deduction"], currency=currency)
         if payload.get("bank_deduction") is not None
         else None
     )
     if payload.get("verified_total") is not None:
-        verified_total = quantize_money(payload["verified_total"])
+        verified_total = quantize_money(payload["verified_total"], currency=currency)
     elif bank_deduction is not None:
         verified_total = bank_deduction
     elif receipt_final_total is not None and (
@@ -1090,13 +1094,14 @@ def build_transaction_from_payload(
         verified_total = receipt_final_total
     else:
         verified_total = quantize_money(
-            sum((i.final_price for i in items), ZERO)
-            + quantize_money(payload.get("receipt_rounding_adjustment") or ZERO)
+            sum((i.final_price for i in items), quantize_money(ZERO, currency=currency))
+            + quantize_money(payload.get("receipt_rounding_adjustment") or ZERO, currency=currency),
+            currency=currency,
         )
 
     wb_path = paths.account_workbook(acc.relative_folder, local_dt.year)
     if payload.get("balance_before") is not None:
-        bal_before = quantize_money(payload["balance_before"])
+        bal_before = quantize_money(payload["balance_before"], currency=currency)
     else:
         latest_bal, _, _ = get_latest_account_balance(
             wb_path, income_cycle, _pre_scanned_workbooks=_pre_scanned_workbooks
@@ -1110,7 +1115,7 @@ def build_transaction_from_payload(
             if prior_bal is not None:
                 bal_before = prior_bal
             elif payload.get("opening_balance") is not None:
-                bal_before = quantize_money(payload["opening_balance"])
+                bal_before = quantize_money(payload["opening_balance"], currency=currency)
             else:
                 raise ValueError(
                     f"Account {acc.display_name} ({acc.account_id}) opening balance is uninitialized. "
@@ -1118,9 +1123,9 @@ def build_transaction_from_payload(
                 )
 
     if flow == "outgoing":
-        bal_after = quantize_money(bal_before - verified_total)
+        bal_after = quantize_money(bal_before - verified_total, currency=currency)
     elif flow == "incoming":
-        bal_after = quantize_money(bal_before + verified_total)
+        bal_after = quantize_money(bal_before + verified_total, currency=currency)
     else:
         bal_after = bal_before
 
@@ -1162,17 +1167,18 @@ def build_transaction_from_payload(
             ob_dh = [DueDateAmendmentRecord(effective_date=local_dt.isoformat(), due_date=ob_due)]
         else:
             ob_dh = []
+        ob_ccy = str(ob_raw.get("currency") or currency).upper()
         ob = ObligationRecord(
             obligation_id=ob_id,
             obligation_type=ob_type,
             counterparty=str(ob_raw["counterparty"]),
-            currency=str(ob_raw.get("currency") or currency).upper(),
-            original_amount=quantize_money(ob_raw["original_amount"]),
+            currency=ob_ccy,
+            original_amount=quantize_money(ob_raw["original_amount"], currency=ob_ccy),
             status=str(ob_raw.get("status") or "UNRESOLVED"),
             summary_text=str(ob_raw.get("summary_text") or ""),
             due_date=ob_due,
             due_date_history=ob_dh,
-            disputed_amount=quantize_money(ob_raw.get("disputed_amount") or ZERO),
+            disputed_amount=quantize_money(ob_raw.get("disputed_amount") or ZERO, currency=ob_ccy),
             disputed_item_ids=list(ob_raw.get("disputed_item_ids") or []),
             rate_history=list(ob_raw.get("rate_history") or []),
             schedule_amendments=list(ob_raw.get("schedule_amendments") or []),
@@ -4422,7 +4428,8 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             raise ValueError("Provide '--proposal-id' or '--payload' together with '--approval-id'.")
 
         assert_no_unresolved_recovery_state(paths, operation="commit transaction via CLI")
-        verify_commit_approval(paths, args.approval_id, payload)
+        if not args.request_id:
+            verify_commit_approval(paths, args.approval_id, payload)
         tx, ev_pairs, cp_tx, settlements, opts = build_transaction_from_payload(paths, registry, payload)
         res = commit_transaction(
             paths=paths,
@@ -4441,8 +4448,12 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             start_new_income_cycle=opts["start_new_income_cycle"],
             previous_income_cycle=opts["previous_income_cycle"],
             operator_mode=args.operator_mode,
+            request_id=args.request_id,
+            expected_ledger_revision=args.expected_ledger_revision,
+            expected_registry_sha256=args.expected_registry_sha256,
         )
-        cleanup_proposal_and_approval(paths, proposal_id=args.proposal_id, approval_id=args.approval_id)
+        if not res.get("idempotent_replay"):
+            cleanup_proposal_and_approval(paths, proposal_id=args.proposal_id, approval_id=args.approval_id)
         return res
 
     if cmd == "retained-evidence":
@@ -4744,6 +4755,30 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             auto_rollback_incomplete=bool(args.rollback),
             external_backup_root=args.external_backup_root,
         )
+
+    if cmd == "repair-proof-links":
+        return audit_and_repair_proof_links(
+            paths,
+            registry,
+            repair=bool(args.repair),
+            approved=bool(args.approve),
+        )
+
+    if cmd == "recover-from-proof":
+        if not args.proof_file:
+            raise ValueError("Provide '--proof-file <html_proof_path>' for recover-from-proof.")
+        proof_p = Path(args.proof_file) if Path(args.proof_file).is_absolute() else paths.resolve_relative(args.proof_file)
+        json_p = (
+            (Path(args.json_file) if Path(args.json_file).is_absolute() else paths.resolve_relative(args.json_file))
+            if args.json_file
+            else None
+        )
+        out_p = (
+            (Path(args.output_dir) if Path(args.output_dir).is_absolute() else paths.resolve_relative(args.output_dir))
+            if args.output_dir
+            else None
+        )
+        return recover_from_proof_and_json(paths, proof_p, json_p, output_dir=out_p)
 
     if cmd == "accounts":
         action = args.account_action
@@ -5110,6 +5145,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "verify",
             "sync-master",
             "recover",
+            "repair-proof-links",
+            "recover-from-proof",
             "accounts",
             "intelligence",
             "set-goal",
@@ -5123,6 +5160,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--payload", default=None, help="JSON payload file for preview/prepare/commit.")
     p.add_argument("--proposal-id", default=None, help="Persisted proposal ID from prepare.")
     p.add_argument("--approval-id", default=None, help="Persisted owner approval ID.")
+    p.add_argument("--request-id", default=None, help="Optional idempotency key for safe commit retries after timeouts.")
+    p.add_argument("--expected-ledger-revision", type=int, default=None, help="Optional optimistic-concurrency ledger revision check before writing.")
+    p.add_argument("--expected-registry-sha256", default=None, help="Optional expected Account Registry SHA-256 precondition before writing.")
+    p.add_argument("--repair", action="store_true", help="Rewrite broken/absolute proof hyperlinks to verified relative paths (repair-proof-links).")
+    p.add_argument("--proof-file", default=None, help="HTML proof file path for offline recovery (recover-from-proof).")
+    p.add_argument("--json-file", default=None, help="Optional derived JSON record path for offline recovery (recover-from-proof).")
+    p.add_argument("--output-dir", default=None, help="Optional directory to extract embedded evidence files during offline recovery.")
     p.add_argument("--master-approval-id", default=None, help="Persisted Master overwrite approval ID.")
     p.add_argument("--operator-mode", default="ai_assisted", choices=["manual", "ai_assisted", "script"])
     p.add_argument("--tx-id", default=None)

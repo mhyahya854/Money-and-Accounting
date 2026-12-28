@@ -150,6 +150,7 @@ class _TravelPeriod:
     to_country: Optional[str] = None
     has_duplicate_id_conflict: bool = False
     overlapping_trip_ids: List[str] = field(default_factory=list)
+    date_history: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -369,6 +370,7 @@ def _extract_periods_and_overlaps(
         confirmed_on_raw: Any,
         from_ctry: Optional[str] = None,
         to_ctry: Optional[str] = None,
+        date_history: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> None:
         nonlocal historical_excluded
         if confirmed_on_raw not in (None, ""):
@@ -436,6 +438,7 @@ def _extract_periods_and_overlaps(
                     arrival_day_partial=arr_partial,
                     departure_day_partial=bool(e_has_time and e_time and e_time < time(23, 59, 0)),
                     used_utc_date_fallback=s_utc_fb or e_utc_fb, timezone=tz_name, utc_offset=utc_offset,
+                    date_history=list(date_history or ()),
                 ))
             return
 
@@ -470,6 +473,7 @@ def _extract_periods_and_overlaps(
             arrival_day_partial=arr_partial, departure_day_partial=dep_partial,
             used_utc_date_fallback=s_utc_fb or e_utc_fb, timezone=tz_name, utc_offset=utc_offset,
             from_country=from_ctry, to_country=to_ctry,
+            date_history=list(date_history or ()),
         )
         (transit_periods if is_transit else confirmed_stays).append(rec)
 
@@ -547,6 +551,7 @@ def _extract_periods_and_overlaps(
             raw_end_local=cfg_t.get("end_date") or cfg_t.get("end_datetime"), raw_end_utc=cfg_t.get("end_utc"),
             tz_name=cfg_t.get("timezone"), utc_offset=cfg_t.get("utc_offset"),
             is_transit=is_tr, confirmed_on_raw=cfg_t.get("confirmed_on") or cfg_t.get("added_date"),
+            date_history=[dict(dh) for dh in (cfg_t.get("date_history") or ()) if isinstance(dh, dict)],
         )
 
     # 3. Deterministic sort, duplicate ID detection & sweep-line overlap/IDL analysis
@@ -1767,6 +1772,7 @@ def _serialize_trips_and_periods(
             "timezone": p.timezone, "utc_offset": p.utc_offset,
             "has_duplicate_id_conflict": p.has_duplicate_id_conflict,
             "overlapping_trip_ids": sorted(set(p.overlapping_trip_ids)),
+            "date_history": list(p.date_history),
             "currencies": t_ccys,
             "prepaid_attributed_transactions": p_refs,
             "prepaid_attributed_total_count": p_tot,
@@ -1795,6 +1801,7 @@ def _serialize_trips_and_periods(
             "period_kind": "future_scheduled", "period_status": "scheduled_future", "is_verified_travel_history": False,
             "scheduled_start_date": fp.raw_start_date.isoformat(),
             "scheduled_end_date": fp.raw_end_date.isoformat() if fp.raw_end_date else None,
+            "date_history": list(fp.date_history),
             "verified_stay_days": 0, "boundary_source": fp.boundary_source, "currencies": fp_ccys,
             "prepaid_attributed_transactions": p_refs, "prepaid_attributed_total_count": p_tot,
             "prepaid_attributed_truncated": p_tot > len(p_refs),
@@ -1974,6 +1981,134 @@ def _serialize_daily_and_reconciliation(
 # =============================================================================
 
 
+def reconcile_trip_date_change(
+    trip_cfg: Mapping[str, Any],
+    future_commitments: Sequence[Mapping[str, Any]],
+    posted_entries: Sequence[TxEntry] = (),
+) -> Dict[str, Any]:
+    """Reconcile a rescheduled trip's prepaid vs payable-on-arrival bookings (Scenario 108).
+
+    Updates future pay-on-arrival cash needs to the revised trip dates while keeping
+    already-prepaid bookings attributed to the trip with `future_cash_needed = 0` so
+    prepaid spending is NEVER duplicated.
+    """
+    trip_id = str(trip_cfg.get("trip_id") or "").strip()
+    trip_name = str(trip_cfg.get("name") or trip_id or "Trip").strip()
+    new_start = _extract_period_date(str(trip_cfg.get("start_date") or "")) if trip_cfg.get("start_date") else None
+    new_end = _extract_period_date(str(trip_cfg.get("end_date") or "")) if trip_cfg.get("end_date") else None
+
+    date_history = [dict(dh) for dh in (trip_cfg.get("date_history") or ()) if isinstance(dh, dict)]
+    prev_start_raw = trip_cfg.get("previous_start_date")
+    prev_end_raw = trip_cfg.get("previous_end_date")
+    if not prev_start_raw and date_history:
+        prev_start_raw = date_history[-1].get("previous_start_date") or date_history[-1].get("start_date")
+    if not prev_end_raw and date_history:
+        prev_end_raw = date_history[-1].get("previous_end_date") or date_history[-1].get("end_date")
+    prev_start = _extract_period_date(str(prev_start_raw)) if prev_start_raw else None
+    prev_end = _extract_period_date(str(prev_end_raw)) if prev_end_raw else None
+    shift_days = (new_start - prev_start).days if (new_start is not None and prev_start is not None) else 0
+
+    posted_by_id = {e.tx.transaction_id: e for e in posted_entries}
+    prepaid_bookings: List[Dict[str, Any]] = []
+    payable_bookings: List[Dict[str, Any]] = []
+    updated_commitments: List[Dict[str, Any]] = []
+    prepaid_by_ccy: Dict[str, Decimal] = defaultdict(lambda: D_ZERO)
+    future_by_ccy: Dict[str, Decimal] = defaultdict(lambda: D_ZERO)
+
+    for raw_cm in future_commitments:
+        if not isinstance(raw_cm, Mapping):
+            continue
+        cm_tid = str(raw_cm.get("trip_id") or "").strip()
+        if trip_id and cm_tid and cm_tid != trip_id:
+            continue
+        ccy = str(raw_cm.get("currency") or "").strip().upper()
+        ccy_opt = ccy or None
+        raw_amt = raw_cm.get("amount")
+        amt = q2(raw_amt, currency=ccy_opt) if raw_amt not in (None, "") else D_ZERO
+        paid_tid = str(raw_cm.get("paid_transaction_id") or raw_cm.get("transaction_id") or "").strip()
+        status_lo = str(raw_cm.get("status") or "").strip().lower()
+        timing = str(
+            raw_cm.get("payment_timing")
+            or ("prepaid" if (paid_tid or status_lo == "paid") else "pay_on_arrival")
+        ).strip().lower()
+        name = str(raw_cm.get("name") or "Trip Booking").strip()
+
+        is_prepaid = timing == "prepaid" or status_lo == "paid" or (bool(paid_tid) and paid_tid in posted_by_id)
+        if is_prepaid:
+            if paid_tid and paid_tid in posted_by_id:
+                spent_amt = q2(posted_by_id[paid_tid].tx.verified_total, currency=ccy_opt)
+            else:
+                spent_amt = amt
+            if ccy:
+                prepaid_by_ccy[ccy] += spent_amt
+            prepaid_bookings.append(
+                {
+                    "name": name,
+                    "trip_id": trip_id or cm_tid,
+                    "currency": ccy,
+                    "payment_timing": "prepaid",
+                    "already_paid": True,
+                    "paid_transaction_id": paid_tid or None,
+                    "prepaid_amount": money_str(spent_amt, currency=ccy_opt),
+                    "future_cash_needed": money_str(D_ZERO, currency=ccy_opt),
+                    "duplicated_prepaid_spending": False,
+                }
+            )
+            continue
+
+        old_exp = _extract_period_date(str(raw_cm.get("expected_date") or "")) if raw_cm.get("expected_date") else None
+        if raw_cm.get("revised_expected_date"):
+            revised_d = _extract_period_date(str(raw_cm["revised_expected_date"]))
+        elif old_exp is not None and shift_days != 0:
+            revised_d = old_exp + timedelta(days=shift_days)
+        elif new_start is not None:
+            revised_d = new_start
+        else:
+            revised_d = old_exp
+
+        if ccy:
+            future_by_ccy[ccy] += amt
+        updated_cm = dict(raw_cm)
+        if revised_d is not None:
+            updated_cm["expected_date"] = revised_d.isoformat()
+        updated_cm["previous_expected_date"] = old_exp.isoformat() if old_exp else None
+        updated_cm["payment_timing"] = timing or "pay_on_arrival"
+        updated_commitments.append(updated_cm)
+        payable_bookings.append(
+            {
+                "name": name,
+                "trip_id": trip_id or cm_tid,
+                "currency": ccy,
+                "payment_timing": timing or "pay_on_arrival",
+                "already_paid": False,
+                "previous_expected_date": old_exp.isoformat() if old_exp else None,
+                "revised_expected_date": revised_d.isoformat() if revised_d else None,
+                "future_cash_needed": money_str(amt, currency=ccy_opt),
+            }
+        )
+
+    return {
+        "trip_id": trip_id,
+        "name": trip_name,
+        "date_changed": bool(shift_days != 0 or date_history),
+        "previous_start_date": prev_start.isoformat() if prev_start else None,
+        "previous_end_date": prev_end.isoformat() if prev_end else None,
+        "revised_start_date": new_start.isoformat() if new_start else None,
+        "revised_end_date": new_end.isoformat() if new_end else None,
+        "shift_days": shift_days,
+        "date_history": date_history,
+        "prepaid_bookings": prepaid_bookings,
+        "payable_on_arrival_bookings": payable_bookings,
+        "updated_commitments": updated_commitments,
+        "total_prepaid_by_currency": {
+            c: money_str(q2(v, currency=c), currency=c) for c, v in sorted(prepaid_by_ccy.items())
+        },
+        "total_future_cash_needed_by_currency": {
+            c: money_str(q2(v, currency=c), currency=c) for c, v in sorted(future_by_ccy.items())
+        },
+    }
+
+
 def analyze_travel_expenditure(
     dataset: IntelligenceDataset,
     *,
@@ -2136,6 +2271,24 @@ def analyze_travel_expenditure(
 
     optional_fx = _build_fx_comparison(comp_ccy, validated_fx, countries_out, trips_out, effective_as_of) if comp_ccy is not None else None
 
+    raw_cfg_trips = cfg.get("travel_trips") if isinstance(cfg.get("travel_trips"), list) else []
+    raw_cfg_commitments = cfg.get("future_commitments") if isinstance(cfg.get("future_commitments"), list) else []
+    future_trip_cash_needs: List[Dict[str, Any]] = []
+    if raw_cfg_trips and raw_cfg_commitments:
+        for cfg_t in raw_cfg_trips:
+            if not isinstance(cfg_t, dict):
+                continue
+            tid_c = str(cfg_t.get("trip_id") or "").strip()
+            if not tid_c:
+                continue
+            if target_trip_filter_key is not None and tid_c != target_trip_filter_key:
+                continue
+            linked_cms = [c for c in raw_cfg_commitments if isinstance(c, dict) and str(c.get("trip_id") or "").strip() == tid_c]
+            if linked_cms or cfg_t.get("date_history"):
+                future_trip_cash_needs.append(
+                    reconcile_trip_date_change(cfg_t, linked_cms, effective_ds.canonical_entries)
+                )
+
     if period_issues:
         warnings.append(f"{len(period_issues)} travel period issue(s) detected (see period_issues).")
     if overlapping_periods:
@@ -2185,6 +2338,7 @@ def analyze_travel_expenditure(
         "countries": countries_out,
         "trips": trips_out,
         "future_trips_with_prepaid_expenses": future_prepaid_out,
+        "future_trip_cash_needs": future_trip_cash_needs,
         "inferred_location_periods": inferred_out,
         "transit_periods": transit_periods_out,
         "by_day": by_day_out,

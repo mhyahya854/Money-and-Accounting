@@ -13,6 +13,33 @@ from typing import List, Optional, Sequence, Tuple
 TWO_PLACES = Decimal("0.01")
 ZERO = Decimal("0.00")
 
+# ISO-4217 non-2-decimal minor unit currencies (0-decimal and 3-decimal; all others default to 2).
+ISO4217_MINOR_UNITS: dict[str, int] = {
+    # 0 minor units
+    "BIF": 0, "CLP": 0, "DJF": 0, "GNF": 0, "HUF": 0, "ISK": 0,
+    "JPY": 0, "KMF": 0, "KRW": 0, "PYG": 0, "RWF": 0, "UGX": 0,
+    "VND": 0, "VUV": 0, "XAF": 0, "XOF": 0, "XPF": 0,
+    # 3 minor units
+    "BHD": 3, "IQD": 3, "JOD": 3, "KWD": 3, "LYD": 3, "OMR": 3, "TND": 3,
+}
+_QUANTUM_BY_MINOR_UNITS: dict[int, Decimal] = {
+    0: Decimal("1"),
+    2: TWO_PLACES,
+    3: Decimal("0.001"),
+}
+
+
+def currency_minor_units(currency: Optional[str] = None) -> int:
+    """Return ISO-4217 minor unit count (0, 2, or 3) for `currency` (defaults to 2)."""
+    if not currency:
+        return 2
+    return ISO4217_MINOR_UNITS.get(str(currency).strip().upper(), 2)
+
+
+def currency_quantum(currency: Optional[str] = None) -> Decimal:
+    """Return the exact Decimal quantization unit (`1`, `0.01`, or `0.001`) for `currency`."""
+    return _QUANTUM_BY_MINOR_UNITS[currency_minor_units(currency)]
+
 # Accept commas ONLY when unambiguous English thousands grouping:
 # either with an explicit decimal dot (e.g. 1,234.50) OR 2+ 3-digit groups (e.g. 1,234,567).
 # Rejects decimal commas (1,50), European format (1.234,56), and ambiguous single-comma (1,234).
@@ -84,48 +111,74 @@ def to_decimal(value: object, default: Optional[Decimal] = None) -> Decimal:
     return _parse_strict_decimal_text(text, value)
 
 
-def quantize_money(amount: Decimal | str | int | float, places: Decimal = TWO_PLACES) -> Decimal:
+def quantize_money(
+    amount: Decimal | str | int | float,
+    places: Optional[Decimal] = None,
+    *,
+    currency: Optional[str] = None,
+) -> Decimal:
     """Round deterministically using ROUND_HALF_UP to minor currency units."""
-    return to_decimal(amount).quantize(places, rounding=ROUND_HALF_UP)
+    quantum = places if places is not None else currency_quantum(currency)
+    return to_decimal(amount).quantize(quantum, rounding=ROUND_HALF_UP)
 
 
 def decimal_to_excel_number(
-    amount: Decimal | str | int | float, places: Decimal = TWO_PLACES
+    amount: Decimal | str | int | float,
+    places: Optional[Decimal] = None,
+    *,
+    currency: Optional[str] = None,
 ) -> float:
     """Convert a monetary Decimal to an Excel IEEE-754 float, failing if precision is lost."""
-    q = quantize_money(amount, places=places)
+    quantum = places if places is not None else currency_quantum(currency)
+    q = quantize_money(amount, places=quantum)
     as_float = float(q)
-    if not math.isfinite(as_float) or Decimal(str(as_float)).quantize(places, rounding=ROUND_HALF_UP) != q:
+    if not math.isfinite(as_float) or Decimal(str(as_float)).quantize(quantum, rounding=ROUND_HALF_UP) != q:
         raise OverflowError(
-            f"Monetary value {q} exceeds exact IEEE-754 Excel numeric precision at granularity {places}."
+            f"Monetary value {q} exceeds exact IEEE-754 Excel numeric precision at granularity {quantum}."
         )
     return as_float
 
 
-def money_str(amount: Optional[Decimal | str | int | float]) -> Optional[str]:
-    """Return canonical decimal string with 2 decimal places (or None)."""
+def money_str(
+    amount: Optional[Decimal | str | int | float],
+    *,
+    currency: Optional[str] = None,
+) -> Optional[str]:
+    """Return canonical decimal string with the currency's ISO-4217 minor units (or None)."""
     if amount is None:
         return None
-    return f"{quantize_money(amount):.2f}"
+    dp = currency_minor_units(currency)
+    q = quantize_money(amount, currency=currency)
+    return f"{q:.{dp}f}"
 
 
 def currency_number_format(currency: str) -> str:
     """Return Excel / LibreOffice Calc compatible numeric currency format string."""
     code = (currency or "").strip().upper()
+    dp = currency_minor_units(code)
+    num_pat = "#,##0" if dp == 0 else f"#,##0.{'0' * dp}"
     if not code or code.startswith("["):
-        return "#,##0.00"
+        return num_pat
     # Escape any quotes just in case
     safe_code = code.replace('"', "")
-    return f'#,##0.00 "{safe_code}"'
+    return f'{num_pat} "{safe_code}"'
 
 
-def allocate_proportional(total: Decimal, weights: Sequence[Decimal]) -> List[Decimal]:
+def allocate_proportional(
+    total: Decimal,
+    weights: Sequence[Decimal],
+    *,
+    currency: Optional[str] = None,
+) -> List[Decimal]:
     """Deterministically allocate `total` across `weights` using largest-remainder method.
 
-    Guarantees that sum(allocated) == quantize_money(total) exactly to 0.01,
-    breaking ties deterministically by index order.
+    Guarantees that sum(allocated) == quantize_money(total, currency=currency) exactly
+    to the currency's minor unit (`1`, `0.01`, or `0.001`), breaking ties deterministically
+    by index order.
     """
-    target = quantize_money(total)
+    unit = currency_quantum(currency)
+    zero_u = Decimal("0").quantize(unit)
+    target = quantize_money(total, places=unit)
     n = len(weights)
     if n == 0:
         return []
@@ -138,9 +191,8 @@ def allocate_proportional(total: Decimal, weights: Sequence[Decimal]) -> List[De
         dec_weights = [Decimal("1")] * n
         weight_sum = Decimal(n)
 
-    unit = TWO_PLACES
     raw_shares = [(target * w) / weight_sum for w in dec_weights]
-    # Floor toward zero at 0.01 granularity
+    # Floor toward zero at minor-unit granularity
     floored: List[Decimal] = []
     remainders: List[Tuple[Decimal, int]] = []
     sign = Decimal("1") if target >= 0 else Decimal("-1")
@@ -148,12 +200,12 @@ def allocate_proportional(total: Decimal, weights: Sequence[Decimal]) -> List[De
     for idx, share in enumerate(raw_shares):
         abs_share = abs(share)
         units = int((abs_share / unit).to_integral_value(rounding="ROUND_FLOOR"))
-        floor_val = sign * Decimal(units) * unit
+        floor_val = (sign * Decimal(units) * unit).quantize(unit)
         rem = abs_share - (Decimal(units) * unit)
         floored.append(floor_val)
         remainders.append((rem, idx))
 
-    allocated_sum = sum(floored, ZERO)
+    allocated_sum = sum(floored, zero_u)
     diff_units = int(round(abs((target - allocated_sum) / unit)))
     step = unit if target >= allocated_sum else -unit
 
@@ -162,30 +214,36 @@ def allocate_proportional(total: Decimal, weights: Sequence[Decimal]) -> List[De
     result = list(floored)
     for k in range(diff_units):
         _, target_idx = remainders[k % n]
-        result[target_idx] = quantize_money(result[target_idx] + step)
+        result[target_idx] = quantize_money(result[target_idx] + step, places=unit)
 
-    assert sum(result, ZERO) == target, f"Allocation mismatch: {sum(result, ZERO)} != {target}"
+    assert sum(result, zero_u) == target, f"Allocation mismatch: {sum(result, zero_u)} != {target}"
     return result
 
 
 def compute_tax_inclusive_split(
-    final_price: Decimal, tax_rate_percent: Decimal
+    final_price: Decimal,
+    tax_rate_percent: Decimal,
+    *,
+    currency: Optional[str] = None,
 ) -> Tuple[Decimal, Decimal]:
     """Split a tax-inclusive final price into (pre_tax_price, tax_amount) reconciling exactly."""
-    final_q = quantize_money(final_price)
+    final_q = quantize_money(final_price, currency=currency)
     rate = to_decimal(tax_rate_percent) / Decimal("100")
     if rate <= 0:
-        return final_q, ZERO
-    pre_tax = quantize_money(final_q / (Decimal("1") + rate))
-    tax_amt = quantize_money(final_q - pre_tax)
+        return final_q, quantize_money(ZERO, currency=currency)
+    pre_tax = quantize_money(final_q / (Decimal("1") + rate), currency=currency)
+    tax_amt = quantize_money(final_q - pre_tax, currency=currency)
     return pre_tax, tax_amt
 
 
 def compute_tax_exclusive(
-    pre_tax_price: Decimal, tax_rate_percent: Decimal
+    pre_tax_price: Decimal,
+    tax_rate_percent: Decimal,
+    *,
+    currency: Optional[str] = None,
 ) -> Tuple[Decimal, Decimal]:
     """Calculate (tax_amount, final_price) from a tax-exclusive base price."""
-    base = quantize_money(pre_tax_price)
+    base = quantize_money(pre_tax_price, currency=currency)
     rate = to_decimal(tax_rate_percent) / Decimal("100")
-    tax_amt = quantize_money(base * rate)
-    return tax_amt, quantize_money(base + tax_amt)
+    tax_amt = quantize_money(base * rate, currency=currency)
+    return tax_amt, quantize_money(base + tax_amt, currency=currency)

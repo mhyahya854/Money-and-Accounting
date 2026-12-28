@@ -84,7 +84,9 @@ _PRIORITY_SAVINGS_BASE = 200
 _PRIORITY_NON_ESSENTIAL_COMMITTED = 300
 _PRIORITY_DISCRETIONARY_BASE = 400
 _UNCERTAIN_SUB_STATUSES = frozenset({"missing_expected_renewal", "insufficient_evidence", "cadence_unverified"})
-_CANCELLED_SUB_STATUSES = frozenset({"cancelled_confirmed", "ended_confirmed"})
+_CANCELLED_SUB_STATUSES = frozenset(
+    {"cancelled_confirmed", "ended_confirmed", "cancelled_active_until_term_end", "paused"}
+)
 _EXCLUDED_INFLOW_BUCKETS: Dict[str, str] = {
     "gift_physical_received": "physical_gifts_non_monetary",
     "loan_borrowed": "borrowed_money",
@@ -2415,16 +2417,36 @@ def _resolve_regular_allowance(
                 "allowance_change_detected": False, "previous_allowance_level": None,
                 "partial_current_cycle_allowance": False, "missing_current_cycle_allowance": False,
                 "active_cycle_regular_allowance_received": active_reg, "multi_allowance_cycles": multi_cycles,
+                "income_stability_status": "regular",
+                "allowance_variability_ratio": None,
+                "zero_allowance_completed_cycles": [],
             }
 
     prior_reg_vals = [q2(reg_allow_by_cyc[c["income_cycle"]]) for c in prior_full_cycles if reg_allow_by_cyc.get(c["income_cycle"], D_ZERO) > D_ZERO]
+    zero_allow_cycles = [c["income_cycle"] for c in prior_full_cycles if reg_allow_by_cyc.get(c["income_cycle"], D_ZERO) == D_ZERO]
     change_detected, prev_level = False, None
     cfg_allow_val = _parse_expected_regular_allowance(cfg, ccy, effective_as_of)
 
+    # Scenario 102: Detect irregular or stopped allowance from completed-cycle variance & zero-allowance cycles
+    variability_ratio: Optional[Decimal] = None
+    if len(prior_reg_vals) >= 2:
+        med_all_p = median_decimal(prior_reg_vals) or D_ZERO
+        if med_all_p > D_ZERO:
+            variability_ratio = ((max(prior_reg_vals) - min(prior_reg_vals)) / med_all_p).quantize(_D_Q4, rounding=ROUND_HALF_UP)
+
+    tail_zero_cycles = 0
+    for c_rev in reversed(prior_full_cycles):
+        if reg_allow_by_cyc.get(c_rev["income_cycle"], D_ZERO) == D_ZERO:
+            tail_zero_cycles += 1
+        else:
+            break
+
     if ccy in inc_override_map:
         exp_amt, inc_known, inc_conf, inc_src = inc_override_map[ccy], True, True, "caller_override"
+        income_stability_status = "stopped" if exp_amt == D_ZERO else "regular"
     elif cfg_allow_val is not None:
         exp_amt, inc_known, inc_conf, inc_src = cfg_allow_val, True, True, "owner_configured_expected_allowance"
+        income_stability_status = "stopped" if exp_amt == D_ZERO else "regular"
     elif prior_reg_vals:
         exp_amt = q2(median_decimal(prior_reg_vals) or D_ZERO)
         inc_known, inc_conf, inc_src = True, False, f"median_of_{len(prior_reg_vals)}_completed_regular_allowance_cycles"
@@ -2434,8 +2456,16 @@ def _resolve_regular_allowance(
             if tail_med > D_ZERO and head_med > D_ZERO and abs(tail[1] - tail[0]) <= q2(tail_med * Decimal("0.05")) and abs(tail_med - head_med) > q2(head_med * Decimal("0.05")):
                 exp_amt, change_detected, prev_level = tail_med, True, head_med
                 inc_src = f"recent_allowance_level_change_from_{money_str(head_med)}_to_{money_str(tail_med)}"
+        if tail_zero_cycles >= 2 or (tail_zero_cycles >= 1 and active_cycle_name and active_reg == D_ZERO):
+            income_stability_status = "stopped"
+            inc_src = f"allowance_stopped_after_{len(prior_reg_vals)}_prior_cycles_{tail_zero_cycles}_zero_tail"
+        elif zero_allow_cycles or (variability_ratio is not None and variability_ratio > Decimal("0.25") and not change_detected):
+            income_stability_status = "irregular"
+        else:
+            income_stability_status = "regular"
     else:
         exp_amt, inc_known, inc_conf, inc_src = None, False, False, "unknown_no_verified_regular_allowance_history"
+        income_stability_status = "stopped" if zero_allow_cycles else "unknown"
 
     if exp_amt is not None and exp_amt > D_ZERO:
         for w in future_cycles:
@@ -2449,6 +2479,9 @@ def _resolve_regular_allowance(
         "partial_current_cycle_allowance": bool(has_exp and D_ZERO < active_reg < q2(exp_amt * Decimal("0.95"))),
         "missing_current_cycle_allowance": bool(has_exp and active_cycle_name and active_reg == D_ZERO and bool(prior_reg_vals)),
         "active_cycle_regular_allowance_received": active_reg, "multi_allowance_cycles": multi_cycles,
+        "income_stability_status": income_stability_status,
+        "allowance_variability_ratio": str(variability_ratio) if variability_ratio is not None else None,
+        "zero_allowance_completed_cycles": zero_allow_cycles,
     }
 
 
@@ -2725,7 +2758,15 @@ def _collect_forecast_events_for_currency(
         if (
             not skey or skey in existing_skeys or s.get("project_in_forecast") is False
             or cadence_s in ("unknown", "irregular")
-            or str(s.get("status") or "").strip().lower() in ("missing_expected_renewal", "cancelled_confirmed", "ended_confirmed", "insufficient_evidence", "cadence_unverified")
+            or str(s.get("status") or "").strip().lower() in (
+                "missing_expected_renewal",
+                "cancelled_confirmed",
+                "ended_confirmed",
+                "cancelled_active_until_term_end",
+                "paused",
+                "insufficient_evidence",
+                "cadence_unverified",
+            )
         ):
             continue
         cash_out, eff_p, smode = sub_cash_info.get(skey, (D_ZERO, D_ZERO, "individual"))
@@ -2940,6 +2981,10 @@ def _simulate_cashflow_scenario(
     essential_scale: Decimal = _D_ONE,
     annual_inflation_rate: Decimal = D_ZERO,
     inflation_var_share: Decimal = _D_ONE,
+    rent_increase_amount: Decimal = D_ZERO,
+    fx_decline_pct: Decimal = D_ZERO,
+    fx_decline_affects: str = "income",
+    extra_events: Sequence[CashFlowEvent] = (),
     allocate_savings: bool = True,
     post_horizon_daily_burn: Decimal = D_ZERO,
     cycle_days_nominal: int = 30,
@@ -2949,8 +2994,10 @@ def _simulate_cashflow_scenario(
     transformed: List[CashFlowEvent] = []
     delayed_beyond: List[Dict[str, Any]] = []
     dropped_unc = D_ZERO
+    fx_income_scale = max(D_ZERO, _D_ONE - fx_decline_pct / D_HUNDRED) if (fx_decline_pct > D_ZERO and fx_decline_affects == "income") else _D_ONE
+    fx_expense_scale = (_D_ONE + fx_decline_pct / D_HUNDRED) if (fx_decline_pct > D_ZERO and fx_decline_affects == "expenses") else _D_ONE
 
-    for ev in base_events:
+    for ev in (*base_events, *extra_events):
         amt, ev_d, cls = ev.amount, ev.event_date, ev.classification
         if cls in ("regular_allowance", "confirmed_additional_income"):
             if drop_all_future_income:
@@ -2958,6 +3005,8 @@ def _simulate_cashflow_scenario(
             if cls == "regular_allowance":
                 if allowance_scale != _D_ONE:
                     amt = q2(amt * allowance_scale)
+                if fx_income_scale != _D_ONE:
+                    amt = q2(amt * fx_income_scale)
                 if delay_allowance_days > 0:
                     shifted = ev_d + timedelta(days=delay_allowance_days)
                     if shifted > horizon_end_date:
@@ -2971,10 +3020,16 @@ def _simulate_cashflow_scenario(
                 dropped_unc += amt
                 continue
         elif amt < D_ZERO:
+            if rent_increase_amount > D_ZERO and (
+                (ev.category or "").strip().lower() == "housing" or "rent" in ev.name.lower()
+            ):
+                amt = -q2((-amt) + rent_increase_amount)
             if cls == "travel_expenditure" and travel_scale != _D_ONE:
                 amt = -q2((-amt) * travel_scale)
             elif ev.is_essential and cls not in ("overdue_payable_immediate", "obligation_payable") and essential_scale != _D_ONE:
                 amt = -q2((-amt) * essential_scale)
+            if fx_expense_scale != _D_ONE:
+                amt = -q2((-amt) * fx_expense_scale)
         transformed.append(
             ev if (ev_d == ev.event_date and amt == ev.amount) else CashFlowEvent(ev_d, amt, ev.currency, ev.classification, ev.name, ev.source, ev.is_confirmed, ev.is_essential, ev.schedule_id, ev.reference_id, ev.category, ev.personal_amount)
         )
@@ -3002,6 +3057,9 @@ def _simulate_cashflow_scenario(
             infl_mult = max(D_ZERO, _D_ONE + (eff_annual_infl * Decimal(max(0, (d - as_of).days))) / _D_365)
             rate = (rate * infl_mult).quantize(_D_Q4, rounding=ROUND_HALF_UP)
             src = f"{src}+inflation"
+        if fx_expense_scale != _D_ONE and rate > D_ZERO:
+            rate = (rate * fx_expense_scale).quantize(_D_Q4, rounding=ROUND_HALF_UP)
+            src = f"{src}+fx_decline"
         return rate, cls, src
 
     proj_pre = project_dated_cashflow(starting_balance=starting_unallocated, start_date=first_forecast_date, end_date=horizon_end_date, events=transformed, daily_variable_by_day=_daily_var, currency=ccy, record_variable_events=detailed)
@@ -3363,6 +3421,8 @@ def forecast_financial_position(
     consolidation_currency: Optional[str] = None,
     fx_rates_override: Optional[Dict[str, Any]] = None,
     fx_transfer_fee_pct: Decimal | str = D_ZERO,
+    combined_scenario: Optional[Dict[str, Any]] = None,
+    hypothetical_deposit_returns: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Feature 8 — Dated Financial-Position Forecasting & Cash Runway (read-only, exact Decimal).
 
@@ -3582,6 +3642,17 @@ def forecast_financial_position(
             uncertainty_notes.append("Current cycle regular allowance received so far is below the historical regular level; no unconfirmed remainder payment was invented.")
         if allow_info["missing_current_cycle_allowance"]:
             uncertainty_notes.append("No regular allowance has been recorded in the active cycle yet; arrival date is not invented.")
+        inc_stab = allow_info.get("income_stability_status", "regular")
+        if inc_stab == "stopped":
+            uncertainty_notes.append(
+                "Regular allowance appears to have stopped across recent completed cycles; "
+                "review 'no_additional_income' / 'allowance_stopped' downside scenarios before relying on future allowance."
+            )
+        elif inc_stab == "irregular":
+            uncertainty_notes.append(
+                "Regular allowance history shows irregular amounts or zero-allowance cycles; "
+                "review 'reduced_allowance_50pct' and 'no_additional_income' downside scenarios."
+            )
         if spend_hist_status == "insufficient_spending_history":
             uncertainty_notes.append("Insufficient spending history in this currency; variable spending is projected as 0.00.")
         elif spend_hist_status == "verified_zero_spending":
@@ -3701,7 +3772,131 @@ def forecast_financial_position(
         shock_infl_pct = val["inflation_shock_pct"] if val["inflation_shock_pct"] is not None else Decimal("10")
         eff_shock_infl_pct = max(owner_infl_pct, shock_infl_pct) if owner_infl_pct is not None else shock_infl_pct
         eff_shock_infl = eff_shock_infl_pct / D_HUNDRED
+        wi_reduced_50 = _sim("reduced_allowance_50pct", base_dvar, _D_ONE, allowance_scale=Decimal("0.50"), annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
         wi_infl = sc_expected if (clean_base and eff_shock_infl == base_annual_infl and owner_infl_var_share == _D_ONE) else _sim("inflation_shock", base_dvar, _D_ONE, annual_inflation_rate=eff_shock_infl, inflation_var_share=_D_ONE, drop_uncertain_receipts=base_drop_unc, detailed=False)
+
+        # Scenario 106: Combined multi-factor stress test (rent increase + FX decline + late income) with ranked trough drivers
+        combined_scenario_out: Optional[Dict[str, Any]] = None
+        if isinstance(combined_scenario, dict) and combined_scenario:
+            cs_rent = q2(combined_scenario.get("rent_increase_amount") or D_ZERO)
+            cs_ess_pct = to_decimal(combined_scenario.get("essential_increase_pct") or D_ZERO)
+            cs_fx_pct = to_decimal(combined_scenario.get("fx_decline_pct") or D_ZERO)
+            cs_fx_affects = str(combined_scenario.get("fx_decline_affects") or "income").strip().lower()
+            cs_delay_d = int(combined_scenario.get("delayed_income_days") or 0)
+            cs_base = _sim("combined_baseline", base_dvar, _D_ONE, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+            cs_rent_only = _sim("rent_increase_only", base_dvar, _D_ONE, rent_increase_amount=cs_rent, essential_scale=_D_ONE + cs_ess_pct / D_HUNDRED, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+            cs_fx_only = _sim("fx_decline_only", base_dvar, _D_ONE, fx_decline_pct=cs_fx_pct, fx_decline_affects=cs_fx_affects, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+            cs_delay_only = _sim("delayed_income_only", base_dvar, _D_ONE, delay_allowance_days=cs_delay_d, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+            cs_joint = _sim("combined_stress", base_dvar, _D_ONE, rent_increase_amount=cs_rent, essential_scale=_D_ONE + cs_ess_pct / D_HUNDRED, fx_decline_pct=cs_fx_pct, fx_decline_affects=cs_fx_affects, delay_allowance_days=cs_delay_d, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, drop_uncertain_receipts=base_drop_unc, detailed=False)
+            base_low = to_decimal(cs_base["lowest_projected_balance"])
+            joint_low = to_decimal(cs_joint["lowest_projected_balance"])
+            rent_imp = q2(base_low - to_decimal(cs_rent_only["lowest_projected_balance"]))
+            fx_imp = q2(base_low - to_decimal(cs_fx_only["lowest_projected_balance"]))
+            delay_imp = q2(base_low - to_decimal(cs_delay_only["lowest_projected_balance"]))
+            total_trough_drop = q2(base_low - joint_low)
+            interaction_imp = q2(total_trough_drop - (rent_imp + fx_imp + delay_imp))
+            drivers = [
+                {"driver": "rent_or_essential_increase", "lowest_balance_solo": cs_rent_only["lowest_projected_balance"], "trough_impact": money_str(rent_imp)},
+                {"driver": "currency_decline", "lowest_balance_solo": cs_fx_only["lowest_projected_balance"], "trough_impact": money_str(fx_imp)},
+                {"driver": "delayed_income", "lowest_balance_solo": cs_delay_only["lowest_projected_balance"], "trough_impact": money_str(delay_imp)},
+            ]
+            drivers.sort(key=lambda d: (-to_decimal(d["trough_impact"]), d["driver"]))
+            combined_scenario_out = {
+                "inputs": {
+                    "rent_increase_amount": money_str(cs_rent),
+                    "essential_increase_pct": str(cs_ess_pct),
+                    "fx_decline_pct": str(cs_fx_pct),
+                    "fx_decline_affects": cs_fx_affects,
+                    "delayed_income_days": cs_delay_d,
+                },
+                "baseline_lowest_projected_balance": cs_base["lowest_projected_balance"],
+                "combined_lowest_projected_balance": cs_joint["lowest_projected_balance"],
+                "combined_lowest_balance_date": cs_joint["lowest_projected_balance_date"],
+                "combined_shortfall_date": cs_joint["shortfall_date"],
+                "combined_max_shortfall_amount": cs_joint["max_shortfall_amount"],
+                "total_trough_impact": money_str(total_trough_drop),
+                "interaction_effect": money_str(interaction_imp),
+                "primary_trough_driver": drivers[0]["driver"] if drivers else None,
+                "trough_drivers": drivers,
+                "combined_summary": _wi_summary(cs_joint, {"scenario_kind": "combined_multi_factor"}),
+            }
+
+        # Scenario 107: Separate confirmed liquidity strictly from hypothetical uncertain deposit return
+        hyp_dep_events: List[CashFlowEvent] = []
+        if hypothetical_deposit_returns:
+            for idx_hd, hd in enumerate(hypothetical_deposit_returns):
+                if not isinstance(hd, dict):
+                    continue
+                hd_ccy = _norm_ccy(hd.get("currency") or ccy)
+                if hd_ccy != ccy:
+                    continue
+                hd_d = _parse_iso_opt(hd.get("assumed_date") or hd.get("expected_date"))
+                hd_amt = _safe_opt_money(hd.get("amount"))
+                if hd_d is not None and hd_amt is not None and hd_amt > D_ZERO and first_fc <= hd_d <= horizon_end:
+                    hyp_dep_events.append(
+                        CashFlowEvent(
+                            hd_d, hd_amt, ccy, "refundable_deposit_return",
+                            str(hd.get("name") or f"Hypothetical Deposit Return {idx_hd + 1}"),
+                            "hypothetical_deposit_return_scenario",
+                            is_confirmed=True,
+                            reference_id=str(hd.get("obligation_id") or f"hyp_dep_{idx_hd + 1}"),
+                        )
+                    )
+        uncertain_dated_dep_tot = q2(
+            sum(
+                (e.amount for e in all_base_events if e.classification == "refundable_deposit_return" and not e.is_confirmed),
+                D_ZERO,
+            )
+        )
+        undated_dep_tot = q2(
+            sum(
+                (o["remaining_amount"] for o in hist["undated_receivables"] if o.get("obligation_type") == "deposit_recoverable"),
+                D_ZERO,
+            )
+        )
+        sc_hyp_dep = (
+            _sim(
+                "hypothetical_with_deposit_return",
+                base_dvar,
+                _D_ONE,
+                delay_allowance_days=delayed_income_days,
+                shock_amount=shock_amt,
+                shock_date=val["shock_date"],
+                annual_inflation_rate=base_annual_infl,
+                inflation_var_share=owner_infl_var_share,
+                drop_uncertain_receipts=False,
+                extra_events=hyp_dep_events,
+                detailed=False,
+            )
+            if (hyp_dep_events or uncertain_dated_dep_tot > D_ZERO)
+            else None
+        )
+        deposit_return_comparison = {
+            "confirmed_liquidity_excludes_uncertain_deposits": True,
+            "uncertain_dated_deposit_returns_total": money_str(uncertain_dated_dep_tot),
+            "undated_deposit_returns_total": money_str(undated_dep_tot),
+            "confirmed_liquidity_only": _wi_summary(
+                sc_cons_sav,
+                {
+                    "is_hypothetical": False,
+                    "uncertain_receipts_excluded_total": sc_cons_sav["uncertain_receipts_excluded_total"],
+                },
+            ),
+            "hypothetical_with_deposit_return": (
+                _wi_summary(
+                    sc_hyp_dep,
+                    {
+                        "is_hypothetical": True,
+                        "assumed_deposit_events": [
+                            {"date": e.event_date.isoformat(), "amount": money_str(e.amount), "name": e.name}
+                            for e in hyp_dep_events
+                        ],
+                    },
+                )
+                if sc_hyp_dep is not None
+                else None
+            ),
+        }
 
         wi_no_inc_low = _sim("no_additional_income_lower", low_dvar, low_ratio, drop_all_future_income=True, drop_uncertain_receipts=True, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, allocate_savings=False, detailed=False)
         wi_no_inc_high = _sim("no_additional_income_higher", high_dvar, high_ratio, drop_all_future_income=True, drop_uncertain_receipts=True, annual_inflation_rate=base_annual_infl, inflation_var_share=owner_infl_var_share, allocate_savings=False, detailed=False)
@@ -3731,6 +3926,9 @@ def forecast_financial_position(
                 "current_cycle_partial_allowance_detected": allow_info["partial_current_cycle_allowance"],
                 "current_cycle_missing_allowance_detected": allow_info["missing_current_cycle_allowance"],
                 "multi_allowance_completed_cycles": allow_info["multi_allowance_cycles"],
+                "income_stability_status": allow_info.get("income_stability_status", "regular"),
+                "allowance_variability_ratio": allow_info.get("allowance_variability_ratio"),
+                "zero_allowance_completed_cycles": allow_info.get("zero_allowance_completed_cycles", []),
                 "historical_inflows_separated": {k: money_str(q2(v)) for k, v in hist["inflows_all"].items()},
             },
             "obligations_disclosure": {
@@ -3816,7 +4014,17 @@ def forecast_financial_position(
                 "increased_essential_expenditure": _wi_summary(wi_essential, {"increase_pct": str(val["essential_cost_increase_pct"])}),
                 "failed_reimbursement": _wi_summary(wi_failed_reimb, {"uncertain_receipts_excluded_total": wi_failed_reimb["uncertain_receipts_excluded_total"]}),
                 "inflation_shock": _wi_summary(wi_infl, {"annual_inflation_shock_pct": str(eff_shock_infl_pct)}),
+                **(
+                    {
+                        "allowance_stopped": _wi_summary(wi_no_inc, {"assumption": "allowance_stopped_zero_future_income"}, include_runway=True),
+                        "reduced_allowance_50pct": _wi_summary(wi_reduced_50, {"reduction_pct": "50"}),
+                    }
+                    if inc_stab in ("irregular", "stopped")
+                    else {}
+                ),
             },
+            "combined_scenario": combined_scenario_out,
+            "deposit_return_liquidity_comparison": deposit_return_comparison,
             "stress_tests": {
                 "delayed_income": {
                     "delay_days": wi_delay_days, "cycle1_trough_balance": wi_delay["lowest_projected_balance"],

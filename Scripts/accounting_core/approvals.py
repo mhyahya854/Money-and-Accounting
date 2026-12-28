@@ -119,16 +119,20 @@ def _normalize_payload_evidence_paths(
 
 def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
     """Serialize EVERY financial and metadata field of a TransactionRecord for approval binding."""
-    running = quantize_money(tx.balance_before)
+    ccy = tx.currency
+    p_ccy = tx.purchase_currency or ccy
+    cp_ccy = tx.counterparty_currency or ccy
+    fxd_ccy = tx.fx_difference_currency or ccy
+    running = quantize_money(tx.balance_before, currency=ccy)
     norm_items: List[Dict[str, Any]] = []
     for it in tx.items:
-        final_p = quantize_money(it.final_price)
+        final_p = quantize_money(it.final_price, currency=ccy)
         if tx.flow_direction == "outgoing":
-            running = quantize_money(running - final_p)
+            running = quantize_money(running - final_p, currency=ccy)
         elif tx.flow_direction == "incoming":
-            running = quantize_money(running + final_p)
-        it_dict = it.to_dict()
-        it_dict["running_balance"] = money_str(running)
+            running = quantize_money(running + final_p, currency=ccy)
+        it_dict = it.to_dict(currency=ccy)
+        it_dict["running_balance"] = money_str(running, currency=ccy)
         norm_items.append(it_dict)
 
     return {
@@ -184,40 +188,40 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         **({"instruction_reference": tx.instruction_reference} if tx.instruction_reference else {}),
         **({"cross_date_sweep": True} if tx.cross_date_sweep else {}),
         "purchase_currency": tx.purchase_currency.upper() if tx.purchase_currency else None,
-        "purchase_amount": money_str(tx.purchase_amount) if tx.purchase_amount is not None else None,
+        "purchase_amount": money_str(tx.purchase_amount, currency=p_ccy) if tx.purchase_amount is not None else None,
         "exchange_rate": str(tx.exchange_rate) if tx.exchange_rate is not None else None,
         **({"quoted_exchange_rate": str(tx.quoted_exchange_rate)} if tx.quoted_exchange_rate is not None else {}),
         **({"fee_breakdown_status": tx.fee_breakdown_status} if tx.fee_breakdown_status else {}),
         **(
             {
-                "fx_difference_amount": money_str(tx.fx_difference_amount),
+                "fx_difference_amount": money_str(tx.fx_difference_amount, currency=fxd_ccy),
                 "fx_difference_currency": tx.fx_difference_currency or tx.currency,
             }
             if tx.fx_difference_amount is not None
             else {}
         ),
-        "receipt_subtotal": money_str(tx.receipt_subtotal) if tx.receipt_subtotal is not None else None,
-        "receipt_tax_total": money_str(tx.receipt_tax_total) if tx.receipt_tax_total is not None else None,
-        "receipt_final_total": money_str(tx.receipt_final_total) if tx.receipt_final_total is not None else None,
-        "receipt_discount_total": money_str(tx.receipt_discount_total),
-        "receipt_service_charge": money_str(tx.receipt_service_charge),
-        "receipt_rounding_adjustment": money_str(tx.receipt_rounding_adjustment),
-        "bank_deduction": money_str(tx.bank_deduction) if tx.bank_deduction is not None else None,
-        **({"tip_amount": money_str(tx.tip_amount)} if tx.tip_amount is not None else {}),
+        "receipt_subtotal": money_str(tx.receipt_subtotal, currency=p_ccy) if tx.receipt_subtotal is not None else None,
+        "receipt_tax_total": money_str(tx.receipt_tax_total, currency=p_ccy) if tx.receipt_tax_total is not None else None,
+        "receipt_final_total": money_str(tx.receipt_final_total, currency=p_ccy) if tx.receipt_final_total is not None else None,
+        "receipt_discount_total": money_str(tx.receipt_discount_total, currency=ccy),
+        "receipt_service_charge": money_str(tx.receipt_service_charge, currency=ccy),
+        "receipt_rounding_adjustment": money_str(tx.receipt_rounding_adjustment, currency=ccy),
+        "bank_deduction": money_str(tx.bank_deduction, currency=ccy) if tx.bank_deduction is not None else None,
+        **({"tip_amount": money_str(tx.tip_amount, currency=ccy)} if tx.tip_amount is not None else {}),
         **({"excess_refund_reason": tx.excess_refund_reason} if tx.excess_refund_reason else {}),
         **({"excess_refund_classification": tx.excess_refund_classification} if tx.excess_refund_classification else {}),
         **({"refund_allocations": list(tx.refund_allocations)} if tx.refund_allocations else {}),
         **({"cancellation_policy": tx.cancellation_policy} if tx.cancellation_policy else {}),
-        **({"gift_card_cost_basis": money_str(tx.gift_card_cost_basis)} if tx.gift_card_cost_basis is not None else {}),
-        **({"gift_card_face_value": money_str(tx.gift_card_face_value)} if tx.gift_card_face_value is not None else {}),
+        **({"gift_card_cost_basis": money_str(tx.gift_card_cost_basis, currency=ccy)} if tx.gift_card_cost_basis is not None else {}),
+        **({"gift_card_face_value": money_str(tx.gift_card_face_value, currency=ccy)} if tx.gift_card_face_value is not None else {}),
         **({"shared_split_details": dict(tx.shared_split_details)} if tx.shared_split_details else {}),
-        "verified_total": money_str(tx.verified_total),
-        "balance_before": money_str(tx.balance_before),
-        "balance_after": money_str(tx.balance_after),
+        "verified_total": money_str(tx.verified_total, currency=ccy),
+        "balance_before": money_str(tx.balance_before, currency=ccy),
+        "balance_after": money_str(tx.balance_after, currency=ccy),
         "counterparty_account_id": tx.counterparty_account_id,
         "counterparty_account_display": tx.counterparty_account_display,
         "counterparty_currency": tx.counterparty_currency,
-        "counterparty_amount": money_str(tx.counterparty_amount) if tx.counterparty_amount is not None else None,
+        "counterparty_amount": money_str(tx.counterparty_amount, currency=cp_ccy) if tx.counterparty_amount is not None else None,
         **(
             {
                 "event_leg_count": tx.event_leg_count,
@@ -327,19 +331,25 @@ def build_canonical_approval_document(
         },
         "opening_balances": {
             "primary_opening_balance": (
-                money_str(opening_balance_if_uninitialized)
+                money_str(opening_balance_if_uninitialized, currency=tx.currency)
                 if opening_balance_if_uninitialized is not None
                 else None
             ),
             "counterparty_opening_balance": (
-                money_str(counterparty_opening_balance)
+                money_str(
+                    counterparty_opening_balance,
+                    currency=counterparty_tx.currency if counterparty_tx is not None else None,
+                )
                 if counterparty_opening_balance is not None
                 else None
             ),
             **(
                 {
                     "additional_opening_balances": {
-                        k: money_str(v)
+                        k: money_str(
+                            v,
+                            currency=next((l.currency for l in (additional_legs or []) if l.account_id == k), None),
+                        )
                         for k, v in sorted(additional_opening_balances.items())
                         if v is not None
                     }
@@ -385,7 +395,7 @@ def capture_canonical_state_snapshot(
             "account_id": cp_acc.account_id,
             "status": cp_acc.status,
             "currency": cp_acc.currency,
-            "latest_balance": money_str(cp_bal) if cp_bal is not None else None,
+            "latest_balance": money_str(cp_bal, currency=cp_acc.currency) if cp_bal is not None else None,
             "sheet": cp_sheet,
             "workbook_sha256": sha256_file(cp_wb) if cp_wb.exists() else None,
         }
@@ -404,7 +414,7 @@ def capture_canonical_state_snapshot(
                 "account_id": add_acc.account_id,
                 "status": add_acc.status,
                 "currency": add_acc.currency,
-                "latest_balance": money_str(add_bal) if add_bal is not None else None,
+                "latest_balance": money_str(add_bal, currency=add_acc.currency) if add_bal is not None else None,
                 "sheet": add_sheet,
                 "workbook_sha256": sha256_file(add_wb) if add_wb.exists() else None,
             }

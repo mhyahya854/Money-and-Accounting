@@ -81,25 +81,25 @@ def format_obligation_status_text(
     if summary_text and not settlements and status == "UNRESOLVED":
         return _with_due(summary_text)
 
-    amt_str = f"{quantize_money(original_amount):.2f} {ccy}"
-    rem_str = f"{quantize_money(remaining_amount):.2f} {ccy}"
-    set_str = f"{quantize_money(settled_amount):.2f} {ccy}"
+    amt_str = f"{money_str(original_amount, currency=ccy)} {ccy}"
+    rem_str = f"{money_str(remaining_amount, currency=ccy)} {ccy}"
+    set_str = f"{money_str(settled_amount, currency=ccy)} {ccy}"
 
     if status == "FORFEITED / WRITTEN OFF":
         return _with_due(
             f"FORFEITED / WRITTEN OFF — {counterparty}: "
-            f"forfeited: {quantize_money(forfeited_amount):.2f} {ccy}, "
-            f"written off: {quantize_money(written_off_amount):.2f} {ccy} "
+            f"forfeited: {money_str(forfeited_amount, currency=ccy)} {ccy}, "
+            f"written off: {money_str(written_off_amount, currency=ccy)} {ccy} "
             f"(settled: {set_str})."
         )
     if status == "FORFEITED":
         return _with_due(
-            f"FORFEITED — {counterparty}: {quantize_money(forfeited_amount):.2f} "
+            f"FORFEITED — {counterparty}: {money_str(forfeited_amount, currency=ccy)} "
             f"{ccy} forfeited (returned: {set_str})."
         )
     if status == "WRITTEN OFF":
         return _with_due(
-            f"WRITTEN OFF — {counterparty}: {quantize_money(written_off_amount):.2f} "
+            f"WRITTEN OFF — {counterparty}: {money_str(written_off_amount, currency=ccy)} "
             f"{ccy} written off (settled: {set_str})."
         )
     if status == "DENIED":
@@ -122,9 +122,9 @@ def format_obligation_status_text(
     if status == "PARTIALLY RESOLVED":
         extras: List[str] = []
         if forfeited_amount > ZERO:
-            extras.append(f"forfeited: {quantize_money(forfeited_amount):.2f} {ccy}")
+            extras.append(f"forfeited: {money_str(forfeited_amount, currency=ccy)} {ccy}")
         if written_off_amount > ZERO:
-            extras.append(f"written off: {quantize_money(written_off_amount):.2f} {ccy}")
+            extras.append(f"written off: {money_str(written_off_amount, currency=ccy)} {ccy}")
         extra_str = f" ({', '.join(extras)})" if extras else ""
         return _with_due(
             f"PARTIALLY RESOLVED — {counterparty}: {set_str} settled of {amt_str}{extra_str}; "
@@ -274,7 +274,7 @@ class TransactionItem:
     service_date: Optional[str] = None  # Observed trip/service date (e.g. batched offline transit taps)
     component_type: Optional[str] = None  # gross | deduction | non_cash_redemption | financed_principal | principal | interest | fee | escrow | reimbursement | earned_revenue | deposit_applied | cash_discrepancy
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, *, currency: Optional[str] = None) -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "item_id": self.item_id,
             "description": self.description,
@@ -287,16 +287,24 @@ class TransactionItem:
             "comparison_tier": self.comparison_tier,
             "category": self.category,
             "subcategory": self.subcategory,
-            "pre_tax_price": money_str(self.pre_tax_price) if self.pre_tax_price is not None else None,
-            "tax_amount": money_str(self.tax_amount) if self.tax_amount is not None else None,
+            "pre_tax_price": money_str(self.pre_tax_price, currency=currency) if self.pre_tax_price is not None else None,
+            "tax_amount": money_str(self.tax_amount, currency=currency) if self.tax_amount is not None else None,
             "tax_rate_percent": money_str(self.tax_rate_percent) if self.tax_rate_percent is not None else None,
             "tax_mode": self.tax_mode,
-            "discount_amount": money_str(self.discount_amount),
-            "service_charge_amount": money_str(self.service_charge_amount),
-            "final_price": money_str(self.final_price),
+            "discount_amount": money_str(self.discount_amount, currency=currency),
+            "service_charge_amount": money_str(self.service_charge_amount, currency=currency),
+            "final_price": money_str(self.final_price, currency=currency),
             "original_currency": self.original_currency,
-            "original_amount": money_str(self.original_amount) if self.original_amount is not None else None,
-            "running_balance": money_str(self.running_balance) if self.running_balance is not None else None,
+            "original_amount": (
+                money_str(self.original_amount, currency=self.original_currency)
+                if self.original_amount is not None
+                else None
+            ),
+            "running_balance": (
+                money_str(self.running_balance, currency=currency)
+                if self.running_balance is not None
+                else None
+            ),
             "note": self.note,
         }
         if self.service_date:
@@ -306,9 +314,10 @@ class TransactionItem:
         return out
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "TransactionItem":
+    def from_dict(cls, data: Dict[str, Any], *, currency: Optional[str] = None) -> "TransactionItem":
         raw_tax = data.get("tax_amount")
         tax_mode = str(data.get("tax_mode") or ("unknown" if raw_tax in (None, "") else "exclusive"))
+        orig_ccy = data.get("original_currency")
         return cls(
             item_id=str(data.get("item_id") or ""),
             description=str(data["description"]),
@@ -326,12 +335,12 @@ class TransactionItem:
             category=str(data["category"]),
             subcategory=str(data["subcategory"]),
             pre_tax_price=(
-                quantize_money(data["pre_tax_price"])
+                quantize_money(data["pre_tax_price"], currency=currency)
                 if data.get("pre_tax_price") not in (None, "")
                 else None
             ),
             tax_amount=(
-                quantize_money(raw_tax)
+                quantize_money(raw_tax, currency=currency)
                 if raw_tax not in (None, "")
                 else None
             ),
@@ -341,17 +350,17 @@ class TransactionItem:
                 else None
             ),
             tax_mode=tax_mode,
-            discount_amount=quantize_money(data.get("discount_amount") or ZERO),
-            service_charge_amount=quantize_money(data.get("service_charge_amount") or ZERO),
-            final_price=quantize_money(data["final_price"]),
-            original_currency=data.get("original_currency"),
+            discount_amount=quantize_money(data.get("discount_amount") or ZERO, currency=currency),
+            service_charge_amount=quantize_money(data.get("service_charge_amount") or ZERO, currency=currency),
+            final_price=quantize_money(data["final_price"], currency=currency),
+            original_currency=orig_ccy,
             original_amount=(
-                quantize_money(data["original_amount"])
+                quantize_money(data["original_amount"], currency=orig_ccy)
                 if data.get("original_amount") not in (None, "")
                 else None
             ),
             running_balance=(
-                quantize_money(data["running_balance"])
+                quantize_money(data["running_balance"], currency=currency)
                 if data.get("running_balance") not in (None, "")
                 else None
             ),
@@ -379,14 +388,19 @@ class SettlementPaymentRecord:
         if ev not in VALID_SETTLEMENT_EVENT_TYPES:
             raise ValueError(f"Unsupported settlement event_type {self.event_type!r}.")
         self.event_type = ev
-        self.amount = quantize_money(self.amount)
+        dec_amt = to_decimal(self.amount)
+        exp = dec_amt.as_tuple().exponent
+        if isinstance(exp, int) and exp == -3:
+            self.amount = quantize_money(dec_amt, places=Decimal("0.001"))
+        else:
+            self.amount = quantize_money(dec_amt)
         if self.amount < ZERO:
             raise ValueError(f"Settlement/adjustment amount cannot be negative, got {self.amount}.")
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self, *, currency: Optional[str] = None) -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "settlement_tx_id": self.settlement_tx_id,
-            "amount": money_str(self.amount),
+            "amount": money_str(self.amount, currency=currency),
             "local_date": self.local_date,
             "local_time": self.local_time,
             "country": self.country,
@@ -399,10 +413,10 @@ class SettlementPaymentRecord:
         return out
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "SettlementPaymentRecord":
+    def from_dict(cls, data: Dict[str, Any], *, currency: Optional[str] = None) -> "SettlementPaymentRecord":
         return cls(
             settlement_tx_id=str(data["settlement_tx_id"]),
-            amount=quantize_money(data["amount"]),
+            amount=quantize_money(data["amount"], currency=currency),
             local_date=str(data["local_date"]),
             local_time=str(data.get("local_time") or ""),
             country=str(data.get("country") or ""),
@@ -471,14 +485,18 @@ class ObligationRecord:
         if not _CURRENCY_CODE_RE.fullmatch(ccy):
             raise ValueError(f"Obligation {self.obligation_id} has invalid ISO currency code {self.currency!r}.")
         self.currency = ccy
-        self.original_amount = quantize_money(self.original_amount)
-        self.forfeited_amount = quantize_money(self.forfeited_amount)
-        self.written_off_amount = quantize_money(self.written_off_amount)
-        self.disputed_amount = quantize_money(self.disputed_amount)
+        self.original_amount = quantize_money(self.original_amount, currency=ccy)
+        self.forfeited_amount = quantize_money(self.forfeited_amount, currency=ccy)
+        self.written_off_amount = quantize_money(self.written_off_amount, currency=ccy)
+        self.disputed_amount = quantize_money(self.disputed_amount, currency=ccy)
         if self.revised_original_amount is not None:
-            self.revised_original_amount = quantize_money(self.revised_original_amount)
+            self.revised_original_amount = quantize_money(self.revised_original_amount, currency=ccy)
         if self.unearned_forecast_interest is not None:
-            self.unearned_forecast_interest = quantize_money(self.unearned_forecast_interest)
+            self.unearned_forecast_interest = quantize_money(self.unearned_forecast_interest, currency=ccy)
+        for s in self.settlements:
+            s.amount = quantize_money(s.amount, currency=ccy)
+        for adj in self.adjustments:
+            adj.amount = quantize_money(adj.amount, currency=ccy)
         if self.original_amount < ZERO:
             raise ValueError(f"Obligation {self.obligation_id} original_amount cannot be negative.")
         if self.forfeited_amount < ZERO or self.written_off_amount < ZERO or self.disputed_amount < ZERO:
@@ -525,19 +543,19 @@ class ObligationRecord:
 
     def _raw_dated_adjustment_sum(self, kind: str) -> Decimal:
         if not self.adjustments:
-            return ZERO
-        total = ZERO
+            return quantize_money(ZERO, currency=self.currency)
+        total = quantize_money(ZERO, currency=self.currency)
         for a in self.adjustments:
             if a.event_type == kind and _is_valid_iso_date(a.local_date):
-                total += quantize_money(a.amount)
-        return quantize_money(total)
+                total += quantize_money(a.amount, currency=self.currency)
+        return quantize_money(total, currency=self.currency)
 
     def _dedup_adjustment_sum(self, kind: str, *, require_valid_date: bool = True) -> Decimal:
         if not self.adjustments:
-            return ZERO
+            return quantize_money(ZERO, currency=self.currency)
         from .numbering import normalize_tx_id
 
-        total = ZERO
+        total = quantize_money(ZERO, currency=self.currency)
         seen: set[str] = set()
         for a in self.adjustments:
             if a.event_type != kind:
@@ -550,8 +568,8 @@ class ObligationRecord:
                 if key in seen:
                     continue
                 seen.add(key)
-            total += quantize_money(a.amount)
-        return quantize_money(total)
+            total += quantize_money(a.amount, currency=self.currency)
+        return quantize_money(total, currency=self.currency)
 
     @property
     def dated_forfeited_amount(self) -> Decimal:
@@ -563,11 +581,27 @@ class ObligationRecord:
 
     @property
     def legacy_undated_forfeited_amount(self) -> Decimal:
-        return max(ZERO, quantize_money(quantize_money(self.forfeited_amount) - self._raw_dated_adjustment_sum("forfeiture")))
+        z = quantize_money(ZERO, currency=self.currency)
+        return max(
+            z,
+            quantize_money(
+                quantize_money(self.forfeited_amount, currency=self.currency)
+                - self._raw_dated_adjustment_sum("forfeiture"),
+                currency=self.currency,
+            ),
+        )
 
     @property
     def legacy_undated_written_off_amount(self) -> Decimal:
-        return max(ZERO, quantize_money(quantize_money(self.written_off_amount) - self._raw_dated_adjustment_sum("write_off")))
+        z = quantize_money(ZERO, currency=self.currency)
+        return max(
+            z,
+            quantize_money(
+                quantize_money(self.written_off_amount, currency=self.currency)
+                - self._raw_dated_adjustment_sum("write_off"),
+                currency=self.currency,
+            ),
+        )
 
     @property
     def reversed_amount(self) -> Decimal:
@@ -579,43 +613,50 @@ class ObligationRecord:
 
     @property
     def non_cash_settled_amount(self) -> Decimal:
-        total = ZERO
+        total = quantize_money(ZERO, currency=self.currency)
         for kind in ("novation", "offset", "direct_third_party", "deposit_applied"):
-            total = quantize_money(total + self._dedup_adjustment_sum(kind, require_valid_date=False))
+            total = quantize_money(
+                total + self._dedup_adjustment_sum(kind, require_valid_date=False),
+                currency=self.currency,
+            )
         return total
 
     @property
     def effective_principal(self) -> Decimal:
         base = self.revised_original_amount if self.revised_original_amount is not None else self.original_amount
-        return quantize_money(base + self.capitalized_interest_amount)
+        return quantize_money(base + self.capitalized_interest_amount, currency=self.currency)
 
     @property
     def settled_amount(self) -> Decimal:
-        total = ZERO
+        z = quantize_money(ZERO, currency=self.currency)
+        total = z
         for s in self.settlements:
-            total += quantize_money(s.amount)
-        net = quantize_money(total - self.reversed_amount)
-        return max(ZERO, net)
+            total += quantize_money(s.amount, currency=self.currency)
+        net = quantize_money(total - self.reversed_amount, currency=self.currency)
+        return max(z, net)
 
     @property
     def overpayment_due_back(self) -> Decimal:
+        z = quantize_money(ZERO, currency=self.currency)
         if self.status in ("TREAT", "NO REPAYMENT REQUIRED"):
-            return ZERO
-        paid = quantize_money(self.settled_amount + self.non_cash_settled_amount)
-        return max(ZERO, quantize_money(paid - self.effective_principal))
+            return z
+        paid = quantize_money(self.settled_amount + self.non_cash_settled_amount, currency=self.currency)
+        return max(z, quantize_money(paid - self.effective_principal, currency=self.currency))
 
     @property
     def remaining_amount(self) -> Decimal:
+        z = quantize_money(ZERO, currency=self.currency)
         if self.status in ("TREAT", "NO REPAYMENT REQUIRED"):
-            return ZERO
+            return z
         rem = quantize_money(
             self.effective_principal
             - self.settled_amount
             - self.non_cash_settled_amount
             - self.forfeited_amount
-            - self.written_off_amount
+            - self.written_off_amount,
+            currency=self.currency,
         )
-        return max(ZERO, rem)
+        return max(z, rem)
 
     def refresh_status(self) -> None:
         if self.obligation_type == "treat":
@@ -669,27 +710,28 @@ class ObligationRecord:
         )
 
     def to_dict(self) -> Dict[str, Any]:
+        ccy = self.currency
         out: Dict[str, Any] = {
             "obligation_id": self.obligation_id,
             "obligation_type": self.obligation_type,
             "counterparty": self.counterparty,
-            "currency": self.currency,
-            "original_amount": money_str(self.original_amount),
-            "settled_amount": money_str(self.settled_amount),
-            "forfeited_amount": money_str(self.forfeited_amount),
-            "written_off_amount": money_str(self.written_off_amount),
-            "remaining_amount": money_str(self.remaining_amount),
+            "currency": ccy,
+            "original_amount": money_str(self.original_amount, currency=ccy),
+            "settled_amount": money_str(self.settled_amount, currency=ccy),
+            "forfeited_amount": money_str(self.forfeited_amount, currency=ccy),
+            "written_off_amount": money_str(self.written_off_amount, currency=ccy),
+            "remaining_amount": money_str(self.remaining_amount, currency=ccy),
             "status": self.status,
             "due_date": self.due_date,
             "summary_text": self.render_status_text(),
-            "settlements": [s.to_dict() for s in self.settlements],
+            "settlements": [s.to_dict(currency=ccy) for s in self.settlements],
         }
         if self.adjustments:
-            out["adjustments"] = [a.to_dict() for a in self.adjustments]
+            out["adjustments"] = [a.to_dict(currency=ccy) for a in self.adjustments]
         if self.due_date_history:
             out["due_date_history"] = [d.to_dict() for d in self.due_date_history]
         if self.disputed_amount > ZERO:
-            out["disputed_amount"] = money_str(self.disputed_amount)
+            out["disputed_amount"] = money_str(self.disputed_amount, currency=ccy)
         if self.disputed_item_ids:
             out["disputed_item_ids"] = list(self.disputed_item_ids)
         if self.rate_history:
@@ -697,11 +739,11 @@ class ObligationRecord:
         if self.schedule_amendments:
             out["schedule_amendments"] = list(self.schedule_amendments)
         if self.unearned_forecast_interest is not None:
-            out["unearned_forecast_interest"] = money_str(self.unearned_forecast_interest)
+            out["unearned_forecast_interest"] = money_str(self.unearned_forecast_interest, currency=ccy)
         if self.revised_original_amount is not None:
-            out["revised_original_amount"] = money_str(self.revised_original_amount)
+            out["revised_original_amount"] = money_str(self.revised_original_amount, currency=ccy)
         if self.overpayment_due_back > ZERO:
-            out["overpayment_due_back"] = money_str(self.overpayment_due_back)
+            out["overpayment_due_back"] = money_str(self.overpayment_due_back, currency=ccy)
         if self.policy_terms:
             out["policy_terms"] = self.policy_terms
         if self.rejected_claim_personal_cost:
@@ -710,37 +752,38 @@ class ObligationRecord:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ObligationRecord":
+        ccy = str(data["currency"])
         obj = cls(
             obligation_id=str(data["obligation_id"]),
             obligation_type=str(data["obligation_type"]),
             counterparty=str(data["counterparty"]),
-            currency=str(data["currency"]),
-            original_amount=quantize_money(data["original_amount"]),
+            currency=ccy,
+            original_amount=quantize_money(data["original_amount"], currency=ccy),
             status=str(data.get("status") or "UNRESOLVED"),
             summary_text=str(data.get("summary_text") or ""),
             settlements=[
-                SettlementPaymentRecord.from_dict(s) for s in (data.get("settlements") or [])
+                SettlementPaymentRecord.from_dict(s, currency=ccy) for s in (data.get("settlements") or [])
             ],
-            forfeited_amount=quantize_money(data.get("forfeited_amount") or ZERO),
-            written_off_amount=quantize_money(data.get("written_off_amount") or ZERO),
+            forfeited_amount=quantize_money(data.get("forfeited_amount") or ZERO, currency=ccy),
+            written_off_amount=quantize_money(data.get("written_off_amount") or ZERO, currency=ccy),
             due_date=data.get("due_date") or None,
             adjustments=[
-                SettlementPaymentRecord.from_dict(a) for a in (data.get("adjustments") or [])
+                SettlementPaymentRecord.from_dict(a, currency=ccy) for a in (data.get("adjustments") or [])
             ],
             due_date_history=[
                 DueDateAmendmentRecord.from_dict(d) for d in (data.get("due_date_history") or [])
             ],
-            disputed_amount=quantize_money(data.get("disputed_amount") or ZERO),
+            disputed_amount=quantize_money(data.get("disputed_amount") or ZERO, currency=ccy),
             disputed_item_ids=list(data.get("disputed_item_ids") or []),
             rate_history=list(data.get("rate_history") or []),
             schedule_amendments=list(data.get("schedule_amendments") or []),
             unearned_forecast_interest=(
-                quantize_money(data["unearned_forecast_interest"])
+                quantize_money(data["unearned_forecast_interest"], currency=ccy)
                 if data.get("unearned_forecast_interest") not in (None, "")
                 else None
             ),
             revised_original_amount=(
-                quantize_money(data["revised_original_amount"])
+                quantize_money(data["revised_original_amount"], currency=ccy)
                 if data.get("revised_original_amount") not in (None, "")
                 else None
             ),

@@ -49,7 +49,7 @@ from .models import (
     TransactionRecord,
     ValidationReport,
 )
-from .money import ZERO, currency_number_format, decimal_to_excel_number, quantize_money, to_decimal
+from .money import ZERO, currency_number_format, decimal_to_excel_number, money_str, quantize_money, to_decimal
 from .numbering import assign_item_ids, normalize_tx_id, parse_canonical_tx_number
 from .paths import atomic_replace_file
 
@@ -462,7 +462,7 @@ def _setup_sheet_layout(
         if opening_balance_formula:
             bal_cell.value = opening_balance_formula
         elif opening_balance is not None:
-            bal_cell.value = decimal_to_excel_number(opening_balance)
+            bal_cell.value = decimal_to_excel_number(opening_balance, currency=currency)
         else:
             bal_cell.value = None
         bal_cell.number_format = currency_number_format(currency)
@@ -652,7 +652,7 @@ def ensure_cycle_worksheet(
     if existing_sn is not None:
         ws = wb[existing_sn]
         if not is_master and opening_balance is not None and ws["H4"].value is None:
-            ws["H4"].value = decimal_to_excel_number(opening_balance)
+            ws["H4"].value = decimal_to_excel_number(opening_balance, currency=currency)
             ws["H4"].number_format = currency_number_format(currency)
         return ws
 
@@ -704,6 +704,7 @@ def get_latest_account_balance(
     cycle_title: Optional[str] = None,
     *,
     _pre_scanned_workbooks: Optional[Dict[str, Any]] = None,
+    currency: Optional[str] = None,
 ) -> Tuple[Optional[Decimal], Optional[str], Optional[int]]:
     if not workbook_path.exists():
         return None, None, None
@@ -725,7 +726,7 @@ def get_latest_account_balance(
                 target_sheet = sheets[-1]
             if target_sheet is not None and target_sheet in by_sheet:
                 bal, row = by_sheet[target_sheet]
-                return bal, target_sheet, row
+                return (quantize_money(bal, currency=currency) if (bal is not None and currency) else bal), target_sheet, row
     wb = load_fast_canonical_workbook(workbook_path, data_only=False)
     try:
         evaluator = WorkbookFormulaEvaluator(wb)
@@ -737,14 +738,16 @@ def get_latest_account_balance(
             target_sheet = wb.sheetnames[-1]
 
         ws = wb[target_sheet]
+        sheet_ccy = currency or _extract_currency_from_num_format(ws["H4"].number_format)
         blocks = find_transaction_blocks(ws)
         if blocks:
             last_row = blocks[-1]["bal_after_row"]
+            blk_ccy = currency or _extract_currency_from_num_format(ws.cell(blocks[-1]["start_row"], 7).number_format) or sheet_ccy
             val = evaluator.get_cell_value(target_sheet, f"H{last_row}")
-            return (quantize_money(val) if val is not None else None), target_sheet, last_row
+            return (quantize_money(val, currency=blk_ccy) if val is not None else None), target_sheet, last_row
 
         h4 = evaluator.get_cell_value(target_sheet, "H4")
-        return (quantize_money(h4) if h4 is not None else None), target_sheet, 4
+        return (quantize_money(h4, currency=sheet_ccy) if h4 is not None else None), target_sheet, 4
     finally:
         wb.close()
 
@@ -765,10 +768,13 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
 
     assign_item_ids(tx.transaction_id, tx.items)
 
-    calc_final_sum = ZERO
-    calc_pretax_sum = ZERO
-    calc_tax_sum = ZERO
-    calc_orig_fx_sum = ZERO
+    ccy = tx.currency
+    p_ccy = tx.purchase_currency or ccy
+    z_ccy = quantize_money(ZERO, currency=ccy)
+    calc_final_sum = z_ccy
+    calc_pretax_sum = z_ccy
+    calc_tax_sum = z_ccy
+    calc_orig_fx_sum = quantize_money(ZERO, currency=p_ccy)
     has_any_pretax = False
     has_any_tax = False
     has_all_orig_fx = True
@@ -778,28 +784,35 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
         and tx.purchase_currency.strip().upper() != tx.currency.strip().upper()
     )
 
-    running = quantize_money(tx.balance_before)
+    running = quantize_money(tx.balance_before, currency=ccy)
 
     for item in tx.items:
-        final_p = quantize_money(item.final_price)
+        raw_final = to_decimal(item.final_price)
+        final_p = quantize_money(raw_final, currency=ccy)
+        if raw_final != final_p:
+            report.add_error(
+                f"Item {item.item_id} ({item.description}) final_price {raw_final} exceeds "
+                f"ISO-4217 minor-unit precision for {ccy} (expected multiple of {final_p - final_p + quantize_money(Decimal('0'), currency=ccy)})."
+            )
         if final_p < ZERO:
             report.add_error(f"Item {item.item_id} ({item.description}) has negative final price: {final_p}")
 
         if item.original_amount is not None:
-            calc_orig_fx_sum += quantize_money(item.original_amount)
+            calc_orig_fx_sum += quantize_money(item.original_amount, currency=item.original_currency or p_ccy)
         else:
             has_all_orig_fx = False
 
         if item.pre_tax_price is not None:
             has_any_pretax = True
-            pre_p = quantize_money(item.pre_tax_price)
+            pre_p = quantize_money(item.pre_tax_price, currency=ccy)
             calc_pretax_sum += pre_p
             if item.tax_amount is not None:
                 has_any_tax = True
-                tax_p = quantize_money(item.tax_amount)
+                tax_p = quantize_money(item.tax_amount, currency=ccy)
                 calc_tax_sum += tax_p
                 expected_final = quantize_money(
-                    pre_p + tax_p - quantize_money(item.discount_amount) + quantize_money(item.service_charge_amount)
+                    pre_p + tax_p - quantize_money(item.discount_amount, currency=ccy) + quantize_money(item.service_charge_amount, currency=ccy),
+                    currency=ccy,
                 )
                 if expected_final != final_p:
                     report.add_error(
@@ -809,7 +822,8 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
                     )
             else:
                 expected_final = quantize_money(
-                    pre_p - quantize_money(item.discount_amount) + quantize_money(item.service_charge_amount)
+                    pre_p - quantize_money(item.discount_amount, currency=ccy) + quantize_money(item.service_charge_amount, currency=ccy),
+                    currency=ccy,
                 )
                 if expected_final != final_p:
                     report.add_error(
@@ -820,24 +834,28 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
         if comp_sign == 1:
             calc_final_sum += final_p
             if tx.flow_direction == "outgoing":
-                running = quantize_money(running - final_p)
+                running = quantize_money(running - final_p, currency=ccy)
             elif tx.flow_direction == "incoming":
-                running = quantize_money(running + final_p)
+                running = quantize_money(running + final_p, currency=ccy)
         elif comp_sign == -1:
             calc_final_sum -= final_p
             if tx.flow_direction == "outgoing":
-                running = quantize_money(running + final_p)
+                running = quantize_money(running + final_p, currency=ccy)
             elif tx.flow_direction == "incoming":
-                running = quantize_money(running - final_p)
+                running = quantize_money(running - final_p, currency=ccy)
         item.running_balance = running
 
-    calc_final_sum = quantize_money(calc_final_sum)
-    calc_pretax_sum = quantize_money(calc_pretax_sum)
-    calc_tax_sum = quantize_money(calc_tax_sum)
-    calc_orig_fx_sum = quantize_money(calc_orig_fx_sum)
+    calc_final_sum = quantize_money(calc_final_sum, currency=ccy)
+    calc_pretax_sum = quantize_money(calc_pretax_sum, currency=ccy)
+    calc_tax_sum = quantize_money(calc_tax_sum, currency=ccy)
+    calc_orig_fx_sum = quantize_money(calc_orig_fx_sum, currency=p_ccy)
 
-    verified_total = quantize_money(tx.verified_total)
-    expected_total = quantize_money(calc_final_sum + quantize_money(tx.receipt_rounding_adjustment))
+    verified_total = quantize_money(tx.verified_total, currency=ccy)
+    if to_decimal(tx.verified_total) != verified_total:
+        report.add_error(
+            f"Verified total ({tx.verified_total}) exceeds ISO-4217 minor-unit precision for {ccy}."
+        )
+    expected_total = quantize_money(calc_final_sum + quantize_money(tx.receipt_rounding_adjustment, currency=ccy), currency=ccy)
 
     # 1. Calculated final total vs actual account-currency verified movement
     if expected_total != verified_total:
@@ -847,7 +865,7 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
 
     # 2. Independent receipt subtotal comparison (same currency)
     if tx.receipt_subtotal is not None and has_any_pretax and not is_fx:
-        expected_sub = quantize_money(tx.receipt_subtotal)
+        expected_sub = quantize_money(tx.receipt_subtotal, currency=ccy)
         if calc_pretax_sum != expected_sub:
             report.add_error(
                 f"Calculated item subtotal ({calc_pretax_sum}) != independent receipt subtotal ({expected_sub})."
@@ -855,7 +873,7 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
 
     # 3. Independent receipt tax comparison (same currency)
     if tx.receipt_tax_total is not None and not is_fx:
-        expected_tax = quantize_money(tx.receipt_tax_total)
+        expected_tax = quantize_money(tx.receipt_tax_total, currency=ccy)
         if not has_any_tax and expected_tax != ZERO:
             report.add_error(
                 f"Receipt states tax ({expected_tax}), but no item tax amounts are recorded (all unknown)."
@@ -867,7 +885,7 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
 
     # 4. Independent receipt final total comparison
     if tx.receipt_final_total is not None:
-        exp_rec_final = quantize_money(tx.receipt_final_total)
+        exp_rec_final = quantize_money(tx.receipt_final_total, currency=p_ccy)
         if is_fx:
             # Foreign-currency purchase: check merchant-currency items sum to receipt_final_total
             # WITHOUT incorrectly requiring merchant currency == account currency!
@@ -876,13 +894,13 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
                     f"Foreign-currency item sum ({calc_orig_fx_sum} {tx.purchase_currency}) != "
                     f"independent receipt final total ({exp_rec_final} {tx.purchase_currency})."
                 )
-            if tx.purchase_amount is not None and quantize_money(tx.purchase_amount) != exp_rec_final:
+            if tx.purchase_amount is not None and quantize_money(tx.purchase_amount, currency=p_ccy) != exp_rec_final:
                 report.add_error(
                     f"Foreign purchase_amount ({tx.purchase_amount}) != receipt_final_total ({exp_rec_final})."
                 )
         else:
-            tip_add = quantize_money(tx.tip_amount) if tx.tip_amount is not None and tx.tip_amount > ZERO else ZERO
-            exp_rec_with_tip = quantize_money(exp_rec_final + tip_add)
+            tip_add = quantize_money(tx.tip_amount, currency=ccy) if tx.tip_amount is not None and tx.tip_amount > ZERO else z_ccy
+            exp_rec_with_tip = quantize_money(exp_rec_final + tip_add, currency=ccy)
             if expected_total != exp_rec_with_tip:
                 report.add_error(
                     f"Calculated final total ({expected_total} {tx.currency}) != "
@@ -893,34 +911,34 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
 
     # 5. Independent bank deduction comparison
     if tx.flow_direction != "non_monetary" and tx.bank_deduction is not None:
-        bank_dec = quantize_money(tx.bank_deduction)
+        bank_dec = quantize_money(tx.bank_deduction, currency=ccy)
         if bank_dec != verified_total:
             report.add_error(
                 f"Independent bank deduction ({bank_dec} {tx.currency}) != "
                 f"verified account movement ({verified_total} {tx.currency})."
             )
         if not is_fx and tx.receipt_final_total is not None:
-            tip_add = quantize_money(tx.tip_amount) if tx.tip_amount is not None and tx.tip_amount > ZERO else ZERO
-            exp_bank_from_rec = quantize_money(quantize_money(tx.receipt_final_total) + tip_add)
+            tip_add = quantize_money(tx.tip_amount, currency=ccy) if tx.tip_amount is not None and tx.tip_amount > ZERO else z_ccy
+            exp_bank_from_rec = quantize_money(quantize_money(tx.receipt_final_total, currency=ccy) + tip_add, currency=ccy)
             if bank_dec != exp_bank_from_rec:
                 report.add_error(
                     f"Independent bank deduction ({bank_dec} {tx.currency}) != "
-                    f"independent receipt final total ({quantize_money(tx.receipt_final_total)} {tx.currency})"
+                    f"independent receipt final total ({quantize_money(tx.receipt_final_total, currency=ccy)} {tx.currency})"
                     + (f" + confirmed tip ({tip_add} {tx.currency})" if tip_add > ZERO else "")
                     + "."
                 )
 
     # 5b. Multi-purchase combined refund allocations reconciliation (Scenario 030)
     if tx.refund_allocations:
-        alloc_sum = ZERO
+        alloc_sum = z_ccy
         for a_idx, alloc in enumerate(tx.refund_allocations, start=1):
             a_tid = str((alloc or {}).get("tx_id") or "").strip()
-            a_amt = quantize_money((alloc or {}).get("amount") or ZERO)
+            a_amt = quantize_money((alloc or {}).get("amount") or ZERO, currency=ccy)
             if not a_tid:
                 report.add_error(f"Refund allocation #{a_idx} is missing target tx_id.")
             if a_amt <= ZERO:
                 report.add_error(f"Refund allocation #{a_idx} ({a_tid}) amount must be positive, got {a_amt}.")
-            alloc_sum = quantize_money(alloc_sum + a_amt)
+            alloc_sum = quantize_money(alloc_sum + a_amt, currency=ccy)
         if alloc_sum != verified_total:
             report.add_error(
                 f"Sum of refund_allocations ({alloc_sum} {tx.currency}) != "
@@ -929,13 +947,13 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
 
     # 6. Running balance vs Balance After Transaction
     if tx.flow_direction == "outgoing":
-        expected_after = quantize_money(tx.balance_before - verified_total)
+        expected_after = quantize_money(tx.balance_before - verified_total, currency=ccy)
     elif tx.flow_direction == "incoming":
-        expected_after = quantize_money(tx.balance_before + verified_total)
+        expected_after = quantize_money(tx.balance_before + verified_total, currency=ccy)
     else:
-        expected_after = quantize_money(tx.balance_before)
+        expected_after = quantize_money(tx.balance_before, currency=ccy)
 
-    if quantize_money(tx.balance_after) != expected_after:
+    if quantize_money(tx.balance_after, currency=ccy) != expected_after:
         report.add_error(
             f"Balance After ({tx.balance_after}) != expected Balance After ({expected_after})."
         )
@@ -949,13 +967,13 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
         "calculated_subtotal": str(calc_pretax_sum) if has_any_pretax else None,
         "calculated_tax": str(calc_tax_sum) if has_any_tax else None,
         "calculated_final_total": str(expected_total),
-        "receipt_subtotal": str(quantize_money(tx.receipt_subtotal)) if tx.receipt_subtotal is not None else None,
-        "receipt_tax_total": str(quantize_money(tx.receipt_tax_total)) if tx.receipt_tax_total is not None else None,
-        "receipt_final_total": str(quantize_money(tx.receipt_final_total)) if tx.receipt_final_total is not None else None,
-        "bank_deduction": str(quantize_money(tx.bank_deduction)) if tx.bank_deduction is not None else None,
+        "receipt_subtotal": str(quantize_money(tx.receipt_subtotal, currency=p_ccy)) if tx.receipt_subtotal is not None else None,
+        "receipt_tax_total": str(quantize_money(tx.receipt_tax_total, currency=p_ccy)) if tx.receipt_tax_total is not None else None,
+        "receipt_final_total": str(quantize_money(tx.receipt_final_total, currency=p_ccy)) if tx.receipt_final_total is not None else None,
+        "bank_deduction": str(quantize_money(tx.bank_deduction, currency=ccy)) if tx.bank_deduction is not None else None,
         "actual_account_deduction": str(verified_total),
         "is_foreign_currency": is_fx,
-        "balance_before": str(quantize_money(tx.balance_before)),
+        "balance_before": str(quantize_money(tx.balance_before, currency=ccy)),
         "balance_after": str(expected_after),
         "final_item_running_balance": str(running),
     }
@@ -1035,7 +1053,7 @@ def _write_tx_heading_rows(
     t_cell.font = styles["title_font"]
     t_cell.alignment = _AL_LEFT
 
-    amt_cell = ws.cell(r_title, 7, decimal_to_excel_number(tx.verified_total))
+    amt_cell = ws.cell(r_title, 7, decimal_to_excel_number(tx.verified_total, currency=tx.currency))
     amt_cell.number_format = curr_fmt
     amt_cell.font = styles["title_font"]
     amt_cell.alignment = _AL_RIGHT
@@ -1047,7 +1065,7 @@ def _write_tx_heading_rows(
     if tx.purchase_currency and tx.purchase_currency.upper() != tx.currency.upper() and tx.purchase_amount is not None:
         rate_txt = f" @ {tx.exchange_rate}" if tx.exchange_rate else ""
         meta_parts.append(
-            f"FX: {quantize_money(tx.purchase_amount):.2f} {tx.purchase_currency.upper()}{rate_txt}"
+            f"FX: {money_str(tx.purchase_amount, currency=tx.purchase_currency)} {tx.purchase_currency.upper()}{rate_txt}"
         )
     if tx.table_theme == "transfer" and tx.counterparty_account_display:
         arrow = "→" if tx.flow_direction == "outgoing" else "←"
@@ -1076,7 +1094,7 @@ def _write_tx_heading_rows(
         b_cell.value = balance_before_formula_override
     elif is_master:
         bal_val = prev_balance_override if prev_balance_override is not None else tx.balance_before
-        b_cell.value = decimal_to_excel_number(bal_val)
+        b_cell.value = decimal_to_excel_number(bal_val, currency=tx.currency)
     else:
         b_cell.value = prev_bal_ref
     b_cell.number_format = curr_fmt
@@ -1187,22 +1205,22 @@ def _write_tx_item_rows(
 
         p_final, p_pre, p_tax = ws.cell(r1, 7), ws.cell(r2, 7), ws.cell(r3, 7)
         if item.pre_tax_price is not None:
-            p_pre.value = decimal_to_excel_number(item.pre_tax_price)
+            p_pre.value = decimal_to_excel_number(item.pre_tax_price, currency=tx.currency)
             p_pre.number_format = curr_fmt
             if item.tax_amount is not None:
-                p_tax.value = decimal_to_excel_number(item.tax_amount)
+                p_tax.value = decimal_to_excel_number(item.tax_amount, currency=tx.currency)
                 p_tax.number_format = curr_fmt
                 expr = f"=G{r2}+G{r3}"
             else:
                 p_tax.value = None
                 expr = f"=G{r2}"
             if item.discount_amount > ZERO:
-                expr += f"-{quantize_money(item.discount_amount):.2f}"
+                expr += f"-{money_str(item.discount_amount, currency=tx.currency)}"
             if item.service_charge_amount > ZERO:
-                expr += f"+{quantize_money(item.service_charge_amount):.2f}"
+                expr += f"+{money_str(item.service_charge_amount, currency=tx.currency)}"
             p_final.value = expr
         else:
-            p_final.value = decimal_to_excel_number(item.final_price)
+            p_final.value = decimal_to_excel_number(item.final_price, currency=tx.currency)
 
         p_final.number_format, p_final.font, p_final.alignment = curr_fmt, _F_10_DARK, _AL_RIGHT
         p_pre.font, p_pre.alignment = _F_9_MUTED, _AL_RIGHT
@@ -1324,8 +1342,10 @@ def _write_tx_total_rows(
     c_sum = set_text_cell(ws, tr1, 6, tx.summary_description)
     c_sum.font, c_sum.alignment = t_bold10, _AL_LEFT_WRAP
     if tx.receipt_rounding_adjustment != ZERO:
+        rnd_q = quantize_money(tx.receipt_rounding_adjustment, currency=tx.currency)
+        sign_r = "+" if rnd_q > ZERO else ""
         ws.cell(
-            tr2, 6, f"Receipt rounding adjustment: {quantize_money(tx.receipt_rounding_adjustment):+.2f} {tx.currency}"
+            tr2, 6, f"Receipt rounding adjustment: {sign_r}{money_str(rnd_q, currency=tx.currency)} {tx.currency}"
         ).font = _F_8_ITALIC_MUTED
 
     pos_refs = [f"G{r}" for r, it in zip(item_first_rows, tx.items) if _item_cash_contribution_sign(it.component_type) == 1]
@@ -1341,7 +1361,7 @@ def _write_tx_total_rows(
         tot_final_formula = f"={pos_part}{ded_part}"
     if tx.receipt_rounding_adjustment != ZERO:
         sign = "+" if tx.receipt_rounding_adjustment > ZERO else ""
-        tot_final_formula += f"{sign}{quantize_money(tx.receipt_rounding_adjustment):.2f}"
+        tot_final_formula += f"{sign}{money_str(tx.receipt_rounding_adjustment, currency=tx.currency)}"
 
     tf = ws.cell(tr1, 7, tot_final_formula)
     tf.number_format, tf.font, tf.alignment = curr_fmt, t_bold10, _AL_RIGHT
@@ -1395,32 +1415,34 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
         f_meta_parts.append(f"receipt_no={tx.receipt_number}")
     if tx.bank_reference:
         f_meta_parts.append(f"bank_ref={tx.bank_reference}")
+    p_ccy = tx.purchase_currency or tx.currency
     if tx.purchase_currency and tx.purchase_amount is not None:
         rate_s = f"@{tx.exchange_rate}" if tx.exchange_rate else ""
-        f_meta_parts.append(f"fx={quantize_money(tx.purchase_amount):.2f} {tx.purchase_currency}{rate_s}")
+        f_meta_parts.append(f"fx={money_str(tx.purchase_amount, currency=tx.purchase_currency)} {tx.purchase_currency}{rate_s}")
     set_text_cell(ws, mr, 6, " | ".join(f_meta_parts))
 
     if tx.receipt_final_total is not None:
-        rg = ws.cell(mr, 7, decimal_to_excel_number(tx.receipt_final_total))
-        rg.number_format = currency_number_format(tx.purchase_currency or tx.currency)
+        rg = ws.cell(mr, 7, decimal_to_excel_number(tx.receipt_final_total, currency=p_ccy))
+        rg.number_format = currency_number_format(p_ccy)
         rg.alignment = _AL_RIGHT
     if tx.bank_deduction is not None:
-        rh = ws.cell(mr, 8, decimal_to_excel_number(tx.bank_deduction))
+        rh = ws.cell(mr, 8, decimal_to_excel_number(tx.bank_deduction, currency=tx.currency))
         rh.number_format = curr_fmt
         rh.alignment = _AL_RIGHT
 
     i_parts: List[str] = []
     if tx.receipt_subtotal is not None:
-        i_parts.append(f"sub={quantize_money(tx.receipt_subtotal):.2f}")
+        i_parts.append(f"sub={money_str(tx.receipt_subtotal, currency=p_ccy)}")
     if tx.receipt_tax_total is not None:
-        i_parts.append(f"tax={quantize_money(tx.receipt_tax_total):.2f}")
+        i_parts.append(f"tax={money_str(tx.receipt_tax_total, currency=p_ccy)}")
     if tx.receipt_rounding_adjustment != ZERO:
-        i_parts.append(f"rnd={quantize_money(tx.receipt_rounding_adjustment):.2f}")
+        i_parts.append(f"rnd={money_str(tx.receipt_rounding_adjustment, currency=tx.currency)}")
     set_text_cell(ws, mr, 9, " | ".join(i_parts))
 
     j_parts: List[str] = []
     if tx.counterparty_account_id or tx.counterparty_amount is not None:
-        cp_amt_s = f"{quantize_money(tx.counterparty_amount):.2f}" if tx.counterparty_amount is not None else ""
+        cp_ccy = tx.counterparty_currency or tx.currency
+        cp_amt_s = money_str(tx.counterparty_amount, currency=cp_ccy) if tx.counterparty_amount is not None else ""
         j_parts.append(f"cp={tx.counterparty_account_id or ''}|{tx.counterparty_account_display or ''}|{cp_amt_s}|{tx.counterparty_currency or ''}")
     if tx.exchange_rate is not None and not (tx.purchase_currency and tx.purchase_amount is not None):
         j_parts.append(f"rate={tx.exchange_rate}")
@@ -1453,7 +1475,7 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
     if tx.posting_date is not None:
         j_parts.append(f"post_dt={tx.posting_date.isoformat()}")
     if tx.tip_amount is not None and tx.tip_amount > ZERO:
-        j_parts.append(f"tip={quantize_money(tx.tip_amount):.2f}")
+        j_parts.append(f"tip={money_str(tx.tip_amount, currency=tx.currency)}")
     if tx.pending_hold_id:
         j_parts.append(f"hold={tx.pending_hold_id}")
     if tx.late_capture_flag:
@@ -1464,12 +1486,12 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
         j_parts.append(f"fee_brk={tx.fee_breakdown_status}")
     if tx.fx_difference_amount is not None:
         fx_c = (tx.fx_difference_currency or tx.currency).upper()
-        j_parts.append(f"fxdiff={quantize_money(tx.fx_difference_amount):.2f} {fx_c}")
+        j_parts.append(f"fxdiff={money_str(tx.fx_difference_amount, currency=fx_c)} {fx_c}")
     if tx.excess_refund_classification:
         j_parts.append(f"exref_cls={tx.excess_refund_classification}")
     if tx.refund_allocations:
         alloc_toks = ",".join(
-            f"{normalize_tx_id(str(a['tx_id']))}:{quantize_money(a['amount']):.2f}"
+            f"{normalize_tx_id(str(a['tx_id']))}:{money_str(a['amount'], currency=tx.currency)}"
             for a in tx.refund_allocations
             if a.get("tx_id") is not None
         )
@@ -1645,14 +1667,15 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     c_st.font, c_st.alignment = ob_bold, _AL_CENTER
 
     ws.merge_cells(start_row=r, start_column=5, end_row=r, end_column=6)
+    ob_ccy = ob.currency
     rev_tag = (
-        f" [Revised: {quantize_money(ob.revised_original_amount):.2f}]"
+        f" [Revised: {money_str(ob.revised_original_amount, currency=ob_ccy)}]"
         if ob.revised_original_amount is not None
         else ""
     )
-    disp_tag = f" [Disputed: {quantize_money(ob.disputed_amount):.2f}]" if ob.disputed_amount > ZERO else ""
+    disp_tag = f" [Disputed: {money_str(ob.disputed_amount, currency=ob_ccy)}]" if ob.disputed_amount > ZERO else ""
     waiv_tag = (
-        f" [WaivedForecast: {quantize_money(ob.unearned_forecast_interest):.2f}]"
+        f" [WaivedForecast: {money_str(ob.unearned_forecast_interest, currency=ob_ccy)}]"
         if ob.unearned_forecast_interest is not None
         else ""
     )
@@ -1661,29 +1684,36 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     c_sum = set_text_cell(ws, r, 5, summary_cell_txt)
     c_sum.font, c_sum.alignment = ob_bold, _AL_LEFT_WRAP
 
-    g_c = ws.cell(r, 7, decimal_to_excel_number(ob.original_amount))
+    g_c = ws.cell(r, 7, decimal_to_excel_number(ob.original_amount, currency=ob_ccy))
     g_c.number_format, g_c.font, g_c.alignment = curr_fmt, ob_bold, _AL_RIGHT
 
     settled_c = ws.cell(r, 9)
     all_events: List[SettlementPaymentRecord] = [*ob.settlements, *ob.adjustments]
     n_sub = len(all_events)
+    z_ob = quantize_money(ZERO, currency=ob_ccy)
     # Subtract forfeiture/write-off sub-rows being written (reversals reduce settlements, denials are 0)
     sub_adj_total = quantize_money(
-        sum((quantize_money(a.amount) for a in ob.adjustments if a.event_type in ("forfeiture", "write_off")), ZERO)
+        sum((quantize_money(a.amount, currency=ob_ccy) for a in ob.adjustments if a.event_type in ("forfeiture", "write_off")), z_ob),
+        currency=ob_ccy,
     )
     extra_non_sub_loss = max(
-        ZERO,
-        quantize_money(quantize_money(ob.forfeited_amount) + quantize_money(ob.written_off_amount) - sub_adj_total),
+        z_ob,
+        quantize_money(
+            quantize_money(ob.forfeited_amount, currency=ob_ccy)
+            + quantize_money(ob.written_off_amount, currency=ob_ccy)
+            - sub_adj_total,
+            currency=ob_ccy,
+        ),
     )
     if n_sub > 0:
         first_sub = r + 1
         last_sub = r + n_sub
         if extra_non_sub_loss > ZERO:
-            settled_c.value = f"=SUM(I{first_sub}:I{last_sub})+{extra_non_sub_loss:.2f}"
+            settled_c.value = f"=SUM(I{first_sub}:I{last_sub})+{money_str(extra_non_sub_loss, currency=ob_ccy)}"
         else:
             settled_c.value = f"=SUM(I{first_sub}:I{last_sub})"
     else:
-        settled_c.value = decimal_to_excel_number(extra_non_sub_loss)
+        settled_c.value = decimal_to_excel_number(extra_non_sub_loss, currency=ob_ccy)
     settled_c.number_format, settled_c.font, settled_c.alignment = curr_fmt, ob_bold, _AL_RIGHT
 
     rem_c = ws.cell(r, 8)
@@ -1719,45 +1749,45 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
         if ev.event_type == "forfeiture":
             b_label = f"↳ {_OB_ADJ_FORF_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Forfeited via Transaction {ev.settlement_tx_id}"
-            cell_num = decimal_to_excel_number(ev.amount)
+            cell_num = decimal_to_excel_number(ev.amount, currency=ob_ccy)
         elif ev.event_type == "write_off":
             b_label = f"↳ {_OB_ADJ_WOFF_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Written off via Transaction {ev.settlement_tx_id}"
-            cell_num = decimal_to_excel_number(ev.amount)
+            cell_num = decimal_to_excel_number(ev.amount, currency=ob_ccy)
         elif ev.event_type == "reversal":
             b_label = f"↳ {_OB_ADJ_REV_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Reversed via Transaction {ev.settlement_tx_id}"
-            cell_num = decimal_to_excel_number(-ev.amount)
+            cell_num = decimal_to_excel_number(-ev.amount, currency=ob_ccy)
         elif ev.event_type == "denial":
             b_label = f"↳ {_OB_ADJ_DENY_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Denied via Transaction {ev.settlement_tx_id}"
-            cell_num = decimal_to_excel_number(ZERO)
+            cell_num = decimal_to_excel_number(ZERO, currency=ob_ccy)
         elif ev.event_type == "capitalized_interest":
             b_label = f"↳ {_OB_ADJ_CAPINT_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Capitalized interest via Transaction {ev.settlement_tx_id}"
-            cell_num = decimal_to_excel_number(-ev.amount)
+            cell_num = decimal_to_excel_number(-ev.amount, currency=ob_ccy)
         elif ev.event_type in ("novation", "offset", "direct_third_party", "deposit_applied"):
             tag = _OB_EVENT_TO_SUBROW_TAG[ev.event_type]
             b_label = f"↳ {tag} Tx {ev.settlement_tx_id}"
             default_desc = f"{ev.event_type.replace('_', ' ').title()} via Transaction {ev.settlement_tx_id}"
-            cell_num = decimal_to_excel_number(ev.amount)
+            cell_num = decimal_to_excel_number(ev.amount, currency=ob_ccy)
         elif ev.event_type == "waiver":
             b_label = f"↳ {_OB_ADJ_WAIVER_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Unearned charge waived via Transaction {ev.settlement_tx_id}"
-            cell_num = decimal_to_excel_number(ZERO)
+            cell_num = decimal_to_excel_number(ZERO, currency=ob_ccy)
         elif ev.event_type == "revision":
             b_label = f"↳ {_OB_ADJ_REVAMT_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Estimated obligation revised via Transaction {ev.settlement_tx_id}"
             rev_delta = (
-                quantize_money(ob.original_amount - ob.revised_original_amount)
+                quantize_money(ob.original_amount - ob.revised_original_amount, currency=ob_ccy)
                 if ob.revised_original_amount is not None
-                else ZERO
+                else z_ob
             )
-            cell_num = decimal_to_excel_number(rev_delta)
+            cell_num = decimal_to_excel_number(rev_delta, currency=ob_ccy)
         else:
             b_label = f"↳ Tx {ev.settlement_tx_id}"
             default_desc = f"Settlement payment via Transaction {ev.settlement_tx_id}"
-            cell_num = decimal_to_excel_number(ev.amount)
+            cell_num = decimal_to_excel_number(ev.amount, currency=ob_ccy)
 
         c_b = set_text_cell(ws, next_r, 2, b_label)
         c_b.font, c_b.alignment = _F_9_SLATE, _AL_CENTER
@@ -2188,7 +2218,12 @@ def _resolve_hyperlink_relative(
 
 
 def _parse_meta_row(
-    ws: Worksheet, evaluator: WorkbookFormulaEvaluator, sheet_name: str, mr: int
+    ws: Worksheet,
+    evaluator: WorkbookFormulaEvaluator,
+    sheet_name: str,
+    mr: int,
+    *,
+    currency: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Parse structured fields from a transaction block's META row."""
     meta: Dict[str, Any] = {
@@ -2260,24 +2295,26 @@ def _parse_meta_row(
                 left_fx = fx_body
             tokens = left_fx.strip().split()
             if len(tokens) >= 2:
-                meta["purchase_amt"] = quantize_money(tokens[0])
                 meta["purchase_ccy"] = tokens[1].upper()
+                meta["purchase_amt"] = quantize_money(tokens[0], currency=meta["purchase_ccy"])
 
+    p_ccy = meta.get("purchase_ccy") or _extract_currency_from_num_format(ws.cell(mr, 7).number_format) or currency
+    tx_ccy = currency or _extract_currency_from_num_format(ws.cell(mr, 8).number_format)
     g_meta = evaluator.get_cell_value(sheet_name, f"G{mr}")
     if g_meta is not None and str(g_meta).strip() != "":
-        meta["receipt_final"] = quantize_money(g_meta)
+        meta["receipt_final"] = quantize_money(g_meta, currency=p_ccy)
     h_meta = evaluator.get_cell_value(sheet_name, f"H{mr}")
     if h_meta is not None and str(h_meta).strip() != "":
-        meta["bank_ded"] = quantize_money(h_meta)
+        meta["bank_ded"] = quantize_money(h_meta, currency=tx_ccy)
 
     for part in str(ws.cell(mr, 9).value or "").split("|"):
         p = part.strip()
         if p.startswith("sub="):
-            meta["receipt_sub"] = quantize_money(p[4:])
+            meta["receipt_sub"] = quantize_money(p[4:], currency=p_ccy)
         elif p.startswith("tax="):
-            meta["receipt_tax"] = quantize_money(p[4:])
+            meta["receipt_tax"] = quantize_money(p[4:], currency=p_ccy)
         elif p.startswith("rnd="):
-            meta["receipt_rnd"] = quantize_money(p[4:])
+            meta["receipt_rnd"] = quantize_money(p[4:], currency=tx_ccy)
 
     for part in str(ws.cell(mr, 10).value or "").split(";"):
         p = part.strip()
@@ -2287,10 +2324,10 @@ def _parse_meta_row(
                 meta["cp_acc_id"] = segs[0]
             if len(segs) >= 2 and segs[1]:
                 meta["cp_acc_disp"] = segs[1]
-            if len(segs) >= 3 and segs[2]:
-                meta["cp_amt"] = quantize_money(segs[2])
             if len(segs) >= 4 and segs[3]:
                 meta["cp_ccy"] = segs[3]
+            if len(segs) >= 3 and segs[2]:
+                meta["cp_amt"] = quantize_money(segs[2], currency=meta.get("cp_ccy") or tx_ccy)
         elif p.startswith("rate="):
             raw_r = p[5:].strip()
             if raw_r and meta["exch_rate"] is None:
@@ -2333,7 +2370,7 @@ def _parse_meta_row(
                     pass
         elif p.startswith("tip="):
             try:
-                meta["tip_amount"] = quantize_money(p[4:].strip())
+                meta["tip_amount"] = quantize_money(p[4:].strip(), currency=tx_ccy)
             except Exception:
                 pass
         elif p.startswith("hold="):
@@ -2351,9 +2388,10 @@ def _parse_meta_row(
             toks = p[7:].strip().split()
             if toks:
                 try:
-                    meta["fx_difference_amount"] = quantize_money(toks[0])
+                    fxc = toks[1].upper() if len(toks) >= 2 else tx_ccy
+                    meta["fx_difference_amount"] = quantize_money(toks[0], currency=fxc)
                     if len(toks) >= 2:
-                        meta["fx_difference_currency"] = toks[1].upper()
+                        meta["fx_difference_currency"] = fxc
                 except Exception:
                     pass
         elif p.startswith("exref_cls="):
@@ -2364,7 +2402,7 @@ def _parse_meta_row(
                 if ":" in seg:
                     rtid, ramt = seg.split(":", 1)
                     try:
-                        allocs.append({"tx_id": normalize_tx_id(rtid.strip()), "amount": str(quantize_money(ramt.strip()))})
+                        allocs.append({"tx_id": normalize_tx_id(rtid.strip()), "amount": str(quantize_money(ramt.strip(), currency=tx_ccy))})
                     except Exception:
                         pass
             if allocs:
@@ -2408,8 +2446,9 @@ def _parse_block_obligations(
         orig_amt_v = evaluator.get_cell_value(sheet_name, f"G{ob_r}")
         rem_amt_v = evaluator.get_cell_value(sheet_name, f"H{ob_r}")
         settled_v = evaluator.get_cell_value(sheet_name, f"I{ob_r}")
-        orig_amt_d = quantize_money(orig_amt_v if orig_amt_v is not None else ZERO)
-        rem_amt_d = quantize_money(rem_amt_v if rem_amt_v is not None else ZERO)
+        z_ob = quantize_money(ZERO, currency=ob_currency)
+        orig_amt_d = quantize_money(orig_amt_v if orig_amt_v is not None else ZERO, currency=ob_currency)
+        rem_amt_d = quantize_money(rem_amt_v if rem_amt_v is not None else ZERO, currency=ob_currency)
 
         settlements_list: List[SettlementPaymentRecord] = []
         adjustments_list: List[SettlementPaymentRecord] = []
@@ -2427,7 +2466,7 @@ def _parse_block_obligations(
             s_country = str(ws.cell(sr, 4).value or "").strip()
             s_note = str(ws.cell(sr, 5).value or "").strip()
             s_amt_v = evaluator.get_cell_value(sheet_name, f"I{sr}")
-            s_amt_d = abs(quantize_money(s_amt_v if s_amt_v is not None else ZERO))
+            s_amt_d = abs(quantize_money(s_amt_v if s_amt_v is not None else ZERO, currency=ob_currency))
             hl_obj = ws.cell(sr, 10).hyperlink
             s_link: Optional[str] = None
             if hl_obj is not None:
@@ -2465,21 +2504,22 @@ def _parse_block_obligations(
                 adjustments_list.append(ev_rec)
             sr += 1
 
-        sum_rep = quantize_money(sum((s.amount for s in settlements_list), ZERO))
-        dated_rev = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "reversal"), ZERO))
-        sum_rep_net = max(ZERO, quantize_money(sum_rep - dated_rev))
-        dated_forf = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "forfeiture"), ZERO))
-        dated_wo = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "write_off"), ZERO))
-        dated_cap = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "capitalized_interest"), ZERO))
+        sum_rep = quantize_money(sum((s.amount for s in settlements_list), z_ob), currency=ob_currency)
+        dated_rev = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "reversal"), z_ob), currency=ob_currency)
+        sum_rep_net = max(z_ob, quantize_money(sum_rep - dated_rev, currency=ob_currency))
+        dated_forf = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "forfeiture"), z_ob), currency=ob_currency)
+        dated_wo = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "write_off"), z_ob), currency=ob_currency)
+        dated_cap = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "capitalized_interest"), z_ob), currency=ob_currency)
         dated_non_cash = quantize_money(
-            sum((a.amount for a in adjustments_list if a.event_type in ("novation", "offset", "direct_third_party", "deposit_applied")), ZERO)
+            sum((a.amount for a in adjustments_list if a.event_type in ("novation", "offset", "direct_third_party", "deposit_applied")), z_ob),
+            currency=ob_currency,
         )
         m_rev_orig = _OB_REVISED_ORIG_RE.search(summary_txt)
-        parsed_revised_orig = quantize_money(m_rev_orig.group(1)) if m_rev_orig else None
-        rev_col_i = quantize_money(orig_amt_d - parsed_revised_orig) if parsed_revised_orig is not None else ZERO
-        sum_all_sub = quantize_money(sum_rep_net + dated_non_cash + dated_forf + dated_wo - dated_cap + rev_col_i)
-        settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_all_sub)
-        extra_loss = max(ZERO, quantize_money(settled_tot_d - sum_all_sub))
+        parsed_revised_orig = quantize_money(m_rev_orig.group(1), currency=ob_currency) if m_rev_orig else None
+        rev_col_i = quantize_money(orig_amt_d - parsed_revised_orig, currency=ob_currency) if parsed_revised_orig is not None else z_ob
+        sum_all_sub = quantize_money(sum_rep_net + dated_non_cash + dated_forf + dated_wo - dated_cap + rev_col_i, currency=ob_currency)
+        settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_all_sub, currency=ob_currency)
+        extra_loss = max(z_ob, quantize_money(settled_tot_d - sum_all_sub, currency=ob_currency))
         m_forf = _OB_FORFEITED_RE.search(summary_txt)
         m_wo = _OB_WRITTEN_OFF_RE.search(summary_txt)
         if extra_loss > ZERO:
@@ -2515,8 +2555,8 @@ def _parse_block_obligations(
         else:
             legacy_forf, legacy_wo = ZERO, ZERO
 
-        forf_amt = quantize_money(dated_forf + legacy_forf)
-        wo_amt = quantize_money(dated_wo + legacy_wo)
+        forf_amt = quantize_money(dated_forf + legacy_forf, currency=ob_currency)
+        wo_amt = quantize_money(dated_wo + legacy_wo, currency=ob_currency)
 
         clean_summary_txt = summary_txt
         parsed_due_history: List[DueDateAmendmentRecord] = []
@@ -2527,11 +2567,11 @@ def _parse_block_obligations(
         if m_rev_orig:
             clean_summary_txt = _OB_REVISED_ORIG_RE.sub("", clean_summary_txt).strip()
         m_disp = _OB_DISPUTED_RE.search(clean_summary_txt)
-        parsed_disputed = quantize_money(m_disp.group(1)) if m_disp else ZERO
+        parsed_disputed = quantize_money(m_disp.group(1), currency=ob_currency) if m_disp else z_ob
         if m_disp:
             clean_summary_txt = _OB_DISPUTED_RE.sub("", clean_summary_txt).strip()
         m_waiv = _OB_WAIVED_FC_RE.search(clean_summary_txt)
-        parsed_waived_fc = quantize_money(m_waiv.group(1)) if m_waiv else None
+        parsed_waived_fc = quantize_money(m_waiv.group(1), currency=ob_currency) if m_waiv else None
         if m_waiv:
             clean_summary_txt = _OB_WAIVED_FC_RE.sub("", clean_summary_txt).strip()
         parsed_rej_pers = _OB_REJECTED_PERS_TAG in clean_summary_txt
@@ -2601,6 +2641,7 @@ def tx_record_to_canonical_occurrence(
         "workbook_rel": workbook_rel,
         "local_date": tx.local_date.isoformat() if tx.local_date else None,
         "stored_is_canonical": tx.is_canonical,
+        "commit_approval_id": (tx.owner_approval or {}).get("commit_approval_id"),
     }
 
 
@@ -2663,16 +2704,17 @@ def parse_canonical_workbook(
             if lb_by_cycle is not None and cycle_heading_raw and "Uninitialized" not in cycle_heading_raw:
                 lb_by_cycle[cycle_heading_raw] = sheet_name
             blocks = find_transaction_blocks(ws)
+            acc_ccy = account.currency
             if not blocks:
                 if lb_by_sheet is not None:
                     h4 = evaluator.get_cell_value(sheet_name, "H4")
-                    lb_by_sheet[sheet_name] = (quantize_money(h4) if h4 is not None else None, 4)
+                    lb_by_sheet[sheet_name] = (quantize_money(h4, currency=acc_ccy) if h4 is not None else None, 4)
                 continue
             if lb_by_sheet is not None:
                 last_r = blocks[-1]["bal_after_row"]
                 last_v = evaluator.get_cell_value(sheet_name, f"H{last_r}")
                 lb_by_sheet[sheet_name] = (
-                    quantize_money(last_v) if last_v is not None else None,
+                    quantize_money(last_v, currency=acc_ccy) if last_v is not None else None,
                     last_r,
                 )
 
@@ -2692,9 +2734,9 @@ def parse_canonical_workbook(
                 bal_before_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
                 bal_after_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
 
-                verified_total = quantize_money(verified_amt_raw if verified_amt_raw is not None else ZERO)
-                bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO)
-                bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before)
+                verified_total = quantize_money(verified_amt_raw if verified_amt_raw is not None else ZERO, currency=acc_ccy)
+                bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO, currency=acc_ccy)
+                bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before, currency=acc_ccy)
                 flow_direction = _infer_flow_from_formula(
                     ws.cell(r_after, 8).value,
                     balance_before=bal_before,
@@ -2740,16 +2782,20 @@ def parse_canonical_workbook(
                                 comparison_tier=note_info["comparison_tier"],
                                 category=str(ws.cell(r1, 5).value or "").strip(),
                                 subcategory=str(ws.cell(r2, 5).value or "").strip(),
-                                pre_tax_price=quantize_money(pre_v) if pre_v is not None else None,
-                                tax_amount=quantize_money(tax_v) if tax_v is not None else None,
+                                pre_tax_price=quantize_money(pre_v, currency=acc_ccy) if pre_v is not None else None,
+                                tax_amount=quantize_money(tax_v, currency=acc_ccy) if tax_v is not None else None,
                                 tax_rate_percent=note_info["tax_rate"],
                                 tax_mode=note_info["tax_mode"],
-                                discount_amount=note_info["disc_amt"],
-                                service_charge_amount=note_info["svc_amt"],
-                                final_price=quantize_money(final_v if final_v is not None else ZERO),
+                                discount_amount=quantize_money(note_info["disc_amt"], currency=acc_ccy),
+                                service_charge_amount=quantize_money(note_info["svc_amt"], currency=acc_ccy),
+                                final_price=quantize_money(final_v if final_v is not None else ZERO, currency=acc_ccy),
                                 original_currency=note_info["orig_ccy"],
-                                original_amount=note_info["orig_amt"],
-                                running_balance=quantize_money(run_bal_v) if run_bal_v is not None else None,
+                                original_amount=(
+                                    quantize_money(note_info["orig_amt"], currency=note_info["orig_ccy"])
+                                    if note_info["orig_amt"] is not None
+                                    else None
+                                ),
+                                running_balance=quantize_money(run_bal_v, currency=acc_ccy) if run_bal_v is not None else None,
                                 note=note_info["clean_note"],
                                 component_type=note_info["component_type"],
                             )
@@ -2788,7 +2834,7 @@ def parse_canonical_workbook(
                     receipt_no = after_ref[8:].strip() or None
 
                 meta = (
-                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"])
+                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"], currency=acc_ccy)
                     if blk["meta_row"] is not None
                     else {}
                 )
@@ -3107,9 +3153,9 @@ def parse_master_workbook(
                 verified_raw = evaluator.get_cell_value(sheet_name, f"G{r_title}")
                 bal_before_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
                 bal_after_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
-                verified_total = quantize_money(verified_raw if verified_raw is not None else ZERO)
-                bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO)
-                bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before)
+                verified_total = quantize_money(verified_raw if verified_raw is not None else ZERO, currency=currency)
+                bal_before = quantize_money(bal_before_raw if bal_before_raw is not None else ZERO, currency=currency)
+                bal_after = quantize_money(bal_after_raw if bal_after_raw is not None else bal_before, currency=currency)
                 flow_direction = _infer_flow_from_formula(
                     ws.cell(r_after, 8).value,
                     balance_before=bal_before,
@@ -3140,10 +3186,10 @@ def parse_master_workbook(
                                 "description": str(ws.cell(r1, 6).value or "").strip(),
                                 "category": str(ws.cell(r1, 5).value or "").strip(),
                                 "subcategory": str(ws.cell(r2, 5).value or "").strip(),
-                                "pre_tax_price": str(quantize_money(pre_v)) if pre_v is not None else None,
-                                "tax_amount": str(quantize_money(tax_v)) if tax_v is not None else None,
-                                "final_price": str(quantize_money(final_v if final_v is not None else ZERO)),
-                                "running_balance": str(quantize_money(run_bal_v)) if run_bal_v is not None else None,
+                                "pre_tax_price": money_str(pre_v, currency=currency) if pre_v is not None else None,
+                                "tax_amount": money_str(tax_v, currency=currency) if tax_v is not None else None,
+                                "final_price": money_str(final_v if final_v is not None else ZERO, currency=currency),
+                                "running_balance": money_str(run_bal_v, currency=currency) if run_bal_v is not None else None,
                                 "proof_hyperlink": item_link,
                             }
                         )
@@ -3168,14 +3214,18 @@ def parse_master_workbook(
                 proof_rel_root = _resolve_hyperlink_relative(master_path, proof_link, project_root)
 
                 meta = (
-                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"])
+                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"], currency=currency)
                     if blk.get("meta_row") is not None
                     else {}
                 )
                 tx_type = meta.get("tx_type") or ""
                 if meta.get("flow_direction") is not None:
                     flow_direction = meta["flow_direction"]
-                cp_amt = str(meta["cp_amt"]) if meta.get("cp_amt") is not None else None
+                cp_amt = (
+                    money_str(meta["cp_amt"], currency=meta.get("cp_ccy") or currency)
+                    if meta.get("cp_amt") is not None
+                    else None
+                )
 
                 obligations: List[Dict[str, Any]] = [
                     {
@@ -3185,17 +3235,17 @@ def parse_master_workbook(
                         "currency": ob_d["currency"] or currency,
                         "status": ob_d["status"],
                         "due_date": ob_d["due_date"],
-                        "original_amount": str(ob_d["original_amount"]),
-                        "settled_amount": str(ob_d["sum_repayments"]),
-                        "forfeited_amount": str(ob_d["forfeited_amount"]),
-                        "written_off_amount": str(ob_d["written_off_amount"]),
-                        "total_resolved_amount": str(ob_d["settled_total"]),
-                        "remaining_amount": str(ob_d["remaining_amount"]),
+                        "original_amount": money_str(ob_d["original_amount"], currency=ob_d["currency"] or currency),
+                        "settled_amount": money_str(ob_d["sum_repayments"], currency=ob_d["currency"] or currency),
+                        "forfeited_amount": money_str(ob_d["forfeited_amount"], currency=ob_d["currency"] or currency),
+                        "written_off_amount": money_str(ob_d["written_off_amount"], currency=ob_d["currency"] or currency),
+                        "total_resolved_amount": money_str(ob_d["settled_total"], currency=ob_d["currency"] or currency),
+                        "remaining_amount": money_str(ob_d["remaining_amount"], currency=ob_d["currency"] or currency),
                         "settlements": [
                             {
                                 "settlement_tx_id": s.settlement_tx_id,
                                 "local_date": s.local_date,
-                                "amount": str(s.amount),
+                                "amount": money_str(s.amount, currency=ob_d["currency"] or currency),
                             }
                             for s in ob_d["settlements"]
                         ],
@@ -3204,7 +3254,7 @@ def parse_master_workbook(
                                 "settlement_tx_id": a.settlement_tx_id,
                                 "event_type": a.event_type,
                                 "local_date": a.local_date,
-                                "amount": str(a.amount),
+                                "amount": money_str(a.amount, currency=ob_d["currency"] or currency),
                             }
                             for a in ob_d["adjustments"]
                         ],
@@ -3244,11 +3294,11 @@ def parse_master_workbook(
                         "primary_category": primary_cat,
                         "primary_subcategory": primary_sub,
                         "summary_description": summary_desc,
-                        "verified_total": str(verified_total),
-                        "calculated_total": str(quantize_money(tot_final)) if tot_final is not None else None,
-                        "balance_before": str(bal_before),
-                        "balance_after": str(bal_after),
-                        "total_row_balance": str(quantize_money(tot_bal)) if tot_bal is not None else None,
+                        "verified_total": money_str(verified_total, currency=currency),
+                        "calculated_total": money_str(tot_final, currency=currency) if tot_final is not None else None,
+                        "balance_before": money_str(bal_before, currency=currency),
+                        "balance_after": money_str(bal_after, currency=currency),
+                        "total_row_balance": money_str(tot_bal, currency=currency) if tot_bal is not None else None,
                         "items": items,
                         "obligations": obligations,
                         "related_transaction_ids": list(meta.get("related_ids", [])),
@@ -3294,16 +3344,17 @@ def verify_workbook_block_formula_semantics(
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
             blocks = find_transaction_blocks(ws)
+            sheet_ccy = _extract_currency_from_num_format(ws["H4"].number_format) if not is_master else None
             opening_raw = evaluator.get_cell_value(sheet_name, "H4") if not is_master else None
             opening_dec: Optional[Decimal] = (
-                quantize_money(opening_raw) if (not is_master and opening_raw is not None) else None
+                quantize_money(opening_raw, currency=sheet_ccy) if (not is_master and opening_raw is not None) else None
             )
             if not is_master and prev_sheet_closing is not None and opening_dec is not None:
                 if opening_dec != prev_sheet_closing:
                     errors.append(
                         f"Balance continuity broken across sheets in {workbook_path.name}: "
-                        f"sheet '{prev_sheet_name}' closed at {prev_sheet_closing:.2f}, "
-                        f"but sheet '{sheet_name}' opens at {opening_dec:.2f}."
+                        f"sheet '{prev_sheet_name}' closed at {money_str(prev_sheet_closing, currency=sheet_ccy)}, "
+                        f"but sheet '{sheet_name}' opens at {money_str(opening_dec, currency=sheet_ccy)}."
                     )
             if not blocks:
                 if not is_master and opening_dec is not None:
@@ -3321,25 +3372,27 @@ def verify_workbook_block_formula_semantics(
                 r_hdr = blk["header_row"]
                 end_r = blk["end_row"]
 
-                v_amt = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r_title}") or ZERO)
+                blk_ccy = _extract_currency_from_num_format(ws.cell(r_title, 7).number_format) or sheet_ccy
+                z_blk = quantize_money(ZERO, currency=blk_ccy)
+                v_amt = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r_title}") or ZERO, currency=blk_ccy)
                 b_bef_raw = evaluator.get_cell_value(sheet_name, f"H{r_before}")
                 b_aft_raw = evaluator.get_cell_value(sheet_name, f"H{r_after}")
                 if b_bef_raw is None or b_aft_raw is None:
                     _add_tx_err(tid, f"Tx {tid} ({sheet_name}): Missing Balance Before or Balance After value.")
                     continue
-                b_bef = quantize_money(b_bef_raw)
-                b_aft = quantize_money(b_aft_raw)
+                b_bef = quantize_money(b_bef_raw, currency=blk_ccy)
+                b_aft = quantize_money(b_aft_raw, currency=blk_ccy)
 
                 if not is_master and prev_bal_after is not None and b_bef != prev_bal_after:
                     _add_tx_err(
                         tid,
                         f"Tx {tid} ({sheet_name}): Balance continuity broken — expected balance_before "
-                        f"{prev_bal_after:.2f} (from prior tx/opening), found {b_bef:.2f}.",
+                        f"{money_str(prev_bal_after, currency=blk_ccy)} (from prior tx/opening), found {money_str(b_bef, currency=blk_ccy)}.",
                     )
                 prev_bal_after = b_aft
 
                 meta = (
-                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"])
+                    _parse_meta_row(ws, evaluator, sheet_name, blk["meta_row"], currency=blk_ccy)
                     if blk.get("meta_row") is not None
                     else {}
                 )
@@ -3349,24 +3402,24 @@ def verify_workbook_block_formula_semantics(
                     balance_after=b_aft,
                     verified_total=v_amt,
                 )
-                rnd_adj = meta.get("receipt_rnd", ZERO)
+                rnd_adj = quantize_money(meta.get("receipt_rnd", ZERO), currency=blk_ccy)
 
                 expected_aft = (
-                    quantize_money(b_bef - v_amt)
+                    quantize_money(b_bef - v_amt, currency=blk_ccy)
                     if flow == "outgoing"
-                    else (quantize_money(b_bef + v_amt) if flow == "incoming" else b_bef)
+                    else (quantize_money(b_bef + v_amt, currency=blk_ccy) if flow == "incoming" else b_bef)
                 )
                 if b_aft != expected_aft:
                     _add_tx_err(
                         tid,
-                        f"Tx {tid} ({sheet_name}): Heading Balance After ({b_aft:.2f}) != "
-                        f"independently calculated Balance After ({expected_aft:.2f}) for flow='{flow}'.",
+                        f"Tx {tid} ({sheet_name}): Heading Balance After ({money_str(b_aft, currency=blk_ccy)}) != "
+                        f"independently calculated Balance After ({money_str(expected_aft, currency=blk_ccy)}) for flow='{flow}'.",
                     )
 
                 running = b_bef
-                item_final_sum = ZERO
-                item_pre_sum = ZERO
-                item_tax_sum = ZERO
+                item_final_sum = z_blk
+                item_pre_sum = z_blk
+                item_tax_sum = z_blk
                 total_row: Optional[int] = None
                 rr = r_hdr + 1
                 while rr <= end_r:
@@ -3378,48 +3431,49 @@ def verify_workbook_block_formula_semantics(
                         break
                     if ITEM_ID_RE.match(b_val):
                         r1, r2, r3 = rr, rr + 1, rr + 2
-                        f_val = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r1}") or ZERO)
+                        f_val = quantize_money(evaluator.get_cell_value(sheet_name, f"G{r1}") or ZERO, currency=blk_ccy)
                         pre_raw = evaluator.get_cell_value(sheet_name, f"G{r2}")
                         tax_raw = evaluator.get_cell_value(sheet_name, f"G{r3}")
                         run_raw = evaluator.get_cell_value(sheet_name, f"H{r1}")
 
                         note_info = _parse_item_note(str(ws.cell(r2, 6).value or ""), "exclusive")
-                        disc_v = note_info["disc_amt"]
-                        svc_v = note_info["svc_amt"]
+                        disc_v = quantize_money(note_info["disc_amt"], currency=blk_ccy)
+                        svc_v = quantize_money(note_info["svc_amt"], currency=blk_ccy)
 
                         if pre_raw is not None:
-                            pre_d = quantize_money(pre_raw)
-                            tax_d = quantize_money(tax_raw) if tax_raw is not None else ZERO
+                            pre_d = quantize_money(pre_raw, currency=blk_ccy)
+                            tax_d = quantize_money(tax_raw, currency=blk_ccy) if tax_raw is not None else z_blk
                             item_pre_sum += pre_d
                             if tax_raw is not None:
                                 item_tax_sum += tax_d
-                            exp_item_final = quantize_money(pre_d + tax_d - disc_v + svc_v)
+                            exp_item_final = quantize_money(pre_d + tax_d - disc_v + svc_v, currency=blk_ccy)
                             if f_val != exp_item_final:
                                 _add_tx_err(
                                     tid,
-                                    f"Tx {tid} item {b_val} ({sheet_name}): Final price ({f_val:.2f}) != "
-                                    f"pre_tax({pre_d:.2f}) + tax({tax_d:.2f}) - disc({disc_v:.2f}) + svc({svc_v:.2f}) = {exp_item_final:.2f}.",
+                                    f"Tx {tid} item {b_val} ({sheet_name}): Final price ({money_str(f_val, currency=blk_ccy)}) != "
+                                    f"pre_tax({money_str(pre_d, currency=blk_ccy)}) + tax({money_str(tax_d, currency=blk_ccy)}) "
+                                    f"- disc({money_str(disc_v, currency=blk_ccy)}) + svc({money_str(svc_v, currency=blk_ccy)}) = {money_str(exp_item_final, currency=blk_ccy)}.",
                                 )
 
                         comp_sign = _item_cash_contribution_sign(note_info.get("component_type"))
                         if comp_sign == 1:
                             item_final_sum += f_val
                             if flow == "outgoing":
-                                running = quantize_money(running - f_val)
+                                running = quantize_money(running - f_val, currency=blk_ccy)
                             elif flow == "incoming":
-                                running = quantize_money(running + f_val)
+                                running = quantize_money(running + f_val, currency=blk_ccy)
                         elif comp_sign == -1:
                             item_final_sum -= f_val
                             if flow == "outgoing":
-                                running = quantize_money(running + f_val)
+                                running = quantize_money(running + f_val, currency=blk_ccy)
                             elif flow == "incoming":
-                                running = quantize_money(running - f_val)
+                                running = quantize_money(running - f_val, currency=blk_ccy)
 
-                        if run_raw is None or quantize_money(run_raw) != running:
+                        if run_raw is None or quantize_money(run_raw, currency=blk_ccy) != running:
                             _add_tx_err(
                                 tid,
                                 f"Tx {tid} item {b_val} ({sheet_name}): Running balance "
-                                f"({run_raw}) != expected running balance ({running:.2f}).",
+                                f"({run_raw}) != expected running balance ({money_str(running, currency=blk_ccy)}).",
                             )
                         rr += 3
                         continue
@@ -3428,53 +3482,55 @@ def verify_workbook_block_formula_semantics(
                 if total_row is None:
                     _add_tx_err(tid, f"Tx {tid} ({sheet_name}): Missing bottom total row.")
                 else:
-                    tot_final_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row}") or ZERO)
-                    tot_pre_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 1}") or ZERO)
-                    tot_tax_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 2}") or ZERO)
+                    tot_final_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row}") or ZERO, currency=blk_ccy)
+                    tot_pre_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 1}") or ZERO, currency=blk_ccy)
+                    tot_tax_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{total_row + 2}") or ZERO, currency=blk_ccy)
                     tot_bal_raw = evaluator.get_cell_value(sheet_name, f"H{total_row}")
 
-                    exp_tot_final = quantize_money(item_final_sum + rnd_adj)
+                    exp_tot_final = quantize_money(item_final_sum + rnd_adj, currency=blk_ccy)
                     if tot_final_v != exp_tot_final:
                         _add_tx_err(
                             tid,
-                            f"Tx {tid} ({sheet_name}): Total row final ({tot_final_v:.2f}) != "
-                            f"sum of items + rounding ({exp_tot_final:.2f}).",
+                            f"Tx {tid} ({sheet_name}): Total row final ({money_str(tot_final_v, currency=blk_ccy)}) != "
+                            f"sum of items + rounding ({money_str(exp_tot_final, currency=blk_ccy)}).",
                         )
                     if tot_final_v != v_amt:
                         _add_tx_err(
                             tid,
-                            f"Tx {tid} ({sheet_name}): Total row final ({tot_final_v:.2f}) != "
-                            f"heading verified total ({v_amt:.2f}).",
+                            f"Tx {tid} ({sheet_name}): Total row final ({money_str(tot_final_v, currency=blk_ccy)}) != "
+                            f"heading verified total ({money_str(v_amt, currency=blk_ccy)}).",
                         )
-                    if tot_pre_v != quantize_money(item_pre_sum):
+                    if tot_pre_v != quantize_money(item_pre_sum, currency=blk_ccy):
                         _add_tx_err(
                             tid,
-                            f"Tx {tid} ({sheet_name}): Total row pre-tax subtotal ({tot_pre_v:.2f}) != "
-                            f"sum of item pre-tax prices ({quantize_money(item_pre_sum):.2f}).",
+                            f"Tx {tid} ({sheet_name}): Total row pre-tax subtotal ({money_str(tot_pre_v, currency=blk_ccy)}) != "
+                            f"sum of item pre-tax prices ({money_str(item_pre_sum, currency=blk_ccy)}).",
                         )
-                    if tot_tax_v != quantize_money(item_tax_sum):
+                    if tot_tax_v != quantize_money(item_tax_sum, currency=blk_ccy):
                         _add_tx_err(
                             tid,
-                            f"Tx {tid} ({sheet_name}): Total row tax ({tot_tax_v:.2f}) != "
-                            f"sum of item taxes ({quantize_money(item_tax_sum):.2f}).",
+                            f"Tx {tid} ({sheet_name}): Total row tax ({money_str(tot_tax_v, currency=blk_ccy)}) != "
+                            f"sum of item taxes ({money_str(item_tax_sum, currency=blk_ccy)}).",
                         )
-                    if tot_bal_raw is None or quantize_money(tot_bal_raw) != b_aft:
+                    if tot_bal_raw is None or quantize_money(tot_bal_raw, currency=blk_ccy) != b_aft:
                         _add_tx_err(
                             tid,
                             f"Tx {tid} ({sheet_name}): Total row balance ({tot_bal_raw}) != "
-                            f"heading Balance After ({b_aft:.2f}).",
+                            f"heading Balance After ({money_str(b_aft, currency=blk_ccy)}).",
                         )
                     if rnd_adj == ZERO and running != b_aft:
                         _add_tx_err(
                             tid,
-                            f"Tx {tid} ({sheet_name}): Last item running balance ({running:.2f}) != "
-                            f"heading Balance After ({b_aft:.2f}).",
+                            f"Tx {tid} ({sheet_name}): Last item running balance ({money_str(running, currency=blk_ccy)}) != "
+                            f"heading Balance After ({money_str(b_aft, currency=blk_ccy)}).",
                         )
 
                 for ob_id, ob_r in blk["obligation_rows"]:
-                    orig_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{ob_r}") or ZERO)
-                    rem_v = quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}") or ZERO)
-                    set_v = quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}") or ZERO)
+                    ob_ccy = _extract_currency_from_num_format(ws.cell(ob_r, 7).number_format) or blk_ccy
+                    z_ob = quantize_money(ZERO, currency=ob_ccy)
+                    orig_v = quantize_money(evaluator.get_cell_value(sheet_name, f"G{ob_r}") or ZERO, currency=ob_ccy)
+                    rem_v = quantize_money(evaluator.get_cell_value(sheet_name, f"H{ob_r}") or ZERO, currency=ob_ccy)
+                    set_v = quantize_money(evaluator.get_cell_value(sheet_name, f"I{ob_r}") or ZERO, currency=ob_ccy)
                     status = str(ws.cell(ob_r, 4).value or "").strip().upper()
                     seen_sub_events: set[Tuple[str, str]] = set()
                     sr_chk = ob_r + 1
@@ -3507,27 +3563,27 @@ def verify_workbook_block_formula_semantics(
                             )
                         sr_chk += 1
                     if status in ("TREAT", "NO REPAYMENT REQUIRED"):
-                        if rem_v != ZERO:
+                        if rem_v != z_ob:
                             _add_tx_err(
                                 tid,
-                                f"Tx {tid} obligation {ob_id}: TREAT obligation has non-zero remaining ({rem_v:.2f}).",
+                                f"Tx {tid} obligation {ob_id}: TREAT obligation has non-zero remaining ({money_str(rem_v, currency=ob_ccy)}).",
                             )
                     else:
-                        exp_rem = max(ZERO, quantize_money(orig_v - set_v))
+                        exp_rem = max(z_ob, quantize_money(orig_v - set_v, currency=ob_ccy))
                         if rem_v != exp_rem:
                             _add_tx_err(
                                 tid,
-                                f"Tx {tid} obligation {ob_id}: Remaining ({rem_v:.2f}) != max(0, {orig_v:.2f} - {set_v:.2f}) = {exp_rem:.2f}.",
+                                f"Tx {tid} obligation {ob_id}: Remaining ({money_str(rem_v, currency=ob_ccy)}) != max(0, {money_str(orig_v, currency=ob_ccy)} - {money_str(set_v, currency=ob_ccy)}) = {money_str(exp_rem, currency=ob_ccy)}.",
                             )
-                        if status in ("RESOLVED", "FORFEITED", "WRITTEN OFF", "FORFEITED / WRITTEN OFF") and rem_v != ZERO:
+                        if status in ("RESOLVED", "FORFEITED", "WRITTEN OFF", "FORFEITED / WRITTEN OFF") and rem_v != z_ob:
                             _add_tx_err(
                                 tid,
-                                f"Tx {tid} obligation {ob_id}: Marked {status} but remaining is {rem_v:.2f}.",
+                                f"Tx {tid} obligation {ob_id}: Marked {status} but remaining is {money_str(rem_v, currency=ob_ccy)}.",
                             )
-                        if status == "UNRESOLVED" and set_v > ZERO:
+                        if status == "UNRESOLVED" and set_v > z_ob:
                             _add_tx_err(
                                 tid,
-                                f"Tx {tid} obligation {ob_id}: Marked UNRESOLVED but settled amount is {set_v:.2f}.",
+                                f"Tx {tid} obligation {ob_id}: Marked UNRESOLVED but settled amount is {money_str(set_v, currency=ob_ccy)}.",
                             )
             if not is_master and prev_bal_after is not None:
                 prev_sheet_closing = prev_bal_after

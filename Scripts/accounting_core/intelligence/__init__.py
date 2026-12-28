@@ -39,6 +39,7 @@ from .actual_forecast_primitives import (
     date_distance_rank,
     discover_best_schedule_pattern,
     evaluate_cycle_schedule_outflow,
+    expand_effective_dated_schedule,
     find_pattern_start_date,
     find_settled_occurrences,
     get_future_occurrence_dates,
@@ -102,6 +103,7 @@ from .fava_primitives import (
 )
 from .inflation import (
     analyze_personal_inflation,
+    compare_owner_quotes,
     normalize_measurement,
     parse_verified_size_text,
 )
@@ -112,8 +114,8 @@ from .reporting import (
     generate_full_intelligence_report,
 )
 from .spending import analyze_spending, forecast_spending
-from .subscriptions import analyze_subscriptions
-from .travel_analysis import analyze_travel_expenditure
+from .subscriptions import analyze_subscriptions, match_renewal_payments_to_invoices
+from .travel_analysis import analyze_travel_expenditure, reconcile_trip_date_change
 
 __all__ = [
     "APPROX_AMOUNT_TOLERANCE_RATIO",
@@ -165,6 +167,7 @@ __all__ = [
     "analyze_subscriptions",
     "analyze_travel_expenditure",
     "approx_amount_threshold",
+    "compare_owner_quotes",
     "build_dataset_from_records",
     "build_forecast_date_context",
     "build_future_schedule_occurrences",
@@ -178,6 +181,7 @@ __all__ = [
     "detect_anomalies",
     "discover_best_schedule_pattern",
     "evaluate_cycle_schedule_outflow",
+    "expand_effective_dated_schedule",
     "evaluate_obligation_as_of",
     "evaluate_obligation_state_as_of",
     "export_full_report_bundle",
@@ -201,6 +205,7 @@ __all__ = [
     "is_schedule_occurrence_posted",
     "load_intelligence_config",
     "load_intelligence_dataset",
+    "match_renewal_payments_to_invoices",
     "match_schedule_pattern",
     "normalize_measurement",
     "parse_recur_config_dict",
@@ -209,6 +214,7 @@ __all__ = [
     "project_dated_cashflow",
     "project_tracking_budget_forecast",
     "recommend_budgets",
+    "reconcile_trip_date_change",
     "save_intelligence_config",
     "select_category_history_cycles",
     "slice_entry_dates",

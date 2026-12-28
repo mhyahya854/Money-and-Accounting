@@ -262,6 +262,9 @@ class _OwnerQuote:
     quote_date: date
     merchant: str
     note: str
+    includes_delivery: Optional[bool] = None
+    delivery_fee: Optional[Decimal] = None
+    included_components: Tuple[str, ...] = ()
 
 
 def _parse_num_token(tok: str) -> Optional[Decimal]:
@@ -882,6 +885,17 @@ def _parse_owner_quotes(
             continue
         dedup_seen.add(dedup_key)
 
+        raw_inc_del = q_cfg.get("includes_delivery")
+        inc_del = bool(raw_inc_del) if isinstance(raw_inc_del, bool) else None
+        del_fee: Optional[Decimal] = None
+        if q_cfg.get("delivery_fee") not in (None, ""):
+            try:
+                del_fee = q2(q_cfg["delivery_fee"], currency=ccy_q)
+            except Exception:
+                del_fee = None
+        inc_comps = tuple(
+            sorted({str(c).strip().lower() for c in (q_cfg.get("included_components") or ()) if str(c).strip()})
+        )
         valid_quotes.append(
             _OwnerQuote(
                 quote_id=quote_id, product_key=pk, group_key=gk_q, country=ctry_q, currency=ccy_q,
@@ -892,11 +906,104 @@ def _parse_owner_quotes(
                 unit_price_exact=unit_exact, quote_date=q_date,
                 merchant=str(q_cfg.get("merchant") or q_cfg.get("vendor") or "").strip(),
                 note=str(q_cfg.get("note") or "").strip(),
+                includes_delivery=inc_del,
+                delivery_fee=del_fee,
+                included_components=inc_comps,
             )
         )
 
     valid_quotes.sort(key=lambda q: (q.quote_date, q.quote_id))
     return valid_quotes, issues
+
+
+def compare_owner_quotes(
+    old_quote: Dict[str, Any],
+    new_quote: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Compare two owner-supplied purchase quotes strictly on full landed comparable cost (Scenario 105).
+
+    Refuses misleading raw price comparisons when one quote includes delivery (or another bundle
+    component) and the other excludes it without an explicit verified add-on fee.
+    """
+    ccy_old = str(old_quote.get("currency") or "").strip().upper()
+    ccy_new = str(new_quote.get("currency") or "").strip().upper()
+    if not ccy_old or ccy_old != ccy_new:
+        return {
+            "comparable": False,
+            "reason": "currency_mismatch_or_missing",
+            "old_currency": ccy_old or None,
+            "new_currency": ccy_new or None,
+        }
+    old_price = q2(old_quote["price"], currency=ccy_old)
+    new_price = q2(new_quote["price"], currency=ccy_new)
+    raw_diff = q2(new_price - old_price, currency=ccy_old)
+
+    old_inc_del = old_quote.get("includes_delivery") if isinstance(old_quote.get("includes_delivery"), bool) else None
+    new_inc_del = new_quote.get("includes_delivery") if isinstance(new_quote.get("includes_delivery"), bool) else None
+    old_del_fee = q2(old_quote["delivery_fee"], currency=ccy_old) if old_quote.get("delivery_fee") not in (None, "") else None
+    new_del_fee = q2(new_quote["delivery_fee"], currency=ccy_new) if new_quote.get("delivery_fee") not in (None, "") else None
+
+    old_comps = {str(c).strip().lower() for c in (old_quote.get("included_components") or ()) if str(c).strip()}
+    new_comps = {str(c).strip().lower() for c in (new_quote.get("included_components") or ()) if str(c).strip()}
+    if old_inc_del is True:
+        old_comps.add("delivery")
+    if new_inc_del is True:
+        new_comps.add("delivery")
+
+    # Normalize delivery if explicitly provided on the delivery-excluded quote
+    old_landed = old_price
+    new_landed = new_price
+    if old_inc_del is False and old_del_fee is not None:
+        old_landed = q2(old_landed + old_del_fee, currency=ccy_old)
+        old_comps.add("delivery")
+    if new_inc_del is False and new_del_fee is not None:
+        new_landed = q2(new_landed + new_del_fee, currency=ccy_new)
+        new_comps.add("delivery")
+
+    if old_inc_del != new_inc_del:
+        if (old_inc_del is True and new_inc_del is False and new_del_fee is None) or (
+            new_inc_del is True and old_inc_del is False and old_del_fee is None
+        ):
+            return {
+                "comparable": False,
+                "reason": "delivery_inclusion_mismatch_without_explicit_delivery_fee",
+                "currency": ccy_old,
+                "old_quoted_price": money_str(old_price, currency=ccy_old),
+                "new_quoted_price": money_str(new_price, currency=ccy_new),
+                "raw_quoted_difference": money_str(raw_diff, currency=ccy_old),
+                "old_includes_delivery": old_inc_del,
+                "new_includes_delivery": new_inc_del,
+                "missing_component": "delivery_fee",
+                "note": "Old and new quotes differ on whether delivery is included; supply explicit delivery_fee before comparing total cost.",
+            }
+    if old_comps != new_comps:
+        return {
+            "comparable": False,
+            "reason": "included_components_mismatch",
+            "currency": ccy_old,
+            "old_components": sorted(old_comps),
+            "new_components": sorted(new_comps),
+            "old_quoted_price": money_str(old_price, currency=ccy_old),
+            "new_quoted_price": money_str(new_price, currency=ccy_new),
+            "raw_quoted_difference": money_str(raw_diff, currency=ccy_old),
+        }
+
+    landed_diff = q2(new_landed - old_landed, currency=ccy_old)
+    landed_pct = pct(landed_diff, old_landed) if old_landed > D_ZERO else None
+    return {
+        "comparable": True,
+        "reason": "comparable_full_landed_cost",
+        "currency": ccy_old,
+        "old_quoted_price": money_str(old_price, currency=ccy_old),
+        "new_quoted_price": money_str(new_price, currency=ccy_new),
+        "old_landed_cost": money_str(old_landed, currency=ccy_old),
+        "new_landed_cost": money_str(new_landed, currency=ccy_new),
+        "raw_quoted_difference": money_str(raw_diff, currency=ccy_old),
+        "landed_cost_difference": money_str(landed_diff, currency=ccy_old),
+        "landed_cost_change_pct": str(landed_pct) if landed_pct is not None else None,
+        "compared_components": sorted(old_comps),
+        "is_actually_cheaper": landed_diff < D_ZERO,
+    }
 
 
 def _select_latest_non_conflicting_quote(

@@ -667,7 +667,7 @@ def test_two_independent_ledgers_same_process_cutoff_and_cross_midnight(tmp_path
     assert rep_b["canonical_start_date"] == "2027-03-01"
     assert rep_b["canonical_transactions_analyzed"] == 1
     assert rep_b["historical_transactions_excluded"] == 2
-    assert rep_b["features"]["1_spending_analysis"]["currencies"]["JPY"]["totals"]["personal_net_spend"] == "1200.00"
+    assert rep_b["features"]["1_spending_analysis"]["currencies"]["JPY"]["totals"]["personal_net_spend"] == "1200"
     assert "EUR" not in rep_b["features"]["1_spending_analysis"]["currencies"]
     assert rep_b["features"]["7_travel_expenditure_analysis"]["canonical_start_date"] == "2027-03-01"
     # Cross-midnight Japan tx placed on local date 2027-03-01, NOT UTC date 2027-02-28
