@@ -284,9 +284,14 @@ def apply_settlement_to_obligation(
     is_denial: bool = False,
     allow_cross_currency: bool = False,
     note: str = "",
+    event_type: Optional[str] = None,
+    rejected_claim_personal_cost: bool = False,
+    revised_original_amount: Optional[Decimal] = None,
+    unearned_forecast_interest: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
-    """Apply a settlement, deposit return, forfeiture, write-off, reversal, or denial directly to canonical Excel
-    and synchronize the paired JSON sidecar without ever touching finalized HTML proofs.
+    """Apply a settlement, forfeiture, write-off, reversal, denial, capitalized interest, novation,
+    bilateral offset, direct third-party settlement, deposit application, waiver, or split revision
+    directly to canonical Excel and synchronize the paired JSON sidecar without touching HTML proofs.
     """
     entry, orig_acc, cycle_txs, links, orig_tx, target_ob = _locate_obligation_context(
         paths, registry, original_tx_id, obligation_id
@@ -311,16 +316,29 @@ def apply_settlement_to_obligation(
             "is_forfeiture, is_write_off, is_reversal, or is_denial."
         )
 
+    resolved_ev = (event_type or "").strip().lower()
+    if not resolved_ev:
+        if is_forfeiture:
+            resolved_ev = "forfeiture"
+        elif is_write_off:
+            resolved_ev = "write_off"
+        elif is_reversal:
+            resolved_ev = "reversal"
+        elif is_denial:
+            resolved_ev = "denial"
+        else:
+            resolved_ev = "settlement"
+
     amt = quantize_money(settled_amount)
-    if amt <= ZERO:
+    if resolved_ev not in ("waiver", "revision") and amt <= ZERO:
         raise ValueError(f"Settlement amount must be positive, got {amt}")
-    if is_reversal:
+    if resolved_ev == "reversal":
         if amt > target_ob.settled_amount:
             raise ValueError(
                 f"Reversal amount ({amt}) exceeds settled amount ({target_ob.settled_amount}) "
                 f"on {obligation_id}."
             )
-    elif not is_denial and amt > target_ob.remaining_amount:
+    elif resolved_ev not in ("denial", "capitalized_interest", "waiver", "revision") and amt > target_ob.remaining_amount:
         raise ValueError(
             f"Settlement amount ({amt}) exceeds remaining obligation ({target_ob.remaining_amount}) "
             f"on {obligation_id}."
@@ -343,24 +361,25 @@ def apply_settlement_to_obligation(
             finally:
                 swb.close()
 
-    if is_forfeiture:
-        event_type = "forfeiture"
-        default_note_verb = "Forfeited"
-    elif is_write_off:
-        event_type = "write_off"
-        default_note_verb = "Written off"
-    elif is_reversal:
-        event_type = "reversal"
-        default_note_verb = "Reversed"
-    elif is_denial:
-        event_type = "denial"
-        default_note_verb = "Denied"
-    else:
-        event_type = "settlement"
-        default_note_verb = "Settled"
+    default_note_map = {
+        "forfeiture": "Forfeited",
+        "write_off": "Written off",
+        "reversal": "Reversed",
+        "denial": "Denied",
+        "capitalized_interest": "Capitalized interest",
+        "novation": "Novated",
+        "offset": "Offset",
+        "direct_third_party": "Directly settled by third party",
+        "deposit_applied": "Deposit applied",
+        "waiver": "Unearned charge waived",
+        "revision": "Estimated obligation revised",
+        "settlement": "Settled",
+    }
+    event_type_eff = resolved_ev
+    default_note_verb = default_note_map.get(event_type_eff, "Adjusted")
 
     norm_settle_tx_id = normalize_tx_id(settlement_tx.transaction_id)
-    if event_type == "settlement":
+    if event_type_eff == "settlement":
         if any(normalize_tx_id(s.settlement_tx_id) == norm_settle_tx_id for s in target_ob.settlements):
             raise ValueError(
                 f"Duplicate/replayed settlement event: Transaction '{settlement_tx.transaction_id}' "
@@ -368,35 +387,44 @@ def apply_settlement_to_obligation(
             )
     else:
         if any(
-            a.event_type == event_type and normalize_tx_id(a.settlement_tx_id) == norm_settle_tx_id
+            a.event_type == event_type_eff and normalize_tx_id(a.settlement_tx_id) == norm_settle_tx_id
             for a in target_ob.adjustments
         ):
             raise ValueError(
-                f"Duplicate/replayed {event_type} event: Transaction '{settlement_tx.transaction_id}' "
+                f"Duplicate/replayed {event_type_eff} event: Transaction '{settlement_tx.transaction_id}' "
                 f"was already applied to obligation '{obligation_id}'."
             )
 
+    ev_amt = ZERO if event_type_eff in ("waiver", "denial") else amt
+    if event_type_eff == "revision" and revised_original_amount is not None:
+        ev_amt = abs(quantize_money(target_ob.original_amount - quantize_money(revised_original_amount)))
     ev_rec = SettlementPaymentRecord(
         settlement_tx_id=settlement_tx.transaction_id,
-        amount=amt,
+        amount=ev_amt,
         local_date=settlement_tx.local_date.isoformat(),
         local_time=settlement_tx.observed_time_display(),
         country=settlement_tx.country,
         target_sheet=target_sheet,
         target_workbook_rel=target_wb_rel,
         note=note or f"{default_note_verb} via Transaction {settlement_tx.transaction_id}",
-        event_type=event_type,
+        event_type=event_type_eff,
     )
-    if is_forfeiture:
+    if event_type_eff == "forfeiture":
         target_ob.adjustments.append(ev_rec)
         target_ob.forfeited_amount = quantize_money(target_ob.forfeited_amount + amt)
-    elif is_write_off:
+    elif event_type_eff == "write_off":
         target_ob.adjustments.append(ev_rec)
         target_ob.written_off_amount = quantize_money(target_ob.written_off_amount + amt)
-    elif is_reversal or is_denial:
-        target_ob.adjustments.append(ev_rec)
-    else:
+        if rejected_claim_personal_cost:
+            target_ob.rejected_claim_personal_cost = True
+    elif event_type_eff == "settlement":
         target_ob.settlements.append(ev_rec)
+    else:
+        target_ob.adjustments.append(ev_rec)
+        if event_type_eff == "revision" and revised_original_amount is not None:
+            target_ob.revised_original_amount = quantize_money(revised_original_amount)
+        if event_type_eff == "waiver" and unearned_forecast_interest is not None:
+            target_ob.unearned_forecast_interest = quantize_money(unearned_forecast_interest)
 
     if settlement_tx.transaction_id not in orig_tx.related_transaction_ids:
         orig_tx.related_transaction_ids.append(settlement_tx.transaction_id)
@@ -414,8 +442,100 @@ def apply_settlement_to_obligation(
         "forfeited_amount": str(target_ob.forfeited_amount),
         "written_off_amount": str(target_ob.written_off_amount),
         "remaining_amount": str(target_ob.remaining_amount),
+        "overpayment_due_back": str(target_ob.overpayment_due_back),
         "original_workbook": paths.to_relative_posix(orig_wb_path),
     }
+
+
+def update_obligation_terms(
+    paths: ProjectPaths,
+    registry: AccountRegistry,
+    original_tx_id: str,
+    obligation_id: str,
+    *,
+    approved: bool = False,
+    rate_change: Optional[Dict[str, Any]] = None,
+    schedule_amendment: Optional[Dict[str, Any]] = None,
+    disputed_amount: Optional[Decimal] = None,
+    disputed_item_ids: Optional[List[str]] = None,
+    new_due_date: Optional[str] = None,
+    effective_date: Optional[str] = None,
+    sync_master: bool = True,
+) -> Dict[str, Any]:
+    """Update effective-dated variable loan rate history (053), maturity/installment rescheduling (055),
+    or disputed amount/items (068) on an existing canonical obligation while retaining prior terms.
+    """
+    if not approved:
+        raise PermissionError("Updating obligation terms requires explicit owner approval (`approved=True`).")
+
+    from .recovery import ExecutionLock, assert_no_unresolved_recovery_state
+    from .sync_master import synchronize_master_workbook
+
+    with ExecutionLock(paths.temporary_dir, owner_script="update_obligation_terms"):
+        assert_no_unresolved_recovery_state(paths, operation="update_obligation_terms")
+        registry.assert_ledger_compatible(operation="update_obligation_terms")
+
+        entry, orig_acc, cycle_txs, links, orig_tx, target_ob = _locate_obligation_context(
+            paths, registry, original_tx_id, obligation_id
+        )
+        orig_wb_path: Path = entry["workbook_path"]
+        orig_ev_dir: Path = entry["evidence_dir"]
+
+        if rate_change is not None:
+            eff = str(rate_change.get("effective_date") or effective_date or "").strip()
+            if not eff:
+                raise ValueError("rate_change requires an explicit effective_date (YYYY-MM-DD).")
+            target_ob.rate_history.append(
+                {
+                    "effective_date": eff,
+                    "annual_rate_pct": str(rate_change["annual_rate_pct"]),
+                    **({"note": str(rate_change["note"])} if rate_change.get("note") else {}),
+                }
+            )
+        if schedule_amendment is not None:
+            eff = str(schedule_amendment.get("effective_date") or effective_date or "").strip()
+            if not eff:
+                raise ValueError("schedule_amendment requires an explicit effective_date (YYYY-MM-DD).")
+            amend_rec = dict(schedule_amendment)
+            amend_rec["effective_date"] = eff
+            target_ob.schedule_amendments.append(amend_rec)
+            if amend_rec.get("new_maturity_date") and new_due_date is None:
+                new_due_date = str(amend_rec["new_maturity_date"])
+        if disputed_amount is not None:
+            disp_q = quantize_money(disputed_amount)
+            if disp_q < ZERO or disp_q > target_ob.remaining_amount:
+                raise ValueError(
+                    f"disputed_amount ({disp_q:.2f}) must be between 0.00 and remaining ({target_ob.remaining_amount:.2f})."
+                )
+            target_ob.disputed_amount = disp_q
+        if disputed_item_ids is not None:
+            target_ob.disputed_item_ids = list(disputed_item_ids)
+        if new_due_date is not None:
+            old_due = target_ob.due_date
+            if not target_ob.due_date_history and old_due is not None:
+                target_ob.due_date_history.append(DueDateAmendmentRecord(effective_date=None, due_date=old_due))
+            eff_d = effective_date or orig_tx.local_date.isoformat()
+            target_ob.due_date_history.append(DueDateAmendmentRecord(effective_date=eff_d, due_date=new_due_date))
+            target_ob.due_date = new_due_date
+
+        target_ob.refresh_status()
+        _save_rebuilt_cycle_and_json(
+            orig_wb_path, orig_ev_dir, orig_acc, orig_tx, cycle_txs, links, context_label="obligation terms update"
+        )
+        if sync_master:
+            synchronize_master_workbook(paths, registry, entry["year"], regenerate_json_from_excel=False)
+
+        return {
+            "ok": True,
+            "original_tx_id": orig_tx.transaction_id,
+            "obligation_id": obligation_id,
+            "status": target_ob.status,
+            "due_date": target_ob.due_date,
+            "disputed_amount": str(target_ob.disputed_amount),
+            "undisputed_remaining": str(max(ZERO, quantize_money(target_ob.remaining_amount - target_ob.disputed_amount))),
+            "rate_history": list(target_ob.rate_history),
+            "schedule_amendments": list(target_ob.schedule_amendments),
+        }
 
 
 def update_obligation_due_date(

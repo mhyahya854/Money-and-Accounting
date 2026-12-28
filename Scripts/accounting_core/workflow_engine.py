@@ -2134,6 +2134,15 @@ def build_accounting_preview(
                     "to an open 'money_in_transit' obligation from the deposit event."
                 )
 
+        if tx.transaction_type == "opening_obligation":
+            if tx.flow_direction != "non_monetary":
+                report.add_error("Transaction type 'opening_obligation' must use flow_direction='non_monetary'.")
+            if not tx.obligations:
+                report.add_error("Transaction type 'opening_obligation' requires at least one carried-in obligation.")
+        if tx.transaction_type == "cash_reconciliation" and acc is not None and acc.account_type != "Physical Cash":
+            report.add_error(
+                f"Transaction type 'cash_reconciliation' applies only to Physical Cash accounts (got '{acc.account_type}')."
+            )
         if tx.transaction_type == "refund_pending":
             if tx.flow_direction != "non_monetary":
                 report.add_error(
@@ -2263,7 +2272,8 @@ def build_accounting_preview(
                         "adjustment flags (forfeiture/write_off/reversal/denial)."
                     )
                     continue
-                ev_kind = (
+                explicit_ev = str(st.get("event_type") or "").strip().lower()
+                ev_kind = explicit_ev or (
                     "forfeiture"
                     if is_forf
                     else ("write_off" if is_wo else ("reversal" if is_rev else ("denial" if is_deny else "settlement")))
@@ -2303,7 +2313,7 @@ def build_accounting_preview(
                         f"is already recorded on obligation '{ob_id}'."
                     )
                     continue
-                if ev_kind in ("forfeiture", "write_off", "reversal", "denial") and any(
+                if ev_kind != "settlement" and any(
                     a.event_type == ev_kind and normalize_tx_id(a.settlement_tx_id) == norm_cur_tx_id
                     for a in ob_obj.adjustments
                 ):
@@ -2313,7 +2323,7 @@ def build_accounting_preview(
                     )
                     continue
                 amt = quantize_money(st.get("amount") or ZERO)
-                if amt <= ZERO:
+                if ev_kind not in ("waiver", "revision") and amt <= ZERO:
                     report.add_error(f"Settlement amount for {ob_id} must be positive, got {amt:.2f}.")
                     continue
                 allow_x_ccy = bool(st.get("allow_cross_currency", False))
@@ -2329,15 +2339,24 @@ def build_accounting_preview(
                         f"Transaction 'money_in_transit_received' can only settle 'money_in_transit' obligations, "
                         f"got '{ob_obj.obligation_type}' on {ob_id}."
                     )
-                if tx.transaction_type == "shared_payment_repayment_paid" and ob_obj.obligation_type != "payable_shared":
+                if tx.transaction_type == "shared_payment_repayment_paid" and ob_obj.obligation_type not in (
+                    "payable_shared",
+                    "advance_held",
+                    "deposit_repayable",
+                    "customer_prepayment",
+                ):
                     report.add_error(
-                        f"Transaction 'shared_payment_repayment_paid' must settle a 'payable_shared' obligation, "
+                        f"Transaction 'shared_payment_repayment_paid' must settle a 'payable_shared', "
+                        f"'advance_held', 'deposit_repayable', or 'customer_prepayment' obligation, "
                         f"got '{ob_obj.obligation_type}' on {ob_id}."
                     )
-                if tx.transaction_type == "loan_repayment_paid" and ob_obj.obligation_type != "loan_payable":
+                if tx.transaction_type == "loan_repayment_paid" and ob_obj.obligation_type not in (
+                    "loan_payable",
+                    "installment_payable",
+                ):
                     report.add_error(
-                        f"Transaction 'loan_repayment_paid' must settle a 'loan_payable' obligation, "
-                        f"got '{ob_obj.obligation_type}' on {ob_id}."
+                        f"Transaction 'loan_repayment_paid' must settle a 'loan_payable' or 'installment_payable' "
+                        f"obligation, got '{ob_obj.obligation_type}' on {ob_id}."
                     )
                 if tx.transaction_type in ("refund_full", "refund_partial") and ob_obj.obligation_type not in (
                     "refund_pending",
@@ -2347,23 +2366,58 @@ def build_accounting_preview(
                         f"Posted refund '{tx.transaction_type}' can only settle 'refund_pending' or "
                         f"'chargeback_claim' obligations, got '{ob_obj.obligation_type}' on {ob_id}."
                     )
+                if ob_obj.obligation_type == "customer_prepayment" and not (tx.cancellation_policy or ob_obj.policy_terms):
+                    report.add_error(
+                        f"Settling customer_prepayment obligation '{ob_id}' requires an explicit cancellation_policy."
+                    )
                 total_settled_this_tx = quantize_money(total_settled_this_tx + amt)
                 if ev_kind == "settlement":
                     total_mit_cash_settled = quantize_money(total_mit_cash_settled + amt)
                 key = (orig_tid, ob_id)
-                if is_rev:
+                if ev_kind == "reversal":
                     if amt > ob_obj.settled_amount:
                         report.add_error(
                             f"Reversal amount ({amt:.2f} {ob_obj.currency}) exceeds settled balance "
                             f"({ob_obj.settled_amount:.2f} {ob_obj.currency}) on {ob_id}."
                         )
-                elif not is_deny:
+                elif ev_kind not in ("denial", "capitalized_interest", "waiver", "revision"):
                     applied_by_ob[key] = quantize_money(applied_by_ob.get(key, ZERO) + amt)
                     if applied_by_ob[key] > ob_obj.remaining_amount:
                         report.add_error(
                             f"Settlement amount ({applied_by_ob[key]:.2f} {ob_obj.currency}) exceeds "
                             f"remaining balance ({ob_obj.remaining_amount:.2f} {ob_obj.currency}) on {ob_id}."
                         )
+            # Bilateral debt offset conservation check (Scenario 067)
+            offset_rec_sum = ZERO
+            offset_pay_sum = ZERO
+            has_offset = False
+            for st in settlement_targets:
+                if str(st.get("event_type") or "").strip().lower() != "offset":
+                    continue
+                has_offset = True
+                orig_tid_o = normalize_tx_id(str(st.get("original_tx_id") or ""))
+                ob_id_o = str(st.get("obligation_id") or "").strip()
+                m_o = next(
+                    (
+                        o for o in all_obs_preview
+                        if normalize_tx_id(str(o["transaction_id"])) == orig_tid_o
+                        and o["obligation"].obligation_id == ob_id_o
+                    ),
+                    None,
+                )
+                if m_o is None:
+                    continue
+                otype = m_o["obligation"].obligation_type
+                oamt = quantize_money(st.get("amount") or ZERO)
+                if otype in ("receivable_shared", "subscription_shared", "loan_receivable", "deposit_recoverable", "insurance_claim_receivable"):
+                    offset_rec_sum = quantize_money(offset_rec_sum + oamt)
+                elif otype in ("payable_shared", "loan_payable", "installment_payable", "advance_held", "deposit_repayable", "customer_prepayment"):
+                    offset_pay_sum = quantize_money(offset_pay_sum + oamt)
+            if has_offset and offset_rec_sum != offset_pay_sum:
+                report.add_error(
+                    f"Bilateral offset imbalance: receivable offset ({offset_rec_sum:.2f}) != "
+                    f"payable offset ({offset_pay_sum:.2f}). Both sides must match to the cent."
+                )
             if (
                 tx.transaction_type == "money_in_transit_received"
                 and not has_mit_cross_currency
@@ -3241,6 +3295,18 @@ def commit_transaction(
                         is_denial=bool(st.get("is_denial", False)),
                         allow_cross_currency=bool(st.get("allow_cross_currency", False)),
                         note=str(st.get("note") or ""),
+                        event_type=st.get("event_type"),
+                        rejected_claim_personal_cost=bool(st.get("rejected_claim_personal_cost", False)),
+                        revised_original_amount=(
+                            quantize_money(st["revised_original_amount"])
+                            if st.get("revised_original_amount") is not None
+                            else None
+                        ),
+                        unearned_forecast_interest=(
+                            quantize_money(st["unearned_forecast_interest"])
+                            if st.get("unearned_forecast_interest") is not None
+                            else None
+                        ),
                     )
                     settlement_results.append(res)
                     _emit_step(f"AFTER_SETTLEMENT_UPDATE_{st_idx}")

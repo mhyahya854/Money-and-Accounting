@@ -17,7 +17,7 @@ This document is the single authoritative classification list for the Money and 
 | # | Category | Status | Subcategories |
 |---|---|---|---|
 | 1 | Basic Needs | Approved | Groceries, Fruit, Vegetables, Rice, Grains, Wheat, Spices, Meat, Dairy, Drinking Water, Toiletries |
-| 2 | Housing | Approved | Rent, Electricity, Water, Gas, Maintenance |
+| 2 | Housing | Approved | Rent, Electricity, Water, Gas, Maintenance, Property Insurance, Escrow |
 | 3 | Travel | Approved | Flights, Hotels, Visas, Travel Insurance, Baggage |
 | 4 | Transportation | Approved | Fuel, Taxi, Bus, Train, Parking, Vehicle Maintenance |
 | 5 | Dining | Approved | Restaurants, Cafés, Takeaway, Food Delivery |
@@ -29,14 +29,15 @@ This document is the single authoritative classification list for the Money and 
 | 11 | Subscriptions | Approved | Software, AI, Cloud Storage, Entertainment |
 | 12 | Entertainment | Approved | Cinema, Games, Music, Events |
 | 13 | Personal Care | Approved | Haircuts, Skincare, Grooming |
-| 14 | Income | Approved | Regular Allowance, Additional Allowance, Salary |
+| 14 | Income | Approved | Regular Allowance, Additional Allowance, Salary, Interest Income, Freelance / Earned Revenue, Cashback & Rewards, Payroll Deductions |
 | 15 | Gifts | Approved | Monetary Gift, Physical Gift, Gifted Purchase |
 | 16 | Shared Payments | Approved | Advance, Reimbursement, Settlement |
 | 17 | Loans | Approved | Lent, Borrowed, Repayment |
 | 18 | Transfers | Approved | Internal Transfer, Currency Exchange, Cash Withdrawal, Cash Deposit, Money in Transit |
-| 19 | Financial Charges | Approved | Bank Fees, Conversion Fees |
+| 19 | Financial Charges | Approved | Bank Fees, Conversion Fees, Interest, Late Fees, Origination Fees, Platform Fees, Gift Card Expiry |
 | 20 | Refunds | Approved | Full Refund, Partial Refund, Pending Refund |
 | 21 | Refundable Deposits | **Provisional — Pending Review** | Deposit Paid, Deposit Returned, Deposit Forfeited, Deposit Received |
+| 22 | Cash Reconciliation | **Provisional — Pending Review** | Cash Discrepancy |
 
 ---
 
@@ -67,6 +68,8 @@ Accommodation, utilities, and upkeep of living quarters.
 - **Water**: Municipal or building water utility bills (distinct from bottled Drinking Water).
 - **Gas**: Cooking gas cylinders, piped gas, and heating gas bills.
 - **Maintenance**: Repairs, plumbing, electrical fixes, light bulbs, locks, cleaning supplies for residence upkeep, and housing maintenance fees.
+- **Property Insurance**: Homeowners, renters, or mortgaged-property insurance premiums (including payouts made from mortgage escrow).
+- **Escrow**: Mortgage or housing escrow reserve transfers held for property taxes or insurance (non-expenditure reserve movement until paid out).
 
 ### Travel
 
@@ -174,6 +177,10 @@ Inflows that represent genuine personal income (excludes opening balances, inter
 - **Regular Allowance**: Recurring primary allowance that may open a new income cycle upon explicit owner confirmation.
 - **Additional Allowance**: Extra or one-off allowance (such as travel money or supplementary support) that does **not** automatically start a new income cycle.
 - **Salary**: Earned wages, stipends, internship pay, or employment income.
+- **Interest Income**: Bank savings interest, trailing account interest, or deposit interest earned.
+- **Freelance / Earned Revenue**: Client service payments, freelance invoices, or earned contract revenue.
+- **Cashback & Rewards**: Delayed card/app cashback or statement reward credits distinct from point-of-sale discounts.
+- **Payroll Deductions**: Withheld payroll tax, pension, and insurance deduction lines reconciling gross pay to net bank deposit.
 
 ### Gifts
 
@@ -215,6 +222,11 @@ Direct banking, card, remittance, and currency-conversion charges (these **are**
 
 - **Bank Fees**: Account maintenance fees, ATM fees, transfer fees, card fees, and bank service charges.
 - **Conversion Fees**: Explicit foreign exchange or currency conversion fees charged during transfers or foreign-currency purchases.
+- **Interest**: Credit card interest, bank overdraft interest, loan interest, and financing charges distinct from principal.
+- **Late Fees**: Overdue payment charges, late rent penalties, and loan late charges.
+- **Origination Fees**: Upfront loan origination, disbursement, or balance-transfer fees.
+- **Platform Fees**: Payment-processor or marketplace payout fees withheld from freelance/earned revenue.
+- **Gift Card Expiry**: Unredeemed value lost when a discounted or purchased gift card expires (breakage).
 
 ### Refunds
 
@@ -232,3 +244,9 @@ Reversals of prior purchases (reduces original expenditure; not ordinary new inc
 - **Deposit Returned**: Refundable deposit returned to the owner's account, settling the corresponding recoverable obligation (not personal income).
 - **Deposit Forfeited**: Previously paid deposit (or portion thereof) permanently withheld or forfeited, converting the non-recoverable portion into a recorded loss/expense.
 - **Deposit Received**: Refundable deposit held on behalf of another party; tracked as a repayable obligation rather than personal income while repayable.
+
+### Cash Reconciliation
+
+> **Provisional Classification — Flagged for Owner Review:** Explicitly approved cash-count adjustments reconciling physical cash on hand with the ledger without fabricating a merchant purchase.
+
+- **Cash Discrepancy**: Explicitly owner-approved physical cash overage or shortage with no merchant receipt.

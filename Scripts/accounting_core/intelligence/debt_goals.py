@@ -91,11 +91,14 @@ _OBLIGATION_CATEGORY_LABEL = {
     "refund_pending": "pending_refund",
     "recovery_claim": "recovery_claim",
     "chargeback_claim": "chargeback_dispute",
+    "insurance_claim_receivable": "insurance_claim",
     "payable_shared": "reimbursement_payable",
     "loan_payable": "loan_borrowed",
+    "installment_payable": "installment_plan",
     "advance_held": "advance_held_for_others",
     "deposit_repayable": "refundable_deposit_held",
     "provisional_credit": "provisional_credit_held",
+    "customer_prepayment": "customer_prepayment_held",
     "treat": "treat_no_repayment",
 }
 
@@ -162,6 +165,43 @@ def _serialize_obligation_item(
         "is_cross_currency": ccy != parent_ccy,
         "original_amount": money_str(st.original_amount),
         "settled_amount": money_str(st.settled_amount),
+        **(
+            {"capitalized_interest_amount": money_str(st.capitalized_interest_amount)}
+            if st.capitalized_interest_amount > D_ZERO
+            else {}
+        ),
+        **(
+            {"non_cash_settled_amount": money_str(st.non_cash_settled_amount)}
+            if st.non_cash_settled_amount > D_ZERO
+            else {}
+        ),
+        **(
+            {"overpayment_due_back": money_str(st.overpayment_due_back)}
+            if st.overpayment_due_back > D_ZERO
+            else {}
+        ),
+        **(
+            {
+                "disputed_amount": money_str(st.disputed_amount),
+                "undisputed_remaining": money_str(max(D_ZERO, q2(st.remaining_amount - st.disputed_amount))),
+                "disputed_item_ids": list(ob.disputed_item_ids),
+            }
+            if st.disputed_amount > D_ZERO
+            else {}
+        ),
+        **({"rate_history": list(ob.rate_history)} if ob.rate_history else {}),
+        **({"schedule_amendments": list(ob.schedule_amendments)} if ob.schedule_amendments else {}),
+        **(
+            {"unearned_forecast_interest": money_str(ob.unearned_forecast_interest)}
+            if ob.unearned_forecast_interest is not None
+            else {}
+        ),
+        **(
+            {"revised_original_amount": money_str(ob.revised_original_amount)}
+            if ob.revised_original_amount is not None
+            else {}
+        ),
+        **({"policy_terms": ob.policy_terms} if ob.policy_terms else {}),
         "forfeited_amount": money_str(st.forfeited_amount),
         "written_off_amount": money_str(st.written_off_amount),
         "dated_forfeited_amount": money_str(st.dated_forfeited_amount),
@@ -496,6 +536,18 @@ def analyze_debts(
                 elif sort_key < ob_heap[0].sort_key:
                     heapq.heapreplace(ob_heap, _MaxHeapEntry(sort_key, (e, ob, st, cat_label, direction)))
 
+    # Surface Credit Card liabilities/credit balances & Bank overdrafts distinctly per currency (041-046, 049)
+    acct_snap = dataset.currency_balance_snapshot(active_only=True, as_of_date=eff_as_of)
+    for s_ccy, s_info in acct_snap.items():
+        if ccy_filter and s_ccy != ccy_filter:
+            continue
+        if (
+            s_info.get("credit_card_liability", D_ZERO) > D_ZERO
+            or s_info.get("credit_card_credit_balance", D_ZERO) > D_ZERO
+            or s_info.get("bank_overdraft_liability", D_ZERO) > D_ZERO
+        ):
+            _ensure_ccy(s_ccy)
+
     currencies_out: Dict[str, Any] = {}
     charts_out: Dict[str, Any] = {}
     all_uncertainty_disclosures: List[Dict[str, Any]] = []
@@ -572,12 +624,20 @@ def analyze_debts(
         all_uncertainty_disclosures.extend(slot["uncertainty_disclosures"])
         all_replayed_events.extend(slot["replayed_events_detected"])
 
+        cc_liab = q2((acct_snap.get(ccy) or {}).get("credit_card_liability", D_ZERO))
+        cc_cred = q2((acct_snap.get(ccy) or {}).get("credit_card_credit_balance", D_ZERO))
+        od_liab = q2((acct_snap.get(ccy) or {}).get("bank_overdraft_liability", D_ZERO))
+
         currencies_out[ccy] = {
             "currency": ccy,
             "summary": {
                 "owed_to_owner_open": money_str(owed_open),
                 "owner_owes_open": money_str(owes_open),
                 "held_funds_for_others_open": money_str(held_open),
+                "credit_card_liabilities_open": money_str(cc_liab),
+                "credit_card_credit_balance": money_str(cc_cred),
+                "bank_overdraft_open": money_str(od_liab),
+                "total_owner_liabilities_incl_accounts": money_str(q2(owes_open + cc_liab + od_liab)),
                 "net_position_for_owner": money_str(net_debt_pos),
                 "net_position_is_informational": True,
                 "overdue_receivables": money_str(q2(slot["overdue_receivables"])),
@@ -2412,6 +2472,18 @@ def analyze_savings_goals(
     goals_by_ccy: Dict[str, List[SavingsGoalPointInTimeState]] = defaultdict(list)
     for g in resolved_goals:
         goals_by_ccy[g.currency].append(g)
+
+    # Surface Credit Card liabilities/credit balances & Bank overdrafts distinctly per currency (041-046, 049)
+    acct_snap = dataset.currency_balance_snapshot(active_only=True, as_of_date=eff_as_of)
+    for s_ccy, s_info in acct_snap.items():
+        if ccy_filter and s_ccy != ccy_filter:
+            continue
+        if (
+            s_info.get("credit_card_liability", D_ZERO) > D_ZERO
+            or s_info.get("credit_card_credit_balance", D_ZERO) > D_ZERO
+            or s_info.get("bank_overdraft_liability", D_ZERO) > D_ZERO
+        ):
+            _ensure_ccy(s_ccy)
 
     currencies_out: Dict[str, Any] = {}
     charts_out: Dict[str, Any] = {}

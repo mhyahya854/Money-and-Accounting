@@ -420,6 +420,41 @@ TRANSACTION_TYPES = {
         "default_category": "Financial Charges",
         "default_subcategory": "Bank Fees",
     },
+    "income_reversal": {
+        "label": "Income / Reward Clawback or Reversal",
+        "flow": "outgoing",
+        "table_theme": "outgoing",
+        "default_category": "Income",
+        "default_subcategory": "Salary",
+    },
+    "cashback_reward": {
+        "label": "Cashback / Statement Reward Credit",
+        "flow": "incoming",
+        "table_theme": "incoming",
+        "default_category": "Income",
+        "default_subcategory": "Cashback & Rewards",
+    },
+    "cash_reconciliation": {
+        "label": "Approved Physical Cash Count Discrepancy",
+        "flow": "outgoing",
+        "table_theme": "non_monetary",
+        "default_category": "Cash Reconciliation",
+        "default_subcategory": "Cash Discrepancy",
+    },
+    "opening_obligation": {
+        "label": "Pre-Start Open Obligation Carry-In",
+        "flow": "non_monetary",
+        "table_theme": "non_monetary",
+        "default_category": "Loans",
+        "default_subcategory": "Borrowed",
+    },
+    "obligation_adjustment": {
+        "label": "Auditable Non-Monetary Obligation Adjustment",
+        "flow": "non_monetary",
+        "table_theme": "non_monetary",
+        "default_category": "Shared Payments",
+        "default_subcategory": "Settlement",
+    },
     "financial_charge": {
         "label": "Financial Charge / Bank or Conversion Fee",
         "flow": "outgoing",
@@ -500,6 +535,8 @@ SETTLEMENT_COLORS = {
     "NO REPAYMENT REQUIRED": {"fill": "E0E0E0", "text": "37474F", "border": "9E9E9E"},
     "DENIED": {"fill": "FFCDD2", "text": "8E0000", "border": "C9747C"},
     "DISPUTED": {"fill": "FFF5C0", "text": "735900", "border": "CBB44C"},
+    "NOVATED": {"fill": "E0E0E0", "text": "37474F", "border": "9E9E9E"},
+    "OVERPAID": {"fill": "FFCDD2", "text": "8E0000", "border": "C9747C"},
 }
 
 CLOSED_OBLIGATION_STATUSES = frozenset(
@@ -508,6 +545,7 @@ CLOSED_OBLIGATION_STATUSES = frozenset(
         "FORFEITED",
         "WRITTEN OFF",
         "FORFEITED / WRITTEN OFF",
+        "NOVATED",
         "TREAT",
         "NO REPAYMENT REQUIRED",
     }

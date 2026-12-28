@@ -95,6 +95,50 @@ _OB_ADJ_FORF_TAG = "[FORFEITED]"
 _OB_ADJ_WOFF_TAG = "[WRITTEN OFF]"
 _OB_ADJ_REV_TAG = "[REVERSAL]"
 _OB_ADJ_DENY_TAG = "[DENIAL]"
+_OB_ADJ_CAPINT_TAG = "[CAP-INT]"
+_OB_ADJ_NOV_TAG = "[NOVATION]"
+_OB_ADJ_OFFSET_TAG = "[OFFSET]"
+_OB_ADJ_DIRECT3P_TAG = "[DIRECT-3P]"
+_OB_ADJ_DEPAPP_TAG = "[DEP-APPLIED]"
+_OB_ADJ_WAIVER_TAG = "[WAIVER]"
+_OB_ADJ_REVAMT_TAG = "[REVISION]"
+_OB_REVISED_ORIG_RE = re.compile(r"\s*\[Revised:\s*([0-9]+(?:\.[0-9]+)?)\]")
+_OB_DISPUTED_RE = re.compile(r"\s*\[Disputed:\s*([0-9]+(?:\.[0-9]+)?)\]")
+_OB_WAIVED_FC_RE = re.compile(r"\s*\[WaivedForecast:\s*([0-9]+(?:\.[0-9]+)?)\]")
+_OB_REJECTED_PERS_TAG = "[RejectedPersonal]"
+
+_OB_SUBROW_TAG_TO_EVENT: Tuple[Tuple[str, str], ...] = (
+    (_OB_ADJ_FORF_TAG, "forfeiture"),
+    (_OB_ADJ_WOFF_TAG, "write_off"),
+    (_OB_ADJ_REV_TAG, "reversal"),
+    (_OB_ADJ_DENY_TAG, "denial"),
+    (_OB_ADJ_CAPINT_TAG, "capitalized_interest"),
+    (_OB_ADJ_NOV_TAG, "novation"),
+    (_OB_ADJ_OFFSET_TAG, "offset"),
+    (_OB_ADJ_DIRECT3P_TAG, "direct_third_party"),
+    (_OB_ADJ_DEPAPP_TAG, "deposit_applied"),
+    (_OB_ADJ_WAIVER_TAG, "waiver"),
+    (_OB_ADJ_REVAMT_TAG, "revision"),
+)
+
+_OB_EVENT_TO_SUBROW_TAG: Dict[str, str] = {ev: tag for tag, ev in _OB_SUBROW_TAG_TO_EVENT}
+
+
+def _parse_obligation_subrow_event_type(col_b_text: str) -> str:
+    for tag, ev in _OB_SUBROW_TAG_TO_EVENT:
+        if tag in col_b_text:
+            return ev
+    return "settlement"
+
+
+def _item_cash_contribution_sign(component_type: Optional[str]) -> int:
+    """Return +1 for standard items, -1 for deductions (payroll/origination/platform), 0 for non-cash/financed."""
+    c = (component_type or "").strip().lower()
+    if c == "deduction":
+        return -1
+    if c in ("non_cash_redemption", "financed_principal"):
+        return 0
+    return 1
 
 
 # Neutral fixed technical OOXML/ZIP timestamp epoch for deterministic workbook serialization.
@@ -772,11 +816,19 @@ def verify_transaction_math(tx: TransactionRecord) -> ValidationReport:
                         f"Item {item.item_id} math mismatch (unknown tax): base({expected_final}) != final({final_p})."
                     )
 
-        calc_final_sum += final_p
-        if tx.flow_direction == "outgoing":
-            running = quantize_money(running - final_p)
-        elif tx.flow_direction == "incoming":
-            running = quantize_money(running + final_p)
+        comp_sign = _item_cash_contribution_sign(item.component_type)
+        if comp_sign == 1:
+            calc_final_sum += final_p
+            if tx.flow_direction == "outgoing":
+                running = quantize_money(running - final_p)
+            elif tx.flow_direction == "incoming":
+                running = quantize_money(running + final_p)
+        elif comp_sign == -1:
+            calc_final_sum -= final_p
+            if tx.flow_direction == "outgoing":
+                running = quantize_money(running + final_p)
+            elif tx.flow_direction == "incoming":
+                running = quantize_money(running - final_p)
         item.running_balance = running
 
     calc_final_sum = quantize_money(calc_final_sum)
@@ -958,6 +1010,8 @@ def _item_secondary_note(tx: TransactionRecord, item: TransactionItem) -> Option
         parts.append(f"barcode={item.barcode}")
     if item.comparison_tier and item.comparison_tier != "exact":
         parts.append(f"tier={item.comparison_tier}")
+    if item.component_type:
+        parts.append(f"comp={item.component_type}")
     return " | ".join(parts) if parts else None
 
 
@@ -1156,7 +1210,17 @@ def _write_tx_item_rows(
 
         bal_c = ws.cell(r1, 8)
         prev_h = f"H{r_before}" if item_idx == 0 else f"H{item_first_rows[item_idx - 1]}"
-        if tx.flow_direction == "outgoing":
+        comp_sign = _item_cash_contribution_sign(item.component_type)
+        if comp_sign == 0:
+            bal_c.value = f"={prev_h}"
+        elif comp_sign == -1:
+            if tx.flow_direction == "outgoing":
+                bal_c.value = f"={prev_h}+G{r1}"
+            elif tx.flow_direction == "incoming":
+                bal_c.value = f"={prev_h}-G{r1}"
+            else:
+                bal_c.value = f"={prev_h}"
+        elif tx.flow_direction == "outgoing":
             bal_c.value = f"={prev_h}-G{r1}"
         elif tx.flow_direction == "incoming":
             bal_c.value = f"={prev_h}+G{r1}"
@@ -1264,11 +1328,17 @@ def _write_tx_total_rows(
             tr2, 6, f"Receipt rounding adjustment: {quantize_money(tx.receipt_rounding_adjustment):+.2f} {tx.currency}"
         ).font = _F_8_ITALIC_MUTED
 
-    final_refs = ",".join(f"G{r}" for r in item_first_rows)
+    pos_refs = [f"G{r}" for r, it in zip(item_first_rows, tx.items) if _item_cash_contribution_sign(it.component_type) == 1]
+    ded_refs = [f"G{r}" for r, it in zip(item_first_rows, tx.items) if _item_cash_contribution_sign(it.component_type) == -1]
     pre_refs = ",".join(f"G{r}" for r in item_pretax_rows)
     tax_refs = ",".join(f"G{r}" for r in item_tax_rows)
 
-    tot_final_formula = f"=SUM({final_refs})"
+    if not ded_refs and len(pos_refs) == len(item_first_rows):
+        tot_final_formula = f"=SUM({','.join(pos_refs)})"
+    else:
+        pos_part = f"SUM({','.join(pos_refs)})" if pos_refs else "0"
+        ded_part = f"-SUM({','.join(ded_refs)})" if ded_refs else ""
+        tot_final_formula = f"={pos_part}{ded_part}"
     if tx.receipt_rounding_adjustment != ZERO:
         sign = "+" if tx.receipt_rounding_adjustment > ZERO else ""
         tot_final_formula += f"{sign}{quantize_money(tx.receipt_rounding_adjustment):.2f}"
@@ -1575,7 +1645,19 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
     c_st.font, c_st.alignment = ob_bold, _AL_CENTER
 
     ws.merge_cells(start_row=r, start_column=5, end_row=r, end_column=6)
-    summary_cell_txt = f"{ob.render_status_text()}{_format_due_log_tag(ob.due_date_history)}"
+    rev_tag = (
+        f" [Revised: {quantize_money(ob.revised_original_amount):.2f}]"
+        if ob.revised_original_amount is not None
+        else ""
+    )
+    disp_tag = f" [Disputed: {quantize_money(ob.disputed_amount):.2f}]" if ob.disputed_amount > ZERO else ""
+    waiv_tag = (
+        f" [WaivedForecast: {quantize_money(ob.unearned_forecast_interest):.2f}]"
+        if ob.unearned_forecast_interest is not None
+        else ""
+    )
+    rej_tag = f" {_OB_REJECTED_PERS_TAG}" if ob.rejected_claim_personal_cost else ""
+    summary_cell_txt = f"{ob.render_status_text()}{rev_tag}{disp_tag}{waiv_tag}{rej_tag}{_format_due_log_tag(ob.due_date_history)}"
     c_sum = set_text_cell(ws, r, 5, summary_cell_txt)
     c_sum.font, c_sum.alignment = ob_bold, _AL_LEFT_WRAP
 
@@ -1650,6 +1732,28 @@ def _write_obligation_block(ws, start_row: int, ob: ObligationRecord) -> int:
             b_label = f"↳ {_OB_ADJ_DENY_TAG} Tx {ev.settlement_tx_id}"
             default_desc = f"Denied via Transaction {ev.settlement_tx_id}"
             cell_num = decimal_to_excel_number(ZERO)
+        elif ev.event_type == "capitalized_interest":
+            b_label = f"↳ {_OB_ADJ_CAPINT_TAG} Tx {ev.settlement_tx_id}"
+            default_desc = f"Capitalized interest via Transaction {ev.settlement_tx_id}"
+            cell_num = decimal_to_excel_number(-ev.amount)
+        elif ev.event_type in ("novation", "offset", "direct_third_party", "deposit_applied"):
+            tag = _OB_EVENT_TO_SUBROW_TAG[ev.event_type]
+            b_label = f"↳ {tag} Tx {ev.settlement_tx_id}"
+            default_desc = f"{ev.event_type.replace('_', ' ').title()} via Transaction {ev.settlement_tx_id}"
+            cell_num = decimal_to_excel_number(ev.amount)
+        elif ev.event_type == "waiver":
+            b_label = f"↳ {_OB_ADJ_WAIVER_TAG} Tx {ev.settlement_tx_id}"
+            default_desc = f"Unearned charge waived via Transaction {ev.settlement_tx_id}"
+            cell_num = decimal_to_excel_number(ZERO)
+        elif ev.event_type == "revision":
+            b_label = f"↳ {_OB_ADJ_REVAMT_TAG} Tx {ev.settlement_tx_id}"
+            default_desc = f"Estimated obligation revised via Transaction {ev.settlement_tx_id}"
+            rev_delta = (
+                quantize_money(ob.original_amount - ob.revised_original_amount)
+                if ob.revised_original_amount is not None
+                else ZERO
+            )
+            cell_num = decimal_to_excel_number(rev_delta)
         else:
             b_label = f"↳ Tx {ev.settlement_tx_id}"
             default_desc = f"Settlement payment via Transaction {ev.settlement_tx_id}"
@@ -2010,6 +2114,7 @@ def _parse_item_note(note_text: Optional[str], default_tax_mode: str) -> Dict[st
         "unit_of_measure": None,
         "barcode": None,
         "comparison_tier": "exact",
+        "component_type": None,
     }
     if not note_text:
         return res
@@ -2061,6 +2166,9 @@ def _parse_item_note(note_text: Optional[str], default_tax_mode: str) -> Dict[st
             continue
         if s.startswith("tier="):
             res["comparison_tier"] = s[5:].strip() or "exact"
+            continue
+        if s.startswith("comp="):
+            res["component_type"] = s[5:].strip() or None
             continue
         user_parts.append(s)
     res["clean_note"] = " | ".join(user_parts) if user_parts else None
@@ -2310,16 +2418,7 @@ def _parse_block_obligations(
             sb = str(ws.cell(sr, 2).value or "").strip()
             if not sb.startswith("↳"):
                 break
-            if _OB_ADJ_FORF_TAG in sb:
-                ev_type = "forfeiture"
-            elif _OB_ADJ_WOFF_TAG in sb:
-                ev_type = "write_off"
-            elif _OB_ADJ_REV_TAG in sb:
-                ev_type = "reversal"
-            elif _OB_ADJ_DENY_TAG in sb:
-                ev_type = "denial"
-            else:
-                ev_type = "settlement"
+            ev_type = _parse_obligation_subrow_event_type(sb)
             m_stx = REP_TX_RE.search(sb)
             s_tx_id = m_stx.group(1) if m_stx else sb.lstrip("↳").strip()
             dt_tm = str(ws.cell(sr, 3).value or "").strip().split()
@@ -2371,7 +2470,14 @@ def _parse_block_obligations(
         sum_rep_net = max(ZERO, quantize_money(sum_rep - dated_rev))
         dated_forf = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "forfeiture"), ZERO))
         dated_wo = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "write_off"), ZERO))
-        sum_all_sub = quantize_money(sum_rep_net + dated_forf + dated_wo)
+        dated_cap = quantize_money(sum((a.amount for a in adjustments_list if a.event_type == "capitalized_interest"), ZERO))
+        dated_non_cash = quantize_money(
+            sum((a.amount for a in adjustments_list if a.event_type in ("novation", "offset", "direct_third_party", "deposit_applied")), ZERO)
+        )
+        m_rev_orig = _OB_REVISED_ORIG_RE.search(summary_txt)
+        parsed_revised_orig = quantize_money(m_rev_orig.group(1)) if m_rev_orig else None
+        rev_col_i = quantize_money(orig_amt_d - parsed_revised_orig) if parsed_revised_orig is not None else ZERO
+        sum_all_sub = quantize_money(sum_rep_net + dated_non_cash + dated_forf + dated_wo - dated_cap + rev_col_i)
         settled_tot_d = quantize_money(settled_v if settled_v is not None else sum_all_sub)
         extra_loss = max(ZERO, quantize_money(settled_tot_d - sum_all_sub))
         m_forf = _OB_FORFEITED_RE.search(summary_txt)
@@ -2418,6 +2524,19 @@ def _parse_block_obligations(
         if m_due_log:
             parsed_due_history = _parse_due_log_tag(m_due_log.group(1))
             clean_summary_txt = _OB_DUE_LOG_RE.sub("", clean_summary_txt).strip()
+        if m_rev_orig:
+            clean_summary_txt = _OB_REVISED_ORIG_RE.sub("", clean_summary_txt).strip()
+        m_disp = _OB_DISPUTED_RE.search(clean_summary_txt)
+        parsed_disputed = quantize_money(m_disp.group(1)) if m_disp else ZERO
+        if m_disp:
+            clean_summary_txt = _OB_DISPUTED_RE.sub("", clean_summary_txt).strip()
+        m_waiv = _OB_WAIVED_FC_RE.search(clean_summary_txt)
+        parsed_waived_fc = quantize_money(m_waiv.group(1)) if m_waiv else None
+        if m_waiv:
+            clean_summary_txt = _OB_WAIVED_FC_RE.sub("", clean_summary_txt).strip()
+        parsed_rej_pers = _OB_REJECTED_PERS_TAG in clean_summary_txt
+        if parsed_rej_pers:
+            clean_summary_txt = clean_summary_txt.replace(_OB_REJECTED_PERS_TAG, "").strip()
 
         m_due = _OB_DUE_DATE_RE.search(clean_summary_txt)
         parsed_due_date: Optional[str] = None
@@ -2448,6 +2567,10 @@ def _parse_block_obligations(
                 "settlements": settlements_list,
                 "adjustments": adjustments_list,
                 "due_date_history": parsed_due_history,
+                "revised_original_amount": parsed_revised_orig,
+                "disputed_amount": parsed_disputed,
+                "unearned_forecast_interest": parsed_waived_fc,
+                "rejected_claim_personal_cost": parsed_rej_pers,
             }
         )
     return parsed
@@ -2628,6 +2751,7 @@ def parse_canonical_workbook(
                                 original_amount=note_info["orig_amt"],
                                 running_balance=quantize_money(run_bal_v) if run_bal_v is not None else None,
                                 note=note_info["clean_note"],
+                                component_type=note_info["component_type"],
                             )
                         )
                         rr += 3
@@ -2695,6 +2819,10 @@ def parse_canonical_workbook(
                         due_date=ob_d["due_date"],
                         adjustments=ob_d["adjustments"],
                         due_date_history=ob_d["due_date_history"],
+                        revised_original_amount=ob_d.get("revised_original_amount"),
+                        disputed_amount=ob_d.get("disputed_amount", ZERO),
+                        unearned_forecast_interest=ob_d.get("unearned_forecast_interest"),
+                        rejected_claim_personal_cost=bool(ob_d.get("rejected_claim_personal_cost", False)),
                     )
                     ob_rec.refresh_status()
                     obligations.append(ob_rec)
@@ -3273,11 +3401,19 @@ def verify_workbook_block_formula_semantics(
                                     f"pre_tax({pre_d:.2f}) + tax({tax_d:.2f}) - disc({disc_v:.2f}) + svc({svc_v:.2f}) = {exp_item_final:.2f}.",
                                 )
 
-                        item_final_sum += f_val
-                        if flow == "outgoing":
-                            running = quantize_money(running - f_val)
-                        elif flow == "incoming":
-                            running = quantize_money(running + f_val)
+                        comp_sign = _item_cash_contribution_sign(note_info.get("component_type"))
+                        if comp_sign == 1:
+                            item_final_sum += f_val
+                            if flow == "outgoing":
+                                running = quantize_money(running - f_val)
+                            elif flow == "incoming":
+                                running = quantize_money(running + f_val)
+                        elif comp_sign == -1:
+                            item_final_sum -= f_val
+                            if flow == "outgoing":
+                                running = quantize_money(running + f_val)
+                            elif flow == "incoming":
+                                running = quantize_money(running - f_val)
 
                         if run_raw is None or quantize_money(run_raw) != running:
                             _add_tx_err(
@@ -3346,11 +3482,7 @@ def verify_workbook_block_formula_semantics(
                         sb_chk = str(ws.cell(sr_chk, 2).value or "").strip()
                         if not sb_chk.startswith("↳"):
                             break
-                        ev_k = (
-                            "forfeiture"
-                            if _OB_ADJ_FORF_TAG in sb_chk
-                            else ("write_off" if _OB_ADJ_WOFF_TAG in sb_chk else "settlement")
-                        )
+                        ev_k = _parse_obligation_subrow_event_type(sb_chk)
                         m_stx_chk = REP_TX_RE.search(sb_chk)
                         stx_chk = m_stx_chk.group(1) if m_stx_chk else sb_chk.lstrip("↳").strip()
                         if stx_chk:

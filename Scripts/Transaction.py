@@ -1044,6 +1044,8 @@ def build_transaction_from_payload(
                     ),
                     note=raw_item.get("note"),
                     product_group_key=raw_item.get("product_group_key"),
+                    service_date=raw_item.get("service_date") or None,
+                    component_type=raw_item.get("component_type") or None,
                 )
             )
 
@@ -1170,6 +1172,11 @@ def build_transaction_from_payload(
             summary_text=str(ob_raw.get("summary_text") or ""),
             due_date=ob_due,
             due_date_history=ob_dh,
+            disputed_amount=quantize_money(ob_raw.get("disputed_amount") or ZERO),
+            disputed_item_ids=list(ob_raw.get("disputed_item_ids") or []),
+            rate_history=list(ob_raw.get("rate_history") or []),
+            schedule_amendments=list(ob_raw.get("schedule_amendments") or []),
+            policy_terms=ob_raw.get("policy_terms") or None,
         )
         ob.refresh_status()
         obligations.append(ob)
@@ -1299,6 +1306,18 @@ def build_transaction_from_payload(
         refund_allocations=list(payload.get("refund_allocations") or []),
         instruction_reference=payload.get("instruction_reference") or None,
         cross_date_sweep=bool(payload.get("cross_date_sweep", False)),
+        cancellation_policy=payload.get("cancellation_policy") or None,
+        gift_card_cost_basis=(
+            quantize_money(payload["gift_card_cost_basis"])
+            if payload.get("gift_card_cost_basis") is not None
+            else None
+        ),
+        gift_card_face_value=(
+            quantize_money(payload["gift_card_face_value"])
+            if payload.get("gift_card_face_value") is not None
+            else None
+        ),
+        shared_split_details=dict(payload["shared_split_details"]) if payload.get("shared_split_details") else None,
         flow_direction=flow,
         related_transaction_ids=list(payload.get("related_transaction_ids") or []),
         obligations=obligations,

@@ -288,6 +288,7 @@ def validate_multi_leg_event(
     fee_legs: List[TransactionRecord] = []
     payment_legs: List[TransactionRecord] = []
     refund_legs: List[TransactionRecord] = []
+    income_legs: List[TransactionRecord] = []
 
     expected_acc_set = sorted(str(l.account_id or "").strip().upper() for l in legs)
 
@@ -429,19 +430,35 @@ def validate_multi_leg_event(
                     f"balance_before ({leg.balance_before:.2f}) + {amt:.2f} ({exp_after:.2f})."
                 )
             refund_legs.append(leg)
+        elif role == "income":
+            if leg.flow_direction != "incoming":
+                errors.append(f"{label}: split income leg must have flow_direction='incoming', got '{leg.flow_direction}'.")
+            exp_after = quantize_money(leg.balance_before + amt)
+            if quantize_money(leg.balance_after) != exp_after:
+                errors.append(
+                    f"{label}: balance_after ({leg.balance_after:.2f}) != "
+                    f"balance_before ({leg.balance_before:.2f}) + {amt:.2f} ({exp_after:.2f})."
+                )
+            income_legs.append(leg)
 
-    # Split-tender purchase (role="payment") or split-tender refund (role="refund") (Scenario 026)
+    # Split-tender purchase (role="payment"), split-tender refund (role="refund"), or split salary (role="income") (026, 084)
     if payment_legs:
-        if sources or dests or refund_legs:
-            errors.append(f"Multi-leg event '{ref.transaction_id}' cannot mix 'payment' legs with transfer/refund legs.")
+        if sources or dests or refund_legs or income_legs:
+            errors.append(f"Multi-leg event '{ref.transaction_id}' cannot mix 'payment' legs with transfer/refund/income legs.")
         if len(payment_legs) < 2:
             errors.append(f"Split-tender purchase '{ref.transaction_id}' requires at least 2 payment legs.")
         return errors
     if refund_legs:
-        if sources or dests or payment_legs or fee_legs:
-            errors.append(f"Multi-leg event '{ref.transaction_id}' cannot mix 'refund' legs with transfer/payment legs.")
+        if sources or dests or payment_legs or fee_legs or income_legs:
+            errors.append(f"Multi-leg event '{ref.transaction_id}' cannot mix 'refund' legs with transfer/payment/income legs.")
         if len(refund_legs) < 2:
             errors.append(f"Split-tender refund '{ref.transaction_id}' requires at least 2 refund legs.")
+        return errors
+    if income_legs:
+        if sources or dests or payment_legs or refund_legs or fee_legs:
+            errors.append(f"Multi-leg event '{ref.transaction_id}' cannot mix 'income' legs with transfer/payment/refund legs.")
+        if len(income_legs) < 2:
+            errors.append(f"Split income event '{ref.transaction_id}' requires at least 2 income legs.")
         return errors
 
     if not sources:
@@ -629,10 +646,11 @@ def _consolidate_multi_leg_for_master(legs: List[TransactionRecord]) -> Transact
     """Consolidate a validated multi-leg event into one canonical Master record."""
     payment_legs = sorted((l for l in legs if l.event_leg_role == "payment"), key=lambda x: x.account_id)
     refund_legs = sorted((l for l in legs if l.event_leg_role == "refund"), key=lambda x: x.account_id)
-    if payment_legs or refund_legs:
-        active = payment_legs or refund_legs
+    income_legs = sorted((l for l in legs if l.event_leg_role == "income"), key=lambda x: x.account_id)
+    if payment_legs or refund_legs or income_legs:
+        active = payment_legs or refund_legs or income_legs
         anchor = active[0]
-        role_lbl = "Split Payment" if payment_legs else "Split Refund"
+        role_lbl = "Split Payment" if payment_legs else ("Split Refund" if refund_legs else "Split Income")
         sign = "-" if payment_legs else "+"
         parts = [f"{l.account_display_name} ({sign}{quantize_money(l.verified_total):.2f} {l.currency})" for l in active]
         other_notes = [

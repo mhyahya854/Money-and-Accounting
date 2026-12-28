@@ -120,6 +120,8 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
             **({"excess_refund_reason": tx.excess_refund_reason} if tx.excess_refund_reason else {}),
             **({"excess_refund_classification": tx.excess_refund_classification} if tx.excess_refund_classification else {}),
             **({"refund_allocations": list(tx.refund_allocations)} if tx.refund_allocations else {}),
+            **({"gift_card_cost_basis": money_str(tx.gift_card_cost_basis)} if tx.gift_card_cost_basis is not None else {}),
+            **({"gift_card_face_value": money_str(tx.gift_card_face_value)} if tx.gift_card_face_value is not None else {}),
         },
         "balances": {
             "balance_before": money_str(tx.balance_before),
@@ -157,6 +159,8 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
         "owner_approval": dict(tx.owner_approval),
         "metadata_provenance": dict(tx.metadata_provenance),
         **({"correction_history": list(tx.correction_history)} if tx.correction_history else {}),
+        **({"cancellation_policy": tx.cancellation_policy} if tx.cancellation_policy else {}),
+        **({"shared_split_details": dict(tx.shared_split_details)} if tx.shared_split_details else {}),
     }
 
 
@@ -308,6 +312,18 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
         cross_date_sweep=bool(trf.get("cross_date_sweep", False)),
         dst_ambiguity_status=ts.get("dst_ambiguity_status") or None,
         correction_history=list(data.get("correction_history") or []),
+        cancellation_policy=data.get("cancellation_policy") or None,
+        gift_card_cost_basis=(
+            quantize_money(amts["gift_card_cost_basis"])
+            if amts.get("gift_card_cost_basis") is not None
+            else None
+        ),
+        gift_card_face_value=(
+            quantize_money(amts["gift_card_face_value"])
+            if amts.get("gift_card_face_value") is not None
+            else None
+        ),
+        shared_split_details=dict(data["shared_split_details"]) if data.get("shared_split_details") else None,
         flow_direction=str(data.get("flow_direction") or ""),
         counterparty_account_id=trf.get("counterparty_account_id"),
         counterparty_account_display=trf.get("counterparty_account_display"),
@@ -653,10 +669,41 @@ def merge_and_sync_json_from_excel(
             excel_tx.correction_history = list(existing_json_tx.correction_history)
         if existing_json_tx.excess_refund_reason and not excel_tx.excess_refund_reason:
             excel_tx.excess_refund_reason = existing_json_tx.excess_refund_reason
+        if existing_json_tx.cancellation_policy and not excel_tx.cancellation_policy:
+            excel_tx.cancellation_policy = existing_json_tx.cancellation_policy
+        if existing_json_tx.gift_card_cost_basis is not None and excel_tx.gift_card_cost_basis is None:
+            excel_tx.gift_card_cost_basis = existing_json_tx.gift_card_cost_basis
+        if existing_json_tx.gift_card_face_value is not None and excel_tx.gift_card_face_value is None:
+            excel_tx.gift_card_face_value = existing_json_tx.gift_card_face_value
+        if existing_json_tx.shared_split_details and not excel_tx.shared_split_details:
+            excel_tx.shared_split_details = dict(existing_json_tx.shared_split_details)
         if existing_json_tx.items and len(existing_json_tx.items) == len(excel_tx.items):
             for ex_it, js_it in zip(excel_tx.items, existing_json_tx.items):
                 if js_it.service_date and not ex_it.service_date:
                     ex_it.service_date = js_it.service_date
+                if js_it.component_type and not ex_it.component_type:
+                    ex_it.component_type = js_it.component_type
+        if existing_json_tx.obligations and len(existing_json_tx.obligations) == len(excel_tx.obligations):
+            for ex_ob, js_ob in zip(excel_tx.obligations, existing_json_tx.obligations):
+                if ex_ob.obligation_id != js_ob.obligation_id:
+                    continue
+                if js_ob.disputed_amount > ZERO and ex_ob.disputed_amount == ZERO:
+                    ex_ob.disputed_amount = js_ob.disputed_amount
+                if js_ob.disputed_item_ids and not ex_ob.disputed_item_ids:
+                    ex_ob.disputed_item_ids = list(js_ob.disputed_item_ids)
+                if js_ob.rate_history and not ex_ob.rate_history:
+                    ex_ob.rate_history = list(js_ob.rate_history)
+                if js_ob.schedule_amendments and not ex_ob.schedule_amendments:
+                    ex_ob.schedule_amendments = list(js_ob.schedule_amendments)
+                if js_ob.unearned_forecast_interest is not None and ex_ob.unearned_forecast_interest is None:
+                    ex_ob.unearned_forecast_interest = js_ob.unearned_forecast_interest
+                if js_ob.revised_original_amount is not None and ex_ob.revised_original_amount is None:
+                    ex_ob.revised_original_amount = js_ob.revised_original_amount
+                if js_ob.policy_terms and not ex_ob.policy_terms:
+                    ex_ob.policy_terms = js_ob.policy_terms
+                if js_ob.rejected_claim_personal_cost and not ex_ob.rejected_claim_personal_cost:
+                    ex_ob.rejected_claim_personal_cost = True
+                ex_ob.refresh_status()
         if existing_json_tx.ocr_verification:
             excel_tx.ocr_verification = existing_json_tx.ocr_verification
         if existing_json_tx.owner_approval:

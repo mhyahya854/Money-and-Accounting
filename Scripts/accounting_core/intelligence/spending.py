@@ -34,6 +34,8 @@ from .actual_forecast_primitives import (
 )
 from .dataset import (
     D_ZERO,
+    INCOME_TRANSACTION_TYPES,
+    LOAN_TRANSACTION_TYPES,
     REFUND_TRANSACTION_TYPES,
     IntelligenceDataset,
     TxEntry,
@@ -190,6 +192,8 @@ def analyze_spending(
                 "spending_tx_count": 0,
                 "spending_item_count": 0,
                 "income_total": D_ZERO,
+                "cashback_rewards_total": D_ZERO,
+                "cash_discrepancies_total": D_ZERO,
                 "by_category": {},
                 "by_product": {},
                 "by_income_cycle": {},
@@ -306,9 +310,43 @@ def analyze_spending(
         if eff.movement_class == "in_transit":
             _add_excluded(ccy, "in_transit_transfers", eff.non_expenditure_amount, tx.transaction_id)
             continue
-        if eff.movement_class == "income":
-            slot["income_total"] += eff.non_expenditure_amount
-            _add_excluded(ccy, "income", eff.non_expenditure_amount, tx.transaction_id)
+        if eff.movement_class == "income" or (
+            tx.transaction_type in INCOME_TRANSACTION_TYPES and eff.movement_class == "spending"
+        ):
+            # Scenario 082: Exclude Shared Payments / reimbursement items bundled into a salary bank credit!
+            reimb_part = q2(
+                sum(
+                    (
+                        q2(it.final_price)
+                        for it in tx.items
+                        if (it.category or "").strip() == "Shared Payments"
+                        or (it.component_type or "").strip().lower() == "reimbursement"
+                    ),
+                    D_ZERO,
+                )
+            )
+            inc_amt = max(D_ZERO, q2(eff.non_expenditure_amount - reimb_part))
+            slot["income_total"] += inc_amt
+            _add_excluded(ccy, "income", inc_amt, tx.transaction_id)
+            if reimb_part > D_ZERO:
+                _add_excluded(ccy, "reimbursements_and_advances", reimb_part, tx.transaction_id)
+            if eff.movement_class == "income":
+                continue
+        if eff.movement_class == "income_reversal":
+            slot["income_total"] = q2(slot["income_total"] - eff.non_expenditure_amount)
+            _add_excluded(ccy, "income_reversals", eff.non_expenditure_amount, tx.transaction_id)
+            continue
+        if eff.movement_class == "cashback_reward":
+            slot["cashback_rewards_total"] = q2(slot["cashback_rewards_total"] + eff.non_expenditure_amount)
+            _add_excluded(ccy, "cashback_rewards", eff.non_expenditure_amount, tx.transaction_id)
+            continue
+        if eff.movement_class == "cash_reconciliation":
+            signed_disc = eff.non_expenditure_amount if tx.flow_direction == "incoming" else -eff.non_expenditure_amount
+            slot["cash_discrepancies_total"] = q2(slot["cash_discrepancies_total"] + signed_disc)
+            _add_excluded(ccy, "cash_reconciliation", eff.non_expenditure_amount, tx.transaction_id)
+            continue
+        if eff.movement_class in ("opening_obligation", "obligation_adjustment"):
+            _add_excluded(ccy, eff.movement_class, eff.non_expenditure_amount, tx.transaction_id)
             continue
         if eff.movement_class == "loan":
             _add_excluded(ccy, "loan_principal", eff.non_expenditure_amount, tx.transaction_id)
@@ -353,7 +391,13 @@ def analyze_spending(
             continue
 
         # Genuine spending transaction (gross cash outflow and/or net personal consumption)
-        if tx.transaction_type not in TRANSFER_TRANSACTION_TYPES and eff.non_expenditure_amount > D_ZERO:
+        if tx.transaction_type in LOAN_TRANSACTION_TYPES and eff.non_expenditure_amount > D_ZERO:
+            _add_excluded(ccy, "loan_principal", eff.non_expenditure_amount, tx.transaction_id)
+        elif (
+            tx.transaction_type not in TRANSFER_TRANSACTION_TYPES
+            and tx.transaction_type not in INCOME_TRANSACTION_TYPES
+            and eff.non_expenditure_amount > D_ZERO
+        ):
             _add_excluded(ccy, "refundable_deposits", eff.non_expenditure_amount, tx.transaction_id)
         slot["gross_outflow"] += eff.gross_outflow
         slot["personal_net_spend"] += eff.personal_net_spend
@@ -785,6 +829,16 @@ def analyze_spending(
                     str(pct(slot["discretionary_net_spend"], cat_denom)) if cat_denom > D_ZERO else None
                 ),
                 "verified_income_total": money_str(slot["income_total"]),
+                **(
+                    {"cashback_rewards_total": money_str(slot["cashback_rewards_total"])}
+                    if slot["cashback_rewards_total"] != D_ZERO
+                    else {}
+                ),
+                **(
+                    {"cash_discrepancies_total": money_str(slot["cash_discrepancies_total"])}
+                    if slot["cash_discrepancies_total"] != D_ZERO
+                    else {}
+                ),
                 "spending_tx_count": slot["spending_tx_count"],
                 "spending_item_count": slot["spending_item_count"],
             },

@@ -18,8 +18,23 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .constants import SCHEMA_VERSION, TRANSACTION_TYPES
 from .money import ZERO, money_str, quantize_money, to_decimal
 
-VALID_SETTLEMENT_EVENT_TYPES = frozenset({"settlement", "forfeiture", "write_off", "reversal", "denial"})
-VALID_EVENT_LEG_ROLES = frozenset({"source", "destination", "fee", "payment", "refund"})
+VALID_SETTLEMENT_EVENT_TYPES = frozenset(
+    {
+        "settlement",
+        "forfeiture",
+        "write_off",
+        "reversal",
+        "denial",
+        "capitalized_interest",
+        "novation",
+        "offset",
+        "direct_third_party",
+        "deposit_applied",
+        "waiver",
+        "revision",
+    }
+)
+VALID_EVENT_LEG_ROLES = frozenset({"source", "destination", "fee", "payment", "refund", "income"})
 VALID_TIME_PRECISIONS = frozenset({"exact", "date_only", "time_range"})
 _CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3,5}$")
 
@@ -89,6 +104,12 @@ def format_obligation_status_text(
         )
     if status == "DENIED":
         return _with_due(f"DENIED — {counterparty}: expected {amt_str} denied (remaining claim: {rem_str}).")
+    if status == "NOVATED":
+        return _with_due(f"NOVATED — {counterparty}: {amt_str} transferred to new holder/contract.")
+    if status == "OVERPAID":
+        return _with_due(f"OVERPAID — {counterparty}: settled {set_str} exceeds confirmed obligation ({amt_str}).")
+    if status == "DISPUTED":
+        return _with_due(f"DISPUTED — {counterparty}: {rem_str} open (portion under dispute).")
     if status == "RESOLVED":
         last = settlements[-1] if settlements else None
         if last is not None:
@@ -133,6 +154,12 @@ def format_obligation_status_text(
         return _with_due(f"UNRESOLVED — Chargeback dispute with {counterparty}: {rem_str} open.")
     if obligation_type == "provisional_credit":
         return _with_due(f"UNRESOLVED — Provisional credit from {counterparty}: {rem_str} subject to reversal.")
+    if obligation_type == "installment_payable":
+        return _with_due(f"UNRESOLVED — Installment plan with {counterparty}: {rem_str} remaining.")
+    if obligation_type == "insurance_claim_receivable":
+        return _with_due(f"UNRESOLVED — Approved insurance claim from {counterparty}: {rem_str} pending payout.")
+    if obligation_type == "customer_prepayment":
+        return _with_due(f"UNRESOLVED — Customer prepayment held for {counterparty}: {rem_str}.")
     return _with_due(f"UNRESOLVED — {counterparty}: {rem_str}.")
 
 
@@ -245,6 +272,7 @@ class TransactionItem:
     note: Optional[str] = None
     running_balance: Optional[Decimal] = None
     service_date: Optional[str] = None  # Observed trip/service date (e.g. batched offline transit taps)
+    component_type: Optional[str] = None  # gross | deduction | non_cash_redemption | financed_principal | principal | interest | fee | escrow | reimbursement | earned_revenue | deposit_applied | cash_discrepancy
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -273,6 +301,8 @@ class TransactionItem:
         }
         if self.service_date:
             out["service_date"] = self.service_date
+        if self.component_type:
+            out["component_type"] = self.component_type
         return out
 
     @classmethod
@@ -328,6 +358,7 @@ class TransactionItem:
             note=data.get("note"),
             product_group_key=data.get("product_group_key"),
             service_date=data.get("service_date") or None,
+            component_type=data.get("component_type") or None,
         )
 
 
@@ -424,8 +455,16 @@ class ObligationRecord:
     forfeited_amount: Decimal = ZERO
     written_off_amount: Decimal = ZERO
     due_date: Optional[str] = None  # Optional explicitly agreed ISO YYYY-MM-DD (never inferred)
-    adjustments: List[SettlementPaymentRecord] = field(default_factory=list)  # Verified dated forfeitures/write-offs
+    adjustments: List[SettlementPaymentRecord] = field(default_factory=list)  # Verified dated adjustments
     due_date_history: List[DueDateAmendmentRecord] = field(default_factory=list)  # Dated due-date agreement/amendment log
+    disputed_amount: Decimal = ZERO  # Explicitly disputed portion (Scenario 068)
+    disputed_item_ids: List[str] = field(default_factory=list)
+    rate_history: List[Dict[str, Any]] = field(default_factory=list)  # Variable loan rate history (Scenario 053)
+    schedule_amendments: List[Dict[str, Any]] = field(default_factory=list)  # Rescheduled maturity/installments (055)
+    unearned_forecast_interest: Optional[Decimal] = None  # Early-payoff waived unearned interest (048)
+    revised_original_amount: Optional[Decimal] = None  # Confirmed amount replacing estimated split (093)
+    policy_terms: Optional[str] = None  # Explicit owner-supplied policy (e.g. cancellation policy 086)
+    rejected_claim_personal_cost: bool = False  # Employer rejected expense claim restored to personal cost (085)
 
     def __post_init__(self) -> None:
         ccy = str(self.currency or "").strip().upper()
@@ -435,10 +474,15 @@ class ObligationRecord:
         self.original_amount = quantize_money(self.original_amount)
         self.forfeited_amount = quantize_money(self.forfeited_amount)
         self.written_off_amount = quantize_money(self.written_off_amount)
+        self.disputed_amount = quantize_money(self.disputed_amount)
+        if self.revised_original_amount is not None:
+            self.revised_original_amount = quantize_money(self.revised_original_amount)
+        if self.unearned_forecast_interest is not None:
+            self.unearned_forecast_interest = quantize_money(self.unearned_forecast_interest)
         if self.original_amount < ZERO:
             raise ValueError(f"Obligation {self.obligation_id} original_amount cannot be negative.")
-        if self.forfeited_amount < ZERO or self.written_off_amount < ZERO:
-            raise ValueError(f"Obligation {self.obligation_id} forfeited/written_off amounts cannot be negative.")
+        if self.forfeited_amount < ZERO or self.written_off_amount < ZERO or self.disputed_amount < ZERO:
+            raise ValueError(f"Obligation {self.obligation_id} forfeited/written_off/disputed amounts cannot be negative.")
         if self.due_date is not None:
             text = str(self.due_date).strip()
             if not text:
@@ -455,11 +499,9 @@ class ObligationRecord:
                     f"got {s.event_type!r}."
                 )
         for adj in self.adjustments:
-            if adj.event_type not in ("forfeiture", "write_off", "reversal", "denial"):
+            if adj.event_type == "settlement" or adj.event_type not in VALID_SETTLEMENT_EVENT_TYPES:
                 raise ValueError(
-                    f"Obligation adjustment on {self.obligation_id} must have event_type "
-                    "'forfeiture', 'write_off', 'reversal', or 'denial', "
-                    f"got {adj.event_type!r}."
+                    f"Obligation adjustment on {self.obligation_id} has unsupported event_type {adj.event_type!r}."
                 )
         if self.adjustments:
             dated_f = self.dated_forfeited_amount
@@ -532,6 +574,22 @@ class ObligationRecord:
         return self._dedup_adjustment_sum("reversal", require_valid_date=False)
 
     @property
+    def capitalized_interest_amount(self) -> Decimal:
+        return self._dedup_adjustment_sum("capitalized_interest", require_valid_date=False)
+
+    @property
+    def non_cash_settled_amount(self) -> Decimal:
+        total = ZERO
+        for kind in ("novation", "offset", "direct_third_party", "deposit_applied"):
+            total = quantize_money(total + self._dedup_adjustment_sum(kind, require_valid_date=False))
+        return total
+
+    @property
+    def effective_principal(self) -> Decimal:
+        base = self.revised_original_amount if self.revised_original_amount is not None else self.original_amount
+        return quantize_money(base + self.capitalized_interest_amount)
+
+    @property
     def settled_amount(self) -> Decimal:
         total = ZERO
         for s in self.settlements:
@@ -540,17 +598,34 @@ class ObligationRecord:
         return max(ZERO, net)
 
     @property
+    def overpayment_due_back(self) -> Decimal:
+        if self.status in ("TREAT", "NO REPAYMENT REQUIRED"):
+            return ZERO
+        paid = quantize_money(self.settled_amount + self.non_cash_settled_amount)
+        return max(ZERO, quantize_money(paid - self.effective_principal))
+
+    @property
     def remaining_amount(self) -> Decimal:
         if self.status in ("TREAT", "NO REPAYMENT REQUIRED"):
             return ZERO
         rem = quantize_money(
-            self.original_amount - self.settled_amount - self.forfeited_amount - self.written_off_amount
+            self.effective_principal
+            - self.settled_amount
+            - self.non_cash_settled_amount
+            - self.forfeited_amount
+            - self.written_off_amount
         )
         return max(ZERO, rem)
 
     def refresh_status(self) -> None:
         if self.obligation_type == "treat":
             self.status = "TREAT"
+            return
+        if self.overpayment_due_back > ZERO:
+            self.status = "OVERPAID"
+            return
+        if any(a.event_type == "novation" for a in self.adjustments) and self.remaining_amount == ZERO:
+            self.status = "NOVATED"
             return
         if self.forfeited_amount > ZERO and self.written_off_amount > ZERO and self.remaining_amount == ZERO:
             self.status = "FORFEITED / WRITTEN OFF"
@@ -563,8 +638,15 @@ class ObligationRecord:
             return
         if self.remaining_amount == ZERO:
             self.status = "RESOLVED"
-        elif self.settled_amount > ZERO or self.forfeited_amount > ZERO or self.written_off_amount > ZERO:
+        elif (
+            self.settled_amount > ZERO
+            or self.non_cash_settled_amount > ZERO
+            or self.forfeited_amount > ZERO
+            or self.written_off_amount > ZERO
+        ):
             self.status = "PARTIALLY RESOLVED"
+        elif self.disputed_amount > ZERO:
+            self.status = "DISPUTED"
         elif any(a.event_type == "denial" for a in self.adjustments):
             self.status = "DENIED"
         else:
@@ -606,6 +688,24 @@ class ObligationRecord:
             out["adjustments"] = [a.to_dict() for a in self.adjustments]
         if self.due_date_history:
             out["due_date_history"] = [d.to_dict() for d in self.due_date_history]
+        if self.disputed_amount > ZERO:
+            out["disputed_amount"] = money_str(self.disputed_amount)
+        if self.disputed_item_ids:
+            out["disputed_item_ids"] = list(self.disputed_item_ids)
+        if self.rate_history:
+            out["rate_history"] = list(self.rate_history)
+        if self.schedule_amendments:
+            out["schedule_amendments"] = list(self.schedule_amendments)
+        if self.unearned_forecast_interest is not None:
+            out["unearned_forecast_interest"] = money_str(self.unearned_forecast_interest)
+        if self.revised_original_amount is not None:
+            out["revised_original_amount"] = money_str(self.revised_original_amount)
+        if self.overpayment_due_back > ZERO:
+            out["overpayment_due_back"] = money_str(self.overpayment_due_back)
+        if self.policy_terms:
+            out["policy_terms"] = self.policy_terms
+        if self.rejected_claim_personal_cost:
+            out["rejected_claim_personal_cost"] = True
         return out
 
     @classmethod
@@ -630,6 +730,22 @@ class ObligationRecord:
             due_date_history=[
                 DueDateAmendmentRecord.from_dict(d) for d in (data.get("due_date_history") or [])
             ],
+            disputed_amount=quantize_money(data.get("disputed_amount") or ZERO),
+            disputed_item_ids=list(data.get("disputed_item_ids") or []),
+            rate_history=list(data.get("rate_history") or []),
+            schedule_amendments=list(data.get("schedule_amendments") or []),
+            unearned_forecast_interest=(
+                quantize_money(data["unearned_forecast_interest"])
+                if data.get("unearned_forecast_interest") not in (None, "")
+                else None
+            ),
+            revised_original_amount=(
+                quantize_money(data["revised_original_amount"])
+                if data.get("revised_original_amount") not in (None, "")
+                else None
+            ),
+            policy_terms=data.get("policy_terms") or None,
+            rejected_claim_personal_cost=bool(data.get("rejected_claim_personal_cost", False)),
         )
         obj.refresh_status()
         return obj
@@ -740,6 +856,10 @@ class TransactionRecord:
     cross_date_sweep: bool = False  # Midnight sweep whose two legs legitimately bear adjacent local dates (036)
     dst_ambiguity_status: Optional[str] = None  # Preserved DST fallback ambiguity / observed offset status (100)
     correction_history: List[Dict[str, Any]] = field(default_factory=list)  # Auditable posted correction trail (092, 099)
+    cancellation_policy: Optional[str] = None  # Explicit owner-supplied policy for customer prepayments (086)
+    gift_card_cost_basis: Optional[Decimal] = None  # Cash cost paid for discounted gift card (089)
+    gift_card_face_value: Optional[Decimal] = None  # Face value of discounted gift card (089)
+    shared_split_details: Optional[Dict[str, Any]] = None  # Occupancy/weighted/multi-payer/overpayment details (061-065, 069, 093)
     # Direction / transfer / relationships
     flow_direction: str = ""  # outgoing, incoming, non_monetary
     counterparty_account_id: Optional[str] = None

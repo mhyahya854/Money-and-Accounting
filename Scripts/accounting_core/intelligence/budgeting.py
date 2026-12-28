@@ -2026,6 +2026,30 @@ def _scan_forecast_history(
                 s["reg_allow_by_cyc"][cyc] += amt
                 s["reg_allow_count_by_cyc"][cyc] += 1
         elif tt in ("income_additional_allowance", "income_salary"):
+            reimb_part = q2(
+                sum(
+                    (
+                        q2(it.final_price)
+                        for it in tx.items
+                        if (it.category or "").strip() == "Shared Payments"
+                        or (it.component_type or "").strip().lower() == "reimbursement"
+                    ),
+                    D_ZERO,
+                )
+            )
+            inc_part = max(D_ZERO, q2(tx.verified_total - reimb_part))
+            inf["additional_income"] += inc_part
+            if reimb_part > D_ZERO:
+                inf["reimbursements"] += reimb_part
+            eff = work_ds.spending_effect(e)
+            if eff.movement_class == "spending" and eff.personal_net_spend > D_ZERO:
+                pns = eff.personal_net_spend
+                s["spending_tx_count"] += 1
+                s["var_total_spend"] += pns
+                s["var_cat_spend"]["Financial Charges"] += pns
+        elif tt == "income_reversal":
+            inf["additional_income"] -= tx.verified_total
+        elif tt == "cashback_reward":
             inf["additional_income"] += tx.verified_total
         elif tt == "gift_monetary_received":
             inf["monetary_gifts"] += tx.verified_total

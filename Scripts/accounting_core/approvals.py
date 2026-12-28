@@ -207,6 +207,10 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         **({"excess_refund_reason": tx.excess_refund_reason} if tx.excess_refund_reason else {}),
         **({"excess_refund_classification": tx.excess_refund_classification} if tx.excess_refund_classification else {}),
         **({"refund_allocations": list(tx.refund_allocations)} if tx.refund_allocations else {}),
+        **({"cancellation_policy": tx.cancellation_policy} if tx.cancellation_policy else {}),
+        **({"gift_card_cost_basis": money_str(tx.gift_card_cost_basis)} if tx.gift_card_cost_basis is not None else {}),
+        **({"gift_card_face_value": money_str(tx.gift_card_face_value)} if tx.gift_card_face_value is not None else {}),
+        **({"shared_split_details": dict(tx.shared_split_details)} if tx.shared_split_details else {}),
         "verified_total": money_str(tx.verified_total),
         "balance_before": money_str(tx.balance_before),
         "balance_after": money_str(tx.balance_after),
@@ -280,6 +284,10 @@ def build_canonical_approval_document(
             rec["is_denial"] = True
         if st.get("allow_cross_currency"):
             rec["allow_cross_currency"] = True
+        if st.get("event_type") and st.get("event_type") != "settlement":
+            rec["event_type"] = str(st["event_type"]).strip().lower()
+        if st.get("rejected_claim_personal_cost"):
+            rec["rejected_claim_personal_cost"] = True
         norm_settlements.append(rec)
     norm_settlements.sort(
         key=lambda s: (

@@ -140,6 +140,7 @@ RECEIVABLE_OBLIGATION_TYPES = frozenset(
         "refund_pending",
         "recovery_claim",
         "chargeback_claim",
+        "insurance_claim_receivable",
     }
 )
 
@@ -147,13 +148,17 @@ PAYABLE_OBLIGATION_TYPES = frozenset(
     {
         "payable_shared",
         "loan_payable",
+        "installment_payable",
         "advance_held",
         "deposit_repayable",
         "provisional_credit",
+        "customer_prepayment",
     }
 )
 
-HELD_FUNDS_OBLIGATION_TYPES = frozenset({"advance_held", "deposit_repayable", "provisional_credit"})
+HELD_FUNDS_OBLIGATION_TYPES = frozenset(
+    {"advance_held", "deposit_repayable", "provisional_credit", "customer_prepayment"}
+)
 
 
 def q2(value: Decimal | int | str) -> Decimal:
@@ -443,12 +448,22 @@ class IntelligenceDataset:
                     "physical_cash_balance": D_ZERO,
                     "bank_and_ewallet_balance": D_ZERO,
                     "restricted_credit_balance": D_ZERO,
+                    "credit_card_liability": D_ZERO,
+                    "credit_card_credit_balance": D_ZERO,
+                    "bank_overdraft_liability": D_ZERO,
+                    "escrow_balance": D_ZERO,
+                    "ownership_carve_out_total": D_ZERO,
                     "has_known_balance": False,
                     "has_known_physical_cash": False,
                     "has_known_bank_or_ewallet": False,
                     "has_known_restricted_credit": False,
+                    "has_known_credit_card": False,
+                    "has_known_escrow": False,
                     "known_accounts": [],
                     "restricted_credit_accounts": [],
+                    "credit_card_accounts": [],
+                    "escrow_accounts": [],
+                    "overdraft_accounts": [],
                     "unknown_balance_accounts": [],
                 },
             )
@@ -464,31 +479,83 @@ class IntelligenceDataset:
                     slot["restricted_credit_balance"] = q2(slot["restricted_credit_balance"] + bal)
                     slot["has_known_restricted_credit"] = True
                     slot["restricted_credit_accounts"].append({**acc_meta, "balance": bal})
+                elif acc.account_type == "Credit Card" and bal is not None:
+                    slot["has_known_credit_card"] = True
+                    if bal < D_ZERO:
+                        slot["credit_card_liability"] = q2(slot["credit_card_liability"] + (-bal))
+                    elif bal > D_ZERO:
+                        slot["credit_card_credit_balance"] = q2(slot["credit_card_credit_balance"] + bal)
+                    slot["credit_card_accounts"].append({**acc_meta, "balance": bal})
+                elif acc.account_type == "Escrow" and bal is not None:
+                    slot["escrow_balance"] = q2(slot["escrow_balance"] + bal)
+                    slot["has_known_escrow"] = True
+                    slot["escrow_accounts"].append({**acc_meta, "balance": bal})
                 continue
             if bal is None:
                 slot["unknown_balance_accounts"].append(acc_meta)
             else:
-                slot["total_verified_cash"] = q2(slot["total_verified_cash"] + bal)
-                slot["has_known_balance"] = True
-                if acc.account_type == "Physical Cash":
-                    slot["physical_cash_balance"] = q2(slot["physical_cash_balance"] + bal)
-                    slot["has_known_physical_cash"] = True
-                else:
-                    slot["bank_and_ewallet_balance"] = q2(slot["bank_and_ewallet_balance"] + bal)
+                if bal < D_ZERO and acc.account_type != "Physical Cash":
+                    # Scenario 049: Bank overdraft tracked distinctly as liability instead of silently netting cash!
+                    slot["bank_overdraft_liability"] = q2(slot["bank_overdraft_liability"] + (-bal))
+                    slot["overdraft_accounts"].append({**acc_meta, "balance": bal})
+                    slot["has_known_balance"] = True
                     slot["has_known_bank_or_ewallet"] = True
-                slot["known_accounts"].append({**acc_meta, "balance": bal})
+                    slot["known_accounts"].append({**acc_meta, "balance": bal})
+                else:
+                    slot["total_verified_cash"] = q2(slot["total_verified_cash"] + bal)
+                    slot["has_known_balance"] = True
+                    if acc.account_type == "Physical Cash":
+                        slot["physical_cash_balance"] = q2(slot["physical_cash_balance"] + bal)
+                        slot["has_known_physical_cash"] = True
+                    else:
+                        slot["bank_and_ewallet_balance"] = q2(slot["bank_and_ewallet_balance"] + bal)
+                        slot["has_known_bank_or_ewallet"] = True
+                    slot["known_accounts"].append({**acc_meta, "balance": bal})
+
+        # Scenario 094: Apply effective-dated joint-account ownership carve-outs strictly <= eff_as_of
+        for co in (self.config.get("ownership_carve_outs") or ()):
+            if not isinstance(co, dict):
+                continue
+            co_eff = _parse_iso_date_opt(co.get("effective_date"))
+            if co_eff is not None and co_eff > eff_as_of:
+                continue
+            co_ccy = str(co.get("currency") or "").strip().upper()
+            if not co_ccy and co.get("account_id") and co["account_id"] in self.accounts_by_id:
+                co_ccy = self.accounts_by_id[co["account_id"]].currency.upper()
+            if co_ccy in by_ccy:
+                try:
+                    co_amt = q2(co.get("amount") or D_ZERO)
+                except Exception:
+                    co_amt = D_ZERO
+                if co_amt > D_ZERO:
+                    by_ccy[co_ccy]["ownership_carve_out_total"] = q2(
+                        by_ccy[co_ccy]["ownership_carve_out_total"] + co_amt
+                    )
 
         out: Dict[str, Dict[str, Any]] = {}
         for ccy, s in sorted(by_ccy.items()):
+            tot_cash = s["total_verified_cash"] if s["has_known_balance"] else None
+            carve = s["ownership_carve_out_total"]
             out[ccy] = {
-                "total_verified_cash": s["total_verified_cash"] if s["has_known_balance"] else None,
+                "total_verified_cash": tot_cash,
                 "physical_cash_balance": s["physical_cash_balance"] if s["has_known_physical_cash"] else None,
                 "bank_and_ewallet_balance": s["bank_and_ewallet_balance"] if s["has_known_bank_or_ewallet"] else None,
                 "restricted_credit_balance": s["restricted_credit_balance"] if s["has_known_restricted_credit"] else None,
+                "credit_card_liability": s["credit_card_liability"],
+                "credit_card_credit_balance": s["credit_card_credit_balance"],
+                "bank_overdraft_liability": s["bank_overdraft_liability"],
+                "escrow_balance": s["escrow_balance"] if s["has_known_escrow"] else None,
+                "ownership_carve_out_total": carve,
+                "spendable_cash_after_carve_outs": (
+                    max(D_ZERO, q2(tot_cash - carve)) if tot_cash is not None else None
+                ),
                 "balances_known": s["has_known_balance"],
                 "all_active_balances_known": s["has_known_balance"] and len(s["unknown_balance_accounts"]) == 0,
                 "known_accounts": s["known_accounts"],
                 "restricted_credit_accounts": s["restricted_credit_accounts"],
+                "credit_card_accounts": s["credit_card_accounts"],
+                "escrow_accounts": s["escrow_accounts"],
+                "overdraft_accounts": s["overdraft_accounts"],
                 "unknown_balance_accounts": s["unknown_balance_accounts"],
             }
         return out
@@ -501,7 +568,7 @@ class IntelligenceDataset:
             if acc.account_type in NON_SPENDABLE_ACCOUNT_TYPES:
                 continue
             bal = self.account_balances.get(acc.account_id)
-            if bal is None:
+            if bal is None or bal < D_ZERO:
                 continue
             ccy = acc.currency.upper()
             totals[ccy] = q2(totals.get(ccy, D_ZERO) + bal)
@@ -530,6 +597,24 @@ class IntelligenceDataset:
                 if st not in CLOSED_OBLIGATION_STATUSES and rem > D_ZERO:
                     ccy = ob.currency.upper()
                     held[ccy] = q2(held.get(ccy, D_ZERO) + rem)
+        # Scenario 094: Verified third-party ownership carve-outs in joint accounts are NOT spendable cash
+        for co in (self.config.get("ownership_carve_outs") or ()):
+            if not isinstance(co, dict):
+                continue
+            co_eff = _parse_iso_date_opt(co.get("effective_date"))
+            if co_eff is not None and co_eff > eff_as_of:
+                continue
+            co_ccy = str(co.get("currency") or "").strip().upper()
+            if not co_ccy and co.get("account_id") and co["account_id"] in self.accounts_by_id:
+                co_ccy = self.accounts_by_id[co["account_id"]].currency.upper()
+            if not co_ccy:
+                continue
+            try:
+                co_amt = q2(co.get("amount") or D_ZERO)
+            except Exception:
+                co_amt = D_ZERO
+            if co_amt > D_ZERO:
+                held[co_ccy] = q2(held.get(co_ccy, D_ZERO) + co_amt)
         return held
 
     def spendable_cash_by_currency(self) -> Dict[str, Decimal]:
@@ -571,6 +656,12 @@ class ObligationPointInTimeState:
     has_historical_adjustment_uncertainty: bool
     has_historical_due_date_uncertainty: bool
     uncertainty_notes: Tuple[str, ...]
+    capitalized_interest_amount: Decimal = D_ZERO
+    non_cash_settled_amount: Decimal = D_ZERO
+    overpayment_due_back: Decimal = D_ZERO
+    effective_principal: Decimal = D_ZERO
+    disputed_amount: Decimal = D_ZERO
+    rejected_claim_personal_cost: bool = False
 
 
 def evaluate_obligation_state_as_of(
@@ -698,6 +789,9 @@ def evaluate_obligation_state_as_of(
     raw_all_dated_woff = D_ZERO
     dated_forf_as_of = D_ZERO
     dated_woff_as_of = D_ZERO
+    dated_cap_int = D_ZERO
+    dated_non_cash = D_ZERO
+    has_active_revision = False
     active_adjustments: Optional[List[SettlementPaymentRecord]] = None
     if ob.adjustments:
         seen_adj_as_of: Dict[Tuple[str, str], Decimal] = {}
@@ -744,6 +838,12 @@ def evaluate_obligation_state_as_of(
                 dated_woff_as_of += a_amt
             elif ev_type == "reversal":
                 settled = max(D_ZERO, q2(settled - a_amt))
+            elif ev_type == "capitalized_interest":
+                dated_cap_int = q2(dated_cap_int + a_amt)
+            elif ev_type in ("novation", "offset", "direct_third_party", "deposit_applied"):
+                dated_non_cash = q2(dated_non_cash + a_amt)
+            elif ev_type == "revision":
+                has_active_revision = True
             if active_adjustments is None:
                 active_adjustments = []
             active_adjustments.append(a)
@@ -786,8 +886,20 @@ def evaluate_obligation_state_as_of(
                 f"and is excluded from historical balance as of {eff_as_of.isoformat()}."
             )
 
-    remaining = max(D_ZERO, q2(orig - settled - eff_forf - eff_woff))
-    if eff_forf > D_ZERO and eff_woff > D_ZERO and remaining == D_ZERO:
+    base_orig = (
+        q2(ob.revised_original_amount)
+        if (ob.revised_original_amount is not None and (has_active_revision or not is_historical_view))
+        else orig
+    )
+    eff_principal = q2(base_orig + dated_cap_int)
+    overpay = max(D_ZERO, q2(settled + dated_non_cash - eff_principal))
+    remaining = max(D_ZERO, q2(eff_principal - settled - dated_non_cash - eff_forf - eff_woff))
+    has_novation = bool(active_adjustments and any(a.event_type == "novation" for a in active_adjustments))
+    if overpay > D_ZERO:
+        st = "OVERPAID"
+    elif has_novation and remaining == D_ZERO:
+        st = "NOVATED"
+    elif eff_forf > D_ZERO and eff_woff > D_ZERO and remaining == D_ZERO:
         st = "FORFEITED / WRITTEN OFF"
     elif eff_forf > D_ZERO and remaining == D_ZERO:
         st = "FORFEITED"
@@ -795,8 +907,10 @@ def evaluate_obligation_state_as_of(
         st = "WRITTEN OFF"
     elif remaining == D_ZERO:
         st = "RESOLVED"
-    elif settled > D_ZERO or eff_forf > D_ZERO or eff_woff > D_ZERO:
+    elif settled > D_ZERO or dated_non_cash > D_ZERO or eff_forf > D_ZERO or eff_woff > D_ZERO:
         st = "PARTIALLY RESOLVED"
+    elif ob.disputed_amount > D_ZERO and not is_historical_view:
+        st = "DISPUTED"
     elif active_adjustments and any(a.event_type == "denial" for a in active_adjustments):
         st = "DENIED"
     else:
@@ -907,6 +1021,12 @@ def evaluate_obligation_state_as_of(
         has_historical_adjustment_uncertainty=has_hist_adj_unc,
         has_historical_due_date_uncertainty=has_hist_due_unc,
         uncertainty_notes=tuple(notes) if notes else (),
+        capitalized_interest_amount=dated_cap_int,
+        non_cash_settled_amount=dated_non_cash,
+        overpayment_due_back=overpay,
+        effective_principal=eff_principal,
+        disputed_amount=q2(ob.disputed_amount) if not is_historical_view else D_ZERO,
+        rejected_claim_personal_cost=bool(ob.rejected_claim_personal_cost),
     )
 
 
@@ -976,8 +1096,92 @@ def classify_tx_spending(
     if tt in IN_TRANSIT_TRANSACTION_TYPES:
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "in_transit", None, False)
     if tt in INCOME_TRANSACTION_TYPES:
+        # Scenario 087: Freelance/platform payout with withheld Financial Charges fee (component_type="deduction")
+        if tx.items:
+            fee_amt = q2(
+                sum(
+                    (
+                        q2(it.final_price)
+                        for it in tx.items
+                        if (it.category or "").strip() == "Financial Charges"
+                        and (it.component_type or "").strip().lower() == "deduction"
+                    ),
+                    D_ZERO,
+                )
+            )
+            if fee_amt > D_ZERO:
+                return TxSpendingEffect(
+                    gross_outflow=D_ZERO,
+                    personal_net_spend=fee_amt,
+                    friend_share=D_ZERO,
+                    refunded_amount=D_ZERO,
+                    non_expenditure_amount=amt,
+                    movement_class="spending",
+                    is_essential=False,
+                    is_financial_charge=True,
+                )
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "income", None, False)
+    if tt == "income_reversal":
+        # Scenario 083 / 088: Payroll or cashback clawback reduces income, never inflates personal spending
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "income_reversal", None, False)
+    if tt == "cashback_reward":
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "cashback_reward", None, False)
+    if tt == "cash_reconciliation":
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "cash_reconciliation", None, False)
+    if tt == "opening_obligation":
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "opening_obligation", None, False)
+    if tt == "obligation_adjustment":
+        # Scenario 057 (security deposit applied to final rent) or 085 (rejected claim personal cost)
+        if tx.items:
+            realized_amt = q2(
+                sum(
+                    (
+                        q2(it.final_price)
+                        for it in tx.items
+                        if (it.component_type or "").strip().lower() in ("deposit_applied", "rejected_reimbursement")
+                    ),
+                    D_ZERO,
+                )
+            )
+            if realized_amt > D_ZERO:
+                is_ess_adj = any(
+                    (it.category or "").strip() in essential_cats
+                    for it in tx.items
+                    if (it.component_type or "").strip().lower() in ("deposit_applied", "rejected_reimbursement")
+                )
+                return TxSpendingEffect(
+                    gross_outflow=D_ZERO,
+                    personal_net_spend=realized_amt,
+                    friend_share=D_ZERO,
+                    refunded_amount=D_ZERO,
+                    non_expenditure_amount=max(D_ZERO, q2(amt - realized_amt)),
+                    movement_class="spending",
+                    is_essential=is_ess_adj,
+                    is_financial_charge=False,
+                )
+        return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "obligation_adjustment", None, False)
     if tt in LOAN_TRANSACTION_TYPES:
+        # Scenarios 051, 052, 060: Loan disbursement origination fee (deduction) or repayment interest/late fees count as spending
+        if tx.items:
+            fee_amt = q2(
+                sum(
+                    (q2(it.final_price) for it in tx.items if (it.category or "").strip() == "Financial Charges"),
+                    D_ZERO,
+                )
+            )
+            if fee_amt > D_ZERO:
+                gross_fee = fee_amt if tx.flow_direction == "outgoing" else D_ZERO
+                non_exp = max(D_ZERO, q2(amt - gross_fee))
+                return TxSpendingEffect(
+                    gross_outflow=gross_fee,
+                    personal_net_spend=fee_amt,
+                    friend_share=D_ZERO,
+                    refunded_amount=D_ZERO,
+                    non_expenditure_amount=non_exp,
+                    movement_class="spending",
+                    is_essential=False,
+                    is_financial_charge=True,
+                )
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "loan", None, False)
     if tt in DEPOSIT_NON_EXPENSE_TYPES:
         return TxSpendingEffect(D_ZERO, D_ZERO, D_ZERO, D_ZERO, amt, "deposit", None, False)
@@ -1032,8 +1236,22 @@ def classify_tx_spending(
                         )
                     )
                     linked_refund = q2(linked_refund + alloc_amt)
+                elif rtx.shared_split_details and rtx.shared_split_details.get("owner_refund_share") is not None:
+                    # Scenario 069: Shared item refunded after repayment -> only owner's portion offsets owner's spend
+                    linked_refund = q2(linked_refund + q2(rtx.shared_split_details["owner_refund_share"]))
                 else:
-                    linked_refund = q2(linked_refund + q2(rtx.verified_total))
+                    # Also subtract any payable_shared obligations created on the refund (owed back to participants: 069)
+                    reopened_for_others = q2(
+                        sum(
+                            (
+                                q2(o.original_amount)
+                                for o in rtx.obligations
+                                if o.obligation_type == "payable_shared" and o.currency.upper() == tx.currency.upper()
+                            ),
+                            D_ZERO,
+                        )
+                    )
+                    linked_refund = q2(linked_refund + max(D_ZERO, q2(q2(rtx.verified_total) - reopened_for_others)))
                 if rtx.fx_difference_amount is not None:
                     fx_diff_accum = q2((fx_diff_accum or D_ZERO) + q2(rtx.fx_difference_amount))
             elif (
@@ -1052,9 +1270,13 @@ def classify_tx_spending(
     # participant shares settle a prior advance_held obligation rather than creating a new receivable).
     tx_ccy = tx.currency.upper()
     friend_share = D_ZERO
+    rejected_personal_restore = D_ZERO
     for ob in tx.obligations:
         if ob.obligation_type in ("receivable_shared", "subscription_shared") and ob.currency.upper() == tx_ccy:
             friend_share = q2(friend_share + q2(ob.original_amount))
+            if ob.rejected_claim_personal_cost and ob.written_off_amount > D_ZERO:
+                # Scenario 085: Employer rejected part of an expense claim -> restore rejected portion to personal cost
+                rejected_personal_restore = q2(rejected_personal_restore + q2(ob.written_off_amount))
     if tt in ("shared_payment_i_paid", "subscription_shared") and tx.items:
         shared_item_share = q2(
             sum(
@@ -1063,6 +1285,8 @@ def classify_tx_spending(
             )
         )
         friend_share = min(amt, max(friend_share, shared_item_share))
+    if rejected_personal_restore > D_ZERO:
+        friend_share = max(D_ZERO, q2(friend_share - rejected_personal_restore))
 
     is_ess = tx.primary_category in essential_cats if not is_fin_charge else False
 
@@ -1127,8 +1351,21 @@ def classify_tx_spending(
             fx_difference_amount=fx_diff_accum,
         )
 
+    # Scenario 047 (BNPL): financed_principal counts toward personal spending ONCE on purchase date
+    financed_principal = D_ZERO
+    if tx.items:
+        financed_principal = q2(
+            sum(
+                (
+                    q2(it.final_price)
+                    for it in tx.items
+                    if (it.component_type or "").strip().lower() == "financed_principal"
+                ),
+                D_ZERO,
+            )
+        )
     gross = amt if tx.flow_direction == "outgoing" else D_ZERO
-    base_spendable = max(D_ZERO, q2(gross - friend_share - recoverable_deposit_share))
+    base_spendable = max(D_ZERO, q2(gross + financed_principal - friend_share - recoverable_deposit_share))
     applied_ref = min(base_spendable, linked_refund)
     excess_ref = max(D_ZERO, q2(linked_refund - base_spendable))
     net = q2(base_spendable - applied_ref)
@@ -1173,6 +1410,7 @@ def default_intelligence_config() -> Dict[str, Any]:
         "anomaly_reviews": {},
         "essential_categories": [],
         "travel_trips": [],
+        "ownership_carve_outs": [],
     }
 
 
@@ -1987,7 +2225,12 @@ def personal_item_weights(
     def _is_non_consumption_item(it: TransactionItem) -> bool:
         cat = (it.category or "").strip()
         sub = (it.subcategory or "").strip()
-        if cat in ("Shared Payments", "Transfers"):
+        comp = (it.component_type or "").strip().lower()
+        if comp in ("non_cash_redemption", "escrow", "reimbursement", "principal"):
+            return True
+        if tx.transaction_type in (*LOAN_TRANSACTION_TYPES, *INCOME_TRANSACTION_TYPES):
+            return cat != "Financial Charges"
+        if cat in ("Shared Payments", "Transfers", "Loans"):
             return True
         if cat == "Refundable Deposits" and sub == "Deposit Paid":
             return True
