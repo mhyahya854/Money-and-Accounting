@@ -307,9 +307,6 @@ def authorize_pending_hold(
     hid = str(hold_id or "").strip()
     if not hid:
         raise ValueError("hold_id is required.")
-    amt = quantize_money(amount)
-    if amt <= ZERO:
-        raise ValueError(f"Authorized hold amount must be positive, got {amt}.")
 
     with ExecutionLock(paths.temporary_dir, owner_script="pending_events.py", wait_timeout=5.0):
         from .recovery import assert_no_unresolved_recovery_state
@@ -318,13 +315,16 @@ def authorize_pending_hold(
         acc = registry.get_account(account_id)
         if acc is None:
             raise ValueError(f"Unknown account_id: {account_id}")
+        amt = quantize_money(amount, currency=acc.currency)
+        if amt <= ZERO:
+            raise ValueError(f"Authorized hold amount must be positive, got {money_str(amt, currency=acc.currency)}.")
         acc_dir = paths.account_folder(acc.relative_folder)
         store = _load_pending_store(acc_dir)
 
         for existing in store["holds"]:
             if existing.get("hold_id") == hid:
                 if (
-                    existing.get("authorized_amount") == money_str(amt)
+                    existing.get("authorized_amount") == money_str(amt, currency=acc.currency)
                     and existing.get("auth_date") == auth_date.isoformat()
                     and (existing.get("merchant") or "") == (merchant or "")
                 ):
@@ -346,10 +346,10 @@ def authorize_pending_hold(
             "auth_date": auth_date.isoformat(),
             "service_date": service_date.isoformat() if service_date else auth_date.isoformat(),
             "expires_on": expires_on.isoformat() if expires_on else None,
-            "authorized_amount": money_str(amt),
-            "captured_amount": money_str(ZERO),
-            "released_amount": money_str(ZERO),
-            "remaining_hold_amount": money_str(amt),
+            "authorized_amount": money_str(amt, currency=acc.currency),
+            "captured_amount": money_str(ZERO, currency=acc.currency),
+            "released_amount": money_str(ZERO, currency=acc.currency),
+            "remaining_hold_amount": money_str(amt, currency=acc.currency),
             "status": "PENDING",
             "late_capture_flagged": False,
             "bank_reference": bank_reference,
@@ -360,7 +360,7 @@ def authorize_pending_hold(
                 {
                     "event": "AUTHORIZED",
                     "at": datetime.now().isoformat(timespec="seconds"),
-                    "amount": money_str(amt),
+                    "amount": money_str(amt, currency=acc.currency),
                     "date": auth_date.isoformat(),
                     "note": note,
                 }
@@ -393,13 +393,7 @@ def capture_pending_hold(
 
     Replay-safe on `(hold_id, transaction_id)`.
     """
-    cap_amt = quantize_money(capture_amount)
-    if cap_amt <= ZERO:
-        raise ValueError(f"Capture amount must be positive, got {cap_amt}.")
     norm_tid = normalize_tx_id(transaction_id)
-    tip_dec = quantize_money(tip_amount) if tip_amount is not None else None
-    if tip_dec is not None and tip_dec < ZERO:
-        raise ValueError(f"Confirmed tip_amount cannot be negative, got {tip_dec}.")
 
     with ExecutionLock(paths.temporary_dir, owner_script="pending_events.py", wait_timeout=5.0):
         if not _active_commit_session:
@@ -409,6 +403,12 @@ def capture_pending_hold(
         acc = registry.get_account(account_id)
         if acc is None:
             raise ValueError(f"Unknown account_id: {account_id}")
+        cap_amt = quantize_money(capture_amount, currency=acc.currency)
+        if cap_amt <= ZERO:
+            raise ValueError(f"Capture amount must be positive, got {money_str(cap_amt, currency=acc.currency)}.")
+        tip_dec = quantize_money(tip_amount, currency=acc.currency) if tip_amount is not None else None
+        if tip_dec is not None and tip_dec < ZERO:
+            raise ValueError(f"Confirmed tip_amount cannot be negative, got {money_str(tip_dec, currency=acc.currency)}.")
         acc_dir = paths.account_folder(acc.relative_folder)
         store = _load_pending_store(acc_dir)
         hold = next((h for h in store["holds"] if h.get("hold_id") == hold_id), None)
@@ -432,9 +432,9 @@ def capture_pending_hold(
         for existing_cap in hold.get("captures") or []:
             if normalize_tx_id(str(existing_cap.get("transaction_id") or "")) == norm_tid:
                 if (
-                    existing_cap.get("amount") == money_str(cap_amt)
+                    existing_cap.get("amount") == money_str(cap_amt, currency=acc.currency)
                     and existing_cap.get("capture_date") == capture_date.isoformat()
-                    and existing_cap.get("tip_amount") == (money_str(tip_dec) if tip_dec is not None else None)
+                    and existing_cap.get("tip_amount") == (money_str(tip_dec, currency=acc.currency) if tip_dec is not None else None)
                     and bool(existing_cap.get("final_capture", True)) == bool(final_capture)
                 ):
                     return {"ok": True, "already_captured": True, "hold": dict(hold)}
@@ -453,16 +453,17 @@ def capture_pending_hold(
                 f"Pending hold '{hold_id}' was VOIDED; pass allow_late_capture_after_void=True to flag an unexpected capture."
             )
 
-        auth_amt = quantize_money(hold["authorized_amount"])
-        prev_cap = quantize_money(hold.get("captured_amount") or ZERO)
-        new_total_cap = quantize_money(prev_cap + cap_amt)
+        auth_amt = quantize_money(hold["authorized_amount"], currency=acc.currency)
+        prev_cap = quantize_money(hold.get("captured_amount") or ZERO, currency=acc.currency)
+        new_total_cap = quantize_money(prev_cap + cap_amt, currency=acc.currency)
 
         # Over-capture guard (Scenario 012: restaurant tip)
         if new_total_cap > auth_amt and not allow_overcapture:
-            expected_with_tip = quantize_money(auth_amt + (tip_dec or ZERO))
+            expected_with_tip = quantize_money(auth_amt + (tip_dec or ZERO), currency=acc.currency)
             if tip_dec is None or new_total_cap != expected_with_tip:
                 raise ValueError(
-                    f"Capture total ({new_total_cap:.2f}) exceeds authorized hold ({auth_amt:.2f}) on '{hold_id}'. "
+                    f"Capture total ({money_str(new_total_cap, currency=acc.currency)}) exceeds authorized hold "
+                    f"({money_str(auth_amt, currency=acc.currency)}) on '{hold_id}'. "
                     "Provide confirmed tip_amount (or allow_overcapture=True) to authorize over-capture."
                 )
 
@@ -473,39 +474,47 @@ def capture_pending_hold(
 
         cap_entry: Dict[str, Any] = {
             "transaction_id": norm_tid,
-            "amount": money_str(cap_amt),
+            "amount": money_str(cap_amt, currency=acc.currency),
             "capture_date": capture_date.isoformat(),
-            "tip_amount": money_str(tip_dec) if tip_dec is not None else None,
+            "tip_amount": money_str(tip_dec, currency=acc.currency) if tip_dec is not None else None,
             "final_capture": bool(final_capture),
             "late_capture": bool(is_late),
             "note": note,
             "recorded_at": datetime.now().isoformat(timespec="seconds"),
         }
         hold["captures"].append(cap_entry)
-        hold["captured_amount"] = money_str(new_total_cap)
+        hold["captured_amount"] = money_str(new_total_cap, currency=acc.currency)
 
         if is_late:
             hold["late_capture_flagged"] = True
             hold["status"] = "LATE_CAPTURED" if final_capture else "PARTIALLY_CAPTURED"
             if final_capture:
-                hold["remaining_hold_amount"] = money_str(ZERO)
-                hold["released_amount"] = money_str(max(ZERO, quantize_money(auth_amt - new_total_cap)))
+                hold["remaining_hold_amount"] = money_str(ZERO, currency=acc.currency)
+                hold["released_amount"] = money_str(
+                    max(ZERO, quantize_money(auth_amt - new_total_cap, currency=acc.currency)), currency=acc.currency
+                )
             else:
-                hold["remaining_hold_amount"] = money_str(max(ZERO, quantize_money(auth_amt - new_total_cap)))
+                hold["remaining_hold_amount"] = money_str(
+                    max(ZERO, quantize_money(auth_amt - new_total_cap, currency=acc.currency)), currency=acc.currency
+                )
         elif final_capture or new_total_cap >= auth_amt:
             hold["status"] = "CAPTURED"
-            hold["remaining_hold_amount"] = money_str(ZERO)
-            hold["released_amount"] = money_str(max(ZERO, quantize_money(auth_amt - new_total_cap)))
+            hold["remaining_hold_amount"] = money_str(ZERO, currency=acc.currency)
+            hold["released_amount"] = money_str(
+                max(ZERO, quantize_money(auth_amt - new_total_cap, currency=acc.currency)), currency=acc.currency
+            )
         else:
             hold["status"] = "PARTIALLY_CAPTURED"
-            hold["remaining_hold_amount"] = money_str(max(ZERO, quantize_money(auth_amt - new_total_cap)))
+            hold["remaining_hold_amount"] = money_str(
+                max(ZERO, quantize_money(auth_amt - new_total_cap, currency=acc.currency)), currency=acc.currency
+            )
 
         hold["events"].append(
             {
                 "event": "LATE_CAPTURED" if is_late else ("CAPTURED" if final_capture else "PARTIAL_CAPTURE"),
                 "at": datetime.now().isoformat(timespec="seconds"),
                 "transaction_id": norm_tid,
-                "amount": money_str(cap_amt),
+                "amount": money_str(cap_amt, currency=acc.currency),
                 "date": capture_date.isoformat(),
                 "note": note,
             }
@@ -555,25 +564,30 @@ def void_pending_hold(
         if cur_status in ("CAPTURED", "LATE_CAPTURED"):
             raise ValueError(f"Cannot void hold '{hold_id}' because it is already {cur_status}.")
 
-        rem = quantize_money(hold.get("remaining_hold_amount") or ZERO)
-        prev_rel = quantize_money(hold.get("released_amount") or ZERO)
-        hold["released_amount"] = money_str(quantize_money(prev_rel + rem))
-        hold["remaining_hold_amount"] = money_str(ZERO)
+        rem = quantize_money(hold.get("remaining_hold_amount") or ZERO, currency=acc.currency)
+        prev_rel = quantize_money(hold.get("released_amount") or ZERO, currency=acc.currency)
+        hold["released_amount"] = money_str(quantize_money(prev_rel + rem, currency=acc.currency), currency=acc.currency)
+        hold["remaining_hold_amount"] = money_str(ZERO, currency=acc.currency)
         # If partial captures already occurred (Scenario 014), closing remainder marks hold CAPTURED (settled);
         # if zero was captured (Scenario 015), marks hold VOIDED with zero posted expense.
-        has_captures = quantize_money(hold.get("captured_amount") or ZERO) > ZERO
+        has_captures = quantize_money(hold.get("captured_amount") or ZERO, currency=acc.currency) > ZERO
         hold["status"] = "CAPTURED" if has_captures else "VOIDED"
         hold["events"].append(
             {
                 "event": "REMAINDER_RELEASED" if has_captures else "VOIDED",
                 "at": datetime.now().isoformat(timespec="seconds"),
                 "date": (void_date or date.today()).isoformat(),
-                "released_amount": money_str(rem),
+                "released_amount": money_str(rem, currency=acc.currency),
                 "reason": reason,
             }
         )
         _save_pending_store(paths, registry, acc.account_id, acc_dir, store)
-        return {"ok": True, "already_voided": False, "released_amount": money_str(rem), "hold": dict(hold)}
+        return {
+            "ok": True,
+            "already_voided": False,
+            "released_amount": money_str(rem, currency=acc.currency),
+            "hold": dict(hold),
+        }
 
 
 def expire_pending_hold(
@@ -605,10 +619,10 @@ def expire_pending_hold(
         if cur_status in ("CAPTURED", "LATE_CAPTURED"):
             raise ValueError(f"Cannot expire hold '{hold_id}' because it is already {cur_status}.")
 
-        rem = quantize_money(hold.get("remaining_hold_amount") or ZERO)
-        prev_rel = quantize_money(hold.get("released_amount") or ZERO)
-        hold["released_amount"] = money_str(quantize_money(prev_rel + rem))
-        hold["remaining_hold_amount"] = money_str(ZERO)
+        rem = quantize_money(hold.get("remaining_hold_amount") or ZERO, currency=acc.currency)
+        prev_rel = quantize_money(hold.get("released_amount") or ZERO, currency=acc.currency)
+        hold["released_amount"] = money_str(quantize_money(prev_rel + rem, currency=acc.currency), currency=acc.currency)
+        hold["remaining_hold_amount"] = money_str(ZERO, currency=acc.currency)
         hold["status"] = "EXPIRED"
         hold["expired_on"] = (expired_on or date.today()).isoformat()
         hold["events"].append(
@@ -616,12 +630,17 @@ def expire_pending_hold(
                 "event": "EXPIRED",
                 "at": datetime.now().isoformat(timespec="seconds"),
                 "date": hold["expired_on"],
-                "released_amount": money_str(rem),
+                "released_amount": money_str(rem, currency=acc.currency),
                 "reason": reason,
             }
         )
         _save_pending_store(paths, registry, acc.account_id, acc_dir, store)
-        return {"ok": True, "already_expired": False, "released_amount": money_str(rem), "hold": dict(hold)}
+        return {
+            "ok": True,
+            "already_expired": False,
+            "released_amount": money_str(rem, currency=acc.currency),
+            "hold": dict(hold),
+        }
 
 
 def record_failed_payment_attempt(
@@ -642,9 +661,6 @@ def record_failed_payment_attempt(
     aid = str(attempt_id or "").strip()
     if not aid:
         raise ValueError("attempt_id is required.")
-    amt = quantize_money(amount)
-    if amt <= ZERO:
-        raise ValueError(f"Failed attempt amount must be positive, got {amt}.")
 
     with ExecutionLock(paths.temporary_dir, owner_script="pending_events.py", wait_timeout=5.0):
         from .recovery import assert_no_unresolved_recovery_state
@@ -653,6 +669,9 @@ def record_failed_payment_attempt(
         acc = registry.get_account(account_id)
         if acc is None:
             raise ValueError(f"Unknown account_id: {account_id}")
+        amt = quantize_money(amount, currency=acc.currency)
+        if amt <= ZERO:
+            raise ValueError(f"Failed attempt amount must be positive, got {money_str(amt, currency=acc.currency)}.")
         acc_dir = paths.account_folder(acc.relative_folder)
         store = _load_pending_store(acc_dir)
 
@@ -665,7 +684,7 @@ def record_failed_payment_attempt(
             "account_id": acc.account_id,
             "currency": acc.currency.upper(),
             "attempt_date": attempt_date.isoformat(),
-            "amount": money_str(amt),
+            "amount": money_str(amt, currency=acc.currency),
             "merchant": merchant,
             "reason": reason,
             "is_autopay": bool(is_autopay),
@@ -784,7 +803,7 @@ def settle_pending_transit_taps(
     )
     captured_holds: List[Dict[str, Any]] = []
     for hid, item in zip(hold_ids, planned["items"]):
-        amt = quantize_money(item.final_price)
+        amt = item.final_price
         res = capture_pending_hold(
             paths,
             registry,
@@ -1071,24 +1090,24 @@ def summarize_pending_holds(
                         continue
                 except ValueError:
                     pass
-            rem = quantize_money(h.get("remaining_hold_amount") or ZERO)
+            rem = quantize_money(h.get("remaining_hold_amount") or ZERO, currency=acc.currency)
             if rem > ZERO:
                 active.append(dict(h))
-                active_total = quantize_money(active_total + rem)
+                active_total = quantize_money(active_total + rem, currency=acc.currency)
 
         posted = effective_posted_balances.get(acc.account_id) if effective_posted_balances else None
-        avail_est = quantize_money(posted - active_total) if posted is not None else None
+        avail_est = quantize_money(posted - active_total, currency=acc.currency) if posted is not None else None
         by_account[acc.account_id] = {
             "account_id": acc.account_id,
             "display_name": acc.display_name,
             "currency": acc.currency.upper(),
             "active_hold_count": len(active),
-            "active_hold_total": money_str(active_total),
+            "active_hold_total": money_str(active_total, currency=acc.currency),
             "active_holds": active,
             "all_holds": list(store.get("holds") or []),
             "failed_attempts": list(store.get("failed_attempts") or []),
-            "posted_balance": money_str(posted) if posted is not None else None,
-            "available_cash_estimate": money_str(avail_est) if avail_est is not None else None,
+            "posted_balance": money_str(posted, currency=acc.currency) if posted is not None else None,
+            "available_cash_estimate": money_str(avail_est, currency=acc.currency) if avail_est is not None else None,
         }
     return {"ok": not balance_errors, "by_account": by_account, "balance_errors": balance_errors}
 
@@ -1103,7 +1122,6 @@ def verify_pending_authorizations(
     errors: List[str] = []
     verified = 0
     captures_verified = 0
-    seen_ids: set[str] = set()
     if paths.temporary_dir.exists():
         for journal in sorted(paths.temporary_dir.glob(f"{PENDING_AUTH_JOURNAL_PREFIX}*.journal.json")):
             errors.append(
@@ -1114,8 +1132,18 @@ def verify_pending_authorizations(
     except CanonicalIntegrityError as exc:
         return {"ok": False, "stores_verified": 0, "captures_verified": 0, "errors": [*errors, str(exc)]}
 
+    accounts = registry.list_accounts(include_closed=True)
+    registered_account_ids = {str(acc.account_id).strip().upper() for acc in accounts}
+    unknown_hash_accounts = sorted(
+        {str(account_id).strip().upper() for account_id in recorded_hashes} - registered_account_ids
+    )
+    for account_id in unknown_hash_accounts:
+        errors.append(
+            f"Pending authorizations registry SHA-256 entry references unknown account '{account_id}'."
+        )
+
     stores_with_captures: List[tuple[Any, Dict[str, Any], Path]] = []
-    for acc in registry.list_accounts(include_closed=True):
+    for acc in accounts:
         acc_dir = paths.account_folder(acc.relative_folder)
         fp = acc_dir / PENDING_AUTH_FILENAME
         aid_up = acc.account_id.upper()
@@ -1126,7 +1154,6 @@ def verify_pending_authorizations(
                     f"recorded in Account Registry for {acc.account_id}."
                 )
             continue
-        seen_ids.add(aid_up)
         actual_sha = sha256_file(fp)
         exp_sha = recorded_hashes.get(aid_up)
         if not exp_sha:

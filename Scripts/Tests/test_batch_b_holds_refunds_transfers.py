@@ -1795,6 +1795,100 @@ def test_pending_hold_owner_approval_is_invalidated_if_hold_changes(tmp_path: Pa
     assert account_txs[-1].balance_after == Decimal("990.00")
 
 
+def test_pending_auth_verifier_rejects_registry_hash_for_unknown_account(tmp_path: Path) -> None:
+    from accounting_core.pending_events import verify_pending_authorizations
+
+    paths, reg, _ = _setup_sandbox(tmp_path)
+    reg.set_pending_auth_hash("A999", "a" * 64)
+    result = verify_pending_authorizations(paths, reg)
+    assert result["ok"] is False
+    assert any("unknown account" in error.lower() and "a999" in error.lower() for error in result["errors"])
+
+
+def test_pending_hold_authorization_and_capture_preserve_kwd_precision(tmp_path: Path) -> None:
+    from accounting_core.pending_events import PENDING_AUTH_FILENAME, verify_pending_authorizations
+
+    paths, reg, cat = _setup_sandbox(tmp_path)
+    acc = reg.add_account(
+        institution="Synthetic KWD Bank",
+        account_name="Precision Test",
+        currency="KWD",
+        account_type="Bank",
+        year=2027,
+        approved=True,
+    )
+    hold = authorize_pending_hold(
+        paths, reg, acc.account_id, Decimal("2.345"), hold_id="HOLD-KWD-119", auth_date=date(2027, 1, 2)
+    )
+    assert hold["hold"]["authorized_amount"] == "2.345"
+
+    tx = TransactionRecord(
+        transaction_id="01",
+        account_id=acc.account_id,
+        account_display_name=acc.display_name,
+        currency="KWD",
+        transaction_type="purchase",
+        title="KWD Hold Capture",
+        summary_description="KWD hold capture",
+        primary_category="Transportation",
+        primary_subcategory="Fuel",
+        local_date=date(2027, 1, 2),
+        local_time=time(10, 0),
+        country="Kuwait",
+        income_cycle="2027-01-01 to 2027-01-31",
+        items=[_mk_item("Fuel", "Transportation", "Fuel", "2.345")],
+        verified_total=Decimal("2.345"),
+        bank_deduction=Decimal("2.345"),
+        balance_before=Decimal("100.000"),
+        balance_after=Decimal("97.655"),
+        flow_direction="outgoing",
+        pending_hold_id="HOLD-KWD-119",
+        is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, tx, opening_balance=Decimal("100.000"))
+    verified = verify_pending_authorizations(paths, reg)
+    assert verified["ok"] is True, verified["errors"]
+    assert verified["captures_verified"] == 1
+    assert verified["stores_verified"] >= 1
+    store = json.loads(
+        (paths.account_folder(acc.relative_folder) / PENDING_AUTH_FILENAME).read_text(encoding="utf-8")
+    )
+    stored_hold = store["holds"][0]
+    assert stored_hold["authorized_amount"] == "2.345"
+    assert stored_hold["captured_amount"] == "2.345"
+    assert stored_hold["released_amount"] == "0.000"
+    assert stored_hold["captures"][0]["amount"] == "2.345"
+    pending = summarize_pending_holds(
+        paths, reg, account_id=acc.account_id, posted_balances={acc.account_id: Decimal("97.655")}
+    )
+    assert pending["by_account"][acc.account_id]["available_cash_estimate"] == "97.655"
+
+    authorize_pending_hold(
+        paths, reg, acc.account_id, Decimal("1.234"), hold_id="HOLD-KWD-VOID", auth_date=date(2027, 1, 3)
+    )
+    voided = void_pending_hold(paths, reg, acc.account_id, "HOLD-KWD-VOID", void_date=date(2027, 1, 3))
+    assert voided["released_amount"] == "1.234"
+
+    authorize_pending_hold(
+        paths, reg, acc.account_id, Decimal("0.456"), hold_id="HOLD-KWD-EXPIRE", auth_date=date(2027, 1, 4)
+    )
+    expired = expire_pending_hold(
+        paths, reg, acc.account_id, "HOLD-KWD-EXPIRE", expired_on=date(2027, 1, 5)
+    )
+    assert expired["released_amount"] == "0.456"
+
+    failed = record_failed_payment_attempt(
+        paths,
+        reg,
+        acc.account_id,
+        attempt_id="KWD-FAILED-119",
+        attempt_date=date(2027, 1, 6),
+        amount=Decimal("0.001"),
+        is_autopay=True,
+    )
+    assert failed["attempt"]["amount"] == "0.001"
+
+
 def test_pending_hold_cli_and_manual_paths_record_and_resolve_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The supported CLI and manual hold screen both persist a hold, while CLI posting resolves it."""
     import Transaction as app
