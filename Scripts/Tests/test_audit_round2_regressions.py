@@ -689,7 +689,6 @@ def test_r2_s02b_interactive_fx_purchase_location_timezones_and_shared_payments(
         "1",  # Outgoing
         "1",  # Purchase
         "1",  # Shared payment check -> [1] I paid for myself only
-        "n",  # No evidence
         "2026-12-26", "10:00:00",
         "Malaysia",
         "Asia/Kuala_Lumpur",
@@ -711,7 +710,7 @@ def test_r2_s02b_interactive_fx_purchase_location_timezones_and_shared_payments(
         "__AUTO_APPROVE__",
 
         # --- 2) Shared Mode 2: I treated a friend (no repayment expected) ---
-        "3", "6", "1", "2", "2", "n",  # Outgoing -> Shared Payment Menu -> [2] I treated a friend
+        "3", "6", "1", "2", "2",  # Outgoing -> Shared Payment Menu -> [2] I treated a friend
         "2026-12-26", "12:00:00", "Malaysia", "Asia/Kuala_Lumpur", "+08:00", "", "", "", "",
         "Treated Omar Coffee", "", "Cycle 1",
         "n",  # Not FX
@@ -722,7 +721,7 @@ def test_r2_s02b_interactive_fx_purchase_location_timezones_and_shared_payments(
         "1", "__AUTO_APPROVE__",
 
         # --- 3) Shared Mode 3: I paid for a friend expecting reimbursement ---
-        "3", "6", "1", "2", "3", "n",  # Outgoing -> Shared Payment Menu -> [3] Expecting reimbursement
+        "3", "6", "1", "2", "3",  # Outgoing -> Shared Payment Menu -> [3] Expecting reimbursement
         "2026-12-26", "13:00:00", "Malaysia", "Asia/Kuala_Lumpur", "+08:00", "", "", "", "",
         "Shared Lunch With Ali", "", "Cycle 1",
         "n",
@@ -740,7 +739,7 @@ def test_r2_s02b_interactive_fx_purchase_location_timezones_and_shared_payments(
         "1", "__AUTO_APPROVE__",
 
         # --- 5) Shared Mode 5: A friend paid on my behalf (non-monetary!) ---
-        "3", "6", "1", "2", "5", "n",  # Shared Payment Menu -> [5] Friend paid on my behalf
+        "3", "6", "1", "2", "5",  # Shared Payment Menu -> [5] Friend paid on my behalf
         "2026-12-26", "15:00:00", "Malaysia", "Asia/Kuala_Lumpur", "+08:00", "", "", "", "",
         "Dinner Paid By Bilal", "", "Cycle 1",
         "Shawarma", "5", "1", "18.00", "2", "1", "n",
@@ -749,10 +748,10 @@ def test_r2_s02b_interactive_fx_purchase_location_timezones_and_shared_payments(
         "1", "__AUTO_APPROVE__",
 
         # --- 6) Repay Bilal via numbered unresolved-obligation menu! ---
-        "3", "6", "1", "2", "6", "n",  # Shared Payment Menu -> [6] Repay friend
+        "3", "6", "1", "2", "6",  # Shared Payment Menu -> [6] Repay friend
         "2026-12-26", "16:00:00", "Malaysia", "Asia/Kuala_Lumpur", "+08:00", "", "", "", "",
         "Repaid Bilal", "", "Cycle 1",
-        "1", "18.00", "", "18.00",  # Select obligation #1 (Bilal), amount 18.00, optional note "", total 18.00
+        "2", "18.00", "", "18.00",  # Select obligation #2 (Bilal), after Tariq's advance, amount 18.00, note, total 18.00
         "1", "__AUTO_APPROVE__",
 
         "0",

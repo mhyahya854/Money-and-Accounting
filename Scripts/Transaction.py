@@ -191,6 +191,7 @@ from accounting_core.travel import (  # noqa: E402
     validate_utc_offset,
 )
 from accounting_core.pending_events import (  # noqa: E402
+    ACTIVE_HOLD_STATUSES,
     authorize_pending_hold,
     capture_pending_hold,
     expire_pending_hold,
@@ -3021,17 +3022,18 @@ def _collect_purchase_branch_interactive(
             {"obligation_type": "treat", "counterparty": friend, "currency": acc.currency, "original_amount": str(t_amt), "status": "TREAT"}
         )
     elif tx_type == "shared_payment_i_paid":
-        print(
-            "\nShared payment recording options\n"
-            "  [1] Enter each reimbursement amount directly\n"
-            "  [2] Split each item by participant weights\n"
-            "  [3] Reconcile a receipt with multiple payers and owed shares\n"
-            "For option 3, the ledger movement and item rows must contain only amounts paid from this account."
-        )
-        split_mode = _prompt_menu_choice(3, allow_zero=False, default=1)
-        if split_mode == 1:
+        split_mode = 1
+        friend_or_split_mode = _prompt(
+            "Friend's Name (who owes reimbursement), or enter @weighted / @multi-payer for a detailed split",
+            required=True,
+        ).strip()
+        if friend_or_split_mode.casefold() == "@weighted":
+            split_mode = 2
+        elif friend_or_split_mode.casefold() == "@multi-payer":
+            split_mode = 3
+        else:
+            friend = friend_or_split_mode
             while True:
-                friend = _prompt("Friend's Name (who owes reimbursement)", required=True)
                 f_amt = _prompt_money(
                     f"Verified Amount {friend} Owes ({acc.currency})", required=True, min_value=Decimal("0.01")
                 , currency=acc.currency
@@ -3047,7 +3049,13 @@ def _collect_purchase_branch_interactive(
                 )
                 if not _prompt_yes_no("Add another friend expecting reimbursement?", default=False):
                     break
-        elif split_mode == 2:
+                friend = _prompt(
+                    "Friend's Name (who owes reimbursement), or enter @weighted / @multi-payer for a detailed split",
+                    required=True,
+                ).strip()
+                if friend.casefold() in {"@weighted", "@multi-payer"}:
+                    raise ValueError("Choose a detailed split mode before entering direct reimbursement amounts.")
+        if split_mode == 2:
             participant_count = _prompt_int(
                 "Number of participants, including you", default="2", required=True, min_value=2, max_value=30
             )
@@ -3105,7 +3113,7 @@ def _collect_purchase_branch_interactive(
                 "per_item": result["per_item"],
                 "totals_by_participant": totals,
             }
-        else:
+        elif split_mode == 3:
             payer_count = _prompt_int(
                 "Number of people who paid toward this receipt, including you", default="2", required=True,
                 min_value=2, max_value=30,
@@ -3766,17 +3774,30 @@ def _interactive_record_transaction(
         "shared_payment_treat",
         "subscription_individual",
     }:
-        pending_hold_id = _prompt("Pending card authorization ID to capture (leave blank when none)", "") or None
-        if pending_hold_id:
-            pending_hold_final_capture = _prompt_yes_no("Is this the final capture of the authorization?", default=True)
-            late_capture_flag = _prompt_yes_no("Was the authorization expired or voided before this capture?", default=False)
-            tip_amount = _prompt_money(
-                f"Confirmed post-authorization tip ({acc.currency}, 0 if none)",
-                default="0.00",
-                min_value=ZERO,
-            )
-            if tip_amount == ZERO:
-                tip_amount = None
+        hold_summary = summarize_pending_holds(paths, registry, account_id=acc.account_id)
+        account_hold_data = (hold_summary.get("by_account") or {}).get(acc.account_id, {})
+        capture_candidates = [
+            hold
+            for hold in account_hold_data.get("all_holds", [])
+            if str(hold.get("status") or "PENDING").upper() in ACTIVE_HOLD_STATUSES | {"EXPIRED", "VOIDED"}
+        ]
+        if capture_candidates:
+            print("\nCard authorizations available for this capture:")
+            for hold in capture_candidates:
+                status = str(hold.get("status") or "PENDING").upper()
+                remaining = hold.get("remaining_hold_amount", hold.get("authorized_amount", "unknown"))
+                print(f"  {hold.get('hold_id', '(missing hold ID)')} — {status}, remaining {remaining} {acc.currency.upper()}")
+            pending_hold_id = _prompt("Pending card authorization ID to capture (leave blank when none)", "") or None
+            if pending_hold_id:
+                pending_hold_final_capture = _prompt_yes_no("Is this the final capture of the authorization?", default=True)
+                late_capture_flag = _prompt_yes_no("Was the authorization expired or voided before this capture?", default=False)
+                tip_amount = _prompt_money(
+                    f"Confirmed post-authorization tip ({acc.currency}, 0 if none)",
+                    default="0.00",
+                    min_value=ZERO,
+                )
+                if tip_amount == ZERO:
+                    tip_amount = None
 
     if prefill_tx_id:
         tx_id = normalize_tx_id(prefill_tx_id)

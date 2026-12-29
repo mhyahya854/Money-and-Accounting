@@ -274,9 +274,6 @@ def test_manual_weighted_and_multi_payer_splits_reach_posting_and_spending(
     assert bank is not None
     mode = 2
 
-    def menu_choice(*_args, **_kwargs):
-        return mode
-
     def int_prompt(text: str, *_args, **_kwargs):
         if "people who paid" in text:
             return 2
@@ -288,7 +285,7 @@ def test_manual_weighted_and_multi_payer_splits_reach_posting_and_spending(
             return 2
         raise AssertionError(f"Unexpected integer prompt: {text}")
 
-    participant_names = iter(["Alice", "Bob", "Alice", "Bob"])
+    participant_names = iter(["@weighted", "Alice", "Bob"])
 
     def text_prompt(text: str, *_args, **_kwargs):
         return next(participant_names)
@@ -323,7 +320,6 @@ def test_manual_weighted_and_multi_payer_splits_reach_posting_and_spending(
 
     monkeypatch.setattr(transaction_app, "_prompt_yes_no", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(transaction_app, "_select_category_interactive", lambda *_args, **_kwargs: ("Basic Needs", "Groceries"))
-    monkeypatch.setattr(transaction_app, "_prompt_menu_choice", menu_choice)
     monkeypatch.setattr(transaction_app, "_prompt_int", int_prompt)
     monkeypatch.setattr(transaction_app, "_prompt", text_prompt)
     monkeypatch.setattr(transaction_app, "_prompt_money", money_prompt)
@@ -398,7 +394,7 @@ def test_manual_weighted_and_multi_payer_splits_reach_posting_and_spending(
     _approve_and_commit(paths, reg, cat, tx_weighted, opening_balance=Decimal("400.00"))
 
     mode = 3
-    participant_names = iter(["Alice", "Me", "Alice", "Bob"])
+    participant_names = iter(["@multi-payer", "Alice", "Me", "Alice", "Bob"])
     multi = transaction_app._collect_purchase_branch_interactive(
         cat,
         bank,
