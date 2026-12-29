@@ -38,6 +38,7 @@ Covers all 35 Batch B scenarios:
 
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 from datetime import date, time
@@ -70,6 +71,7 @@ from accounting_core.pending_events import (
     capture_pending_hold,
     expire_pending_hold,
     link_failed_attempt_to_success,
+    prepare_pending_transit_settlement,
     record_failed_payment_attempt,
     settle_pending_transit_taps,
     summarize_pending_holds,
@@ -270,7 +272,7 @@ def test_011_to_018_020_pending_holds_tips_voids_late_capture_autopay_transit_an
         auth_date=date(2027, 1, 3), merchant="Bistro",
     )
     # Overcapture without confirmed tip MUST fail!
-    with pytest.raises(ValueError, match="exceeds authorized hold"):
+    with pytest.raises(ValueError, match="canonical posted Excel"):
         capture_pending_hold(
             paths, reg, "A006", "HOLD-REST-012", Decimal("58.00"), transaction_id="03", capture_date=date(2027, 1, 3)
         )
@@ -319,7 +321,7 @@ def test_011_to_018_020_pending_holds_tips_voids_late_capture_autopay_transit_an
         income_cycle="2027-01-01 to 2027-01-31",
         items=[_mk_item("Keyboard", "Technology", "Computer Accessories", "60.00")],
         verified_total=Decimal("60.00"), balance_before=Decimal("867.00"), balance_after=Decimal("807.00"),
-        flow_direction="outgoing", pending_hold_id="HOLD-ORD-014", is_canonical=True,
+        flow_direction="outgoing", pending_hold_id="HOLD-ORD-014", pending_hold_final_capture=False, is_canonical=True,
     )
     _approve_and_commit(paths, reg, cat, tx14a)
     c14a = capture_pending_hold(
@@ -337,7 +339,7 @@ def test_011_to_018_020_pending_holds_tips_voids_late_capture_autopay_transit_an
         income_cycle="2027-01-01 to 2027-01-31",
         items=[_mk_item("Mouse", "Technology", "Computer Accessories", "40.00")],
         verified_total=Decimal("40.00"), balance_before=Decimal("807.00"), balance_after=Decimal("767.00"),
-        flow_direction="outgoing", pending_hold_id="HOLD-ORD-014", is_canonical=True,
+        flow_direction="outgoing", pending_hold_id="HOLD-ORD-014", pending_hold_final_capture=False, is_canonical=True,
     )
     _approve_and_commit(paths, reg, cat, tx14b)
     capture_pending_hold(
@@ -385,8 +387,8 @@ def test_011_to_018_020_pending_holds_tips_voids_late_capture_autopay_transit_an
     cap16 = capture_pending_hold(
         paths, reg, "A006", "HOLD-LATE-016", Decimal("45.00"), transaction_id="06", capture_date=date(2027, 1, 9)
     )
-    assert cap16["late_capture_flagged"] is True
     assert cap16["hold"]["status"] == "LATE_CAPTURED"
+    assert cap16["hold"]["late_capture_flagged"] is True
     assert cap16["hold"]["source_evidence_sha256"] == "deadbeef1234"
 
     # Scenario 017: Failed autopay kept visible, next-day retry succeeds & links back
@@ -423,9 +425,9 @@ def test_011_to_018_020_pending_holds_tips_voids_late_capture_autopay_transit_an
         paths, reg, "A006", Decimal("2.50"), hold_id="TAP-3", auth_date=date(2027, 1, 14),
         merchant="Metro Line", hold_kind="transit_tap", service_date=date(2027, 1, 14),
     )
-    batch18 = settle_pending_transit_taps(
-        paths, reg, "A006", ["TAP-1", "TAP-2", "TAP-3"], transaction_id="08",
-        capture_date=date(2027, 1, 16), category="Transportation", subcategory="Train",
+    batch18 = prepare_pending_transit_settlement(
+        paths, reg, "A006", ["TAP-1", "TAP-2", "TAP-3"],
+        category="Transportation", subcategory="Train",
     )
     assert batch18["total_amount"] == "10.00"
     assert [it.service_date for it in batch18["items"]] == ["2027-01-12", "2027-01-13", "2027-01-14"]
@@ -440,6 +442,11 @@ def test_011_to_018_020_pending_holds_tips_voids_late_capture_autopay_transit_an
         flow_direction="outgoing", is_canonical=True,
     )
     _approve_and_commit(paths, reg, cat, tx18)
+    settled18 = settle_pending_transit_taps(
+        paths, reg, "A006", ["TAP-1", "TAP-2", "TAP-3"], transaction_id="08",
+        capture_date=date(2027, 1, 16), category="Transportation", subcategory="Train",
+    )
+    assert all(hold["status"] == "CAPTURED" for hold in settled18["captured_holds"])
 
     # Scenario 020: Replacement card hold authorized while original hold is still visible
     authorize_pending_hold(
@@ -1457,3 +1464,405 @@ def test_092_099_100_posted_corrections_and_dst_ambiguity(tmp_path: Path) -> Non
                 ]
             )
         )
+
+
+def test_fuel_hold_capture_requires_posted_canonical_debit_and_commits_once(tmp_path: Path) -> None:
+    """A hold link must identify the exact approved canonical debit before release is recorded."""
+    paths, reg, cat = _setup_sandbox(tmp_path)
+    acc = reg.get_account("A006")
+    assert acc is not None
+
+    seed = TransactionRecord(
+        transaction_id="01", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Opening Fuel Purchase", summary_description="Earlier purchase",
+        primary_category="Transportation", primary_subcategory="Fuel",
+        local_date=date(2027, 1, 1), local_time=time(8, 0, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31",
+        items=[_mk_item("Earlier fuel", "Transportation", "Fuel", "10.00")],
+        verified_total=Decimal("10.00"), balance_before=Decimal("1000.00"), balance_after=Decimal("990.00"),
+        flow_direction="outgoing", is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, seed, opening_balance=Decimal("1000.00"))
+    authorize_pending_hold(
+        paths, reg, "A006", Decimal("200.00"), hold_id="HOLD-FUEL-WORKFLOW",
+        auth_date=date(2027, 1, 2), merchant="Fuel Stop",
+    )
+
+    with pytest.raises(ValueError, match="canonical|posted|transaction"):
+        capture_pending_hold(
+            paths, reg, "A006", "HOLD-FUEL-WORKFLOW", Decimal("65.00"),
+            transaction_id="99", capture_date=date(2027, 1, 2),
+        )
+    before = summarize_pending_holds(
+        paths, reg, account_id="A006", posted_balances={"A006": Decimal("990.00")}
+    )
+    assert before["by_account"]["A006"]["active_hold_total"] == "200.00"
+    assert before["by_account"]["A006"]["available_cash_estimate"] == "790.00"
+
+    capture_tx = TransactionRecord(
+        transaction_id="02", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Fuel Capture", summary_description="Final fuel debit",
+        primary_category="Transportation", primary_subcategory="Fuel",
+        local_date=date(2027, 1, 2), local_time=time(10, 0, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31",
+        items=[_mk_item("Fuel", "Transportation", "Fuel", "65.00")],
+        verified_total=Decimal("65.00"), balance_before=Decimal("990.00"), balance_after=Decimal("925.00"),
+        flow_direction="outgoing", pending_hold_id="HOLD-FUEL-WORKFLOW", is_canonical=True,
+    )
+    committed = _approve_and_commit(paths, reg, cat, capture_tx)
+    assert committed["ok"] is True
+    assert committed["pending_hold_updates"][0]["hold"]["status"] == "CAPTURED"
+    assert committed["pending_hold_updates"][0]["hold"]["released_amount"] == "135.00"
+
+    account_txs, _ = parse_canonical_workbook(
+        paths.account_workbook(acc.relative_folder, 2027),
+        acc,
+        project_root=paths.root,
+        canonical_start_date=reg.get_canonical_start_date(),
+    )
+    posted = next(t for t in account_txs if t.transaction_id == "02")
+    assert posted.balance_after == Decimal("925.00")
+    after = summarize_pending_holds(
+        paths, reg, account_id="A006", posted_balances={"A006": Decimal("925.00")}
+    )
+    assert after["by_account"]["A006"]["active_hold_total"] == "0.00"
+    assert after["by_account"]["A006"]["available_cash_estimate"] == "925.00"
+    assert capture_pending_hold(
+        paths, reg, "A006", "HOLD-FUEL-WORKFLOW", Decimal("65.00"),
+        transaction_id="02", capture_date=date(2027, 1, 2),
+    )["already_captured"] is True
+    with pytest.raises(ValueError, match="does not match canonical posted debit"):
+        capture_pending_hold(
+            paths, reg, "A006", "HOLD-FUEL-WORKFLOW", Decimal("64.00"),
+            transaction_id="02", capture_date=date(2027, 1, 2),
+        )
+    from accounting_core.pending_events import PENDING_AUTH_FILENAME, _load_pending_store, _save_pending_store, verify_pending_authorizations
+
+    store = _load_pending_store(paths.account_folder(acc.relative_folder))
+    store["holds"][0]["captures"][0]["transaction_id"] = "99"
+    _save_pending_store(paths, reg, "A006", paths.account_folder(acc.relative_folder), store)
+    verified = verify_pending_authorizations(paths, reg)
+    assert verified["ok"] is False
+    assert any("does not exist in canonical posted Excel" in error for error in verified["errors"])
+    assert (paths.account_folder(acc.relative_folder) / PENDING_AUTH_FILENAME).exists()
+
+
+def test_capture_rejects_wrong_account_currency_and_posted_amount_links(tmp_path: Path) -> None:
+    """A valid hash or transaction ID cannot substitute for account, currency, and movement matching."""
+    from accounting_core.recovery import scan_canonical_workbooks
+
+    paths, reg, cat = _setup_sandbox(tmp_path)
+    acc = reg.get_account("A006")
+    wrong_account = reg.get_account("A004")
+    assert acc is not None and wrong_account is not None
+    _approve_and_commit(paths, reg, cat, TransactionRecord(
+        transaction_id="01", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Opening", summary_description="Opening purchase",
+        primary_category="Basic Needs", primary_subcategory="Groceries",
+        local_date=date(2027, 1, 1), local_time=time(8, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Opening", "Basic Needs", "Groceries", "10.00")],
+        verified_total=Decimal("10.00"), balance_before=Decimal("1000.00"), balance_after=Decimal("990.00"),
+        flow_direction="outgoing", is_canonical=True,
+    ), opening_balance=Decimal("1000.00"))
+    authorize_pending_hold(paths, reg, "A006", Decimal("200.00"), hold_id="HOLD-LINK-CHECKS", auth_date=date(2027, 1, 2))
+    _approve_and_commit(paths, reg, cat, TransactionRecord(
+        transaction_id="02", account_id="A004", account_display_name=wrong_account.display_name, currency="MYR",
+        transaction_type="purchase", title="Other Account", summary_description="Other account purchase",
+        primary_category="Basic Needs", primary_subcategory="Groceries",
+        local_date=date(2027, 1, 2), local_time=time(9, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Other", "Basic Needs", "Groceries", "10.00")],
+        verified_total=Decimal("10.00"), balance_before=Decimal("100.00"), balance_after=Decimal("90.00"),
+        flow_direction="outgoing", is_canonical=True,
+    ), opening_balance=Decimal("100.00"))
+    with pytest.raises(ValueError, match="not A006"):
+        capture_pending_hold(paths, reg, "A006", "HOLD-LINK-CHECKS", Decimal("10.00"),
+                             transaction_id="02", capture_date=date(2027, 1, 2))
+
+    unlinked = TransactionRecord(
+        transaction_id="03", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Unlinked Debit", summary_description="Unlinked debit",
+        primary_category="Basic Needs", primary_subcategory="Groceries",
+        local_date=date(2027, 1, 2), local_time=time(10, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Other", "Basic Needs", "Groceries", "10.00")],
+        verified_total=Decimal("10.00"), balance_before=Decimal("990.00"), balance_after=Decimal("980.00"),
+        flow_direction="outgoing", is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, unlinked)
+    scan = scan_canonical_workbooks(paths, reg, use_derived_cache=False)
+    synthetic_currency_link = next(
+        t for entry in scan["workbooks"] for t in entry["txs"] if t.transaction_id == "03"
+    )
+    synthetic_currency_link.currency = "PKR"
+    synthetic_currency_link.pending_hold_id = "HOLD-LINK-CHECKS"
+    with pytest.raises(ValueError, match="currency/account does not match hold"):
+        capture_pending_hold(paths, reg, "A006", "HOLD-LINK-CHECKS", Decimal("10.00"),
+                             transaction_id="03", capture_date=date(2027, 1, 2), _canonical_scan=scan)
+
+    posted = TransactionRecord(
+        transaction_id="04", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Fuel Capture", summary_description="Fuel capture",
+        primary_category="Transportation", primary_subcategory="Fuel",
+        local_date=date(2027, 1, 2), local_time=time(11, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Fuel", "Transportation", "Fuel", "65.00")],
+        verified_total=Decimal("65.00"), balance_before=Decimal("980.00"), balance_after=Decimal("915.00"),
+        flow_direction="outgoing", pending_hold_id="HOLD-LINK-CHECKS", is_canonical=True,
+    )
+    committed = _approve_and_commit(paths, reg, cat, posted)
+    assert committed["pending_hold_updates"][0]["hold"]["status"] == "CAPTURED"
+    with pytest.raises(ValueError, match="does not match canonical posted debit"):
+        capture_pending_hold(paths, reg, "A006", "HOLD-LINK-CHECKS", Decimal("64.99"),
+                             transaction_id="04", capture_date=date(2027, 1, 2))
+
+
+@pytest.mark.parametrize("interrupt_stage", ["PRIMARY_COMMITTED", "PENDING_STORE_WRITTEN"])
+def test_pending_hold_commit_interruption_rolls_back_once_and_retry_posts_once(
+    tmp_path: Path, interrupt_stage: str
+) -> None:
+    """A stop after the debit or between pending-store and registry writes recovers without double-debiting."""
+    paths, reg, cat = _setup_sandbox(tmp_path)
+    acc = reg.get_account("A006")
+    assert acc is not None
+    seed = TransactionRecord(
+        transaction_id="01", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Opening", summary_description="Opening purchase",
+        primary_category="Basic Needs", primary_subcategory="Groceries",
+        local_date=date(2027, 1, 1), local_time=time(8, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Opening", "Basic Needs", "Groceries", "10.00")],
+        verified_total=Decimal("10.00"), balance_before=Decimal("1000.00"), balance_after=Decimal("990.00"),
+        flow_direction="outgoing", is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, seed, opening_balance=Decimal("1000.00"))
+    authorize_pending_hold(
+        paths, reg, "A006", Decimal("200.00"), hold_id="HOLD-RECOVERY", auth_date=date(2027, 1, 2)
+    )
+    tx = TransactionRecord(
+        transaction_id="02", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Fuel Capture", summary_description="Final debit",
+        primary_category="Transportation", primary_subcategory="Fuel",
+        local_date=date(2027, 1, 2), local_time=time(10, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Fuel", "Transportation", "Fuel", "65.00")],
+        verified_total=Decimal("65.00"), balance_before=Decimal("990.00"), balance_after=Decimal("925.00"),
+        flow_direction="outgoing", pending_hold_id="HOLD-RECOVERY", is_canonical=True,
+    )
+    preview = build_accounting_preview(paths, reg, cat, tx)
+    assert preview["validation"]["ok"], preview["validation"]["errors"]
+    op_doc, ev_hashes = build_canonical_approval_document(paths, tx)
+    state = capture_canonical_state_snapshot(paths, reg, tx)
+    proposal = create_commit_proposal(
+        paths, {"transaction_id": tx.transaction_id, "account_id": tx.account_id}, preview,
+        canonical_operation=op_doc, evidence_hashes=ev_hashes, state_snapshot=state,
+    )
+    approval = record_owner_commit_approval(
+        paths, proposal["proposal_id"],
+        owner_confirmation_text=f"APPROVE {proposal['payload_sha256'][:8].upper()}", interactive_confirmed=True,
+    )
+    with pytest.raises(InterruptedError):
+        commit_transaction(
+            paths, reg, cat, tx, commit_approval_id=approval["approval_id"],
+            simulate_interrupt_at_stage=interrupt_stage,
+        )
+
+    recovered = inspect_and_recover_interruption(paths, reg, auto_rollback_incomplete=True)
+    assert recovered["ok"] is True
+    scan = verify_all_canonical_records(paths, reg)
+    assert scan["ok"] is True, scan["errors"]
+    account_txs, _ = parse_canonical_workbook(
+        paths.account_workbook(acc.relative_folder, 2027), acc,
+        project_root=paths.root, canonical_start_date=reg.get_canonical_start_date(),
+    )
+    committed_tx = next((t for t in account_txs if t.transaction_id == "02"), None)
+    pending = summarize_pending_holds(paths, reg, account_id="A006")
+    if interrupt_stage == "PRIMARY_COMMITTED":
+        assert committed_tx is None
+        assert account_txs[-1].balance_after == Decimal("990.00")
+        assert pending["by_account"]["A006"]["active_hold_total"] == "200.00"
+        assert pending["by_account"]["A006"]["available_cash_estimate"] == "790.00"
+        with pytest.raises(ValueError, match="does not exist in canonical posted Excel"):
+            capture_pending_hold(
+                paths, reg, "A006", "HOLD-RECOVERY", Decimal("65.00"),
+                transaction_id="02", capture_date=date(2027, 1, 2),
+            )
+        # Recovery retires rolled-back IDs by design. The next approved retry uses a fresh event ID.
+        retry_tx = TransactionRecord(
+            transaction_id="03", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+            transaction_type="purchase", title="Fuel Capture", summary_description="Final debit",
+            primary_category="Transportation", primary_subcategory="Fuel",
+            local_date=date(2027, 1, 2), local_time=time(10, 0), country="Malaysia",
+            income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Fuel", "Transportation", "Fuel", "65.00")],
+            verified_total=Decimal("65.00"), balance_before=Decimal("990.00"), balance_after=Decimal("925.00"),
+            flow_direction="outgoing", pending_hold_id="HOLD-RECOVERY", is_canonical=True,
+        )
+        retried = _approve_and_commit(paths, reg, cat, retry_tx)
+        assert retried["ok"] is True
+        assert retried["pending_hold_updates"][0]["hold"]["released_amount"] == "135.00"
+        account_txs, _ = parse_canonical_workbook(
+            paths.account_workbook(acc.relative_folder, 2027), acc,
+            project_root=paths.root, canonical_start_date=reg.get_canonical_start_date(),
+        )
+        assert next(t for t in account_txs if t.transaction_id == "03").balance_after == Decimal("925.00")
+    else:
+        assert committed_tx is not None and committed_tx.balance_after == Decimal("925.00")
+        assert pending["by_account"]["A006"]["active_hold_total"] == "0.00"
+        assert pending["by_account"]["A006"]["available_cash_estimate"] == "925.00"
+        replay = capture_pending_hold(
+            paths, reg, "A006", "HOLD-RECOVERY", Decimal("65.00"),
+            transaction_id="02", capture_date=date(2027, 1, 2),
+        )
+        assert replay["already_captured"] is True
+    final_pending = summarize_pending_holds(paths, reg, account_id="A006")
+    assert final_pending["by_account"]["A006"]["active_hold_total"] == "0.00"
+    assert final_pending["by_account"]["A006"]["available_cash_estimate"] == "925.00"
+
+
+def test_pending_authorization_write_ahead_journal_recovers_registry_hash_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A standalone pending-store write is rolled forward when registry hash publication fails."""
+    from accounting_core.pending_events import verify_pending_authorizations
+
+    paths, reg, _ = _setup_sandbox(tmp_path)
+    original_set_hash = reg.set_pending_auth_hash
+
+    def fail_hash_publication(account_id: str, store_sha256: str) -> None:
+        raise OSError("synthetic stop between pending store and registry writes")
+
+    monkeypatch.setattr(reg, "set_pending_auth_hash", fail_hash_publication)
+    with pytest.raises(OSError, match="between pending store and registry"):
+        authorize_pending_hold(
+            paths, reg, "A006", Decimal("200.00"), hold_id="HOLD-JOURNAL", auth_date=date(2027, 1, 2)
+        )
+    monkeypatch.setattr(reg, "set_pending_auth_hash", original_set_hash)
+
+    inspected = inspect_and_recover_interruption(paths, reg, auto_rollback_incomplete=False)
+    assert inspected["interrupted_found"] is True
+    assert inspected["reports"][0]["operation_type"] == "pending_authorization_write"
+    repaired = inspect_and_recover_interruption(paths, reg, auto_rollback_incomplete=True)
+    assert repaired["ok"] is True
+    verified = verify_pending_authorizations(paths, reg)
+    assert verified["ok"] is True, verified["errors"]
+    pending = summarize_pending_holds(paths, reg, account_id="A006", posted_balances={"A006": Decimal("990.00")})
+    assert pending["by_account"]["A006"]["active_hold_total"] == "200.00"
+
+
+def test_pending_hold_owner_approval_is_invalidated_if_hold_changes(tmp_path: Path) -> None:
+    """Approval freshness includes the hold that will be resolved by the transaction."""
+    paths, reg, cat = _setup_sandbox(tmp_path)
+    acc = reg.get_account("A006")
+    assert acc is not None
+    _approve_and_commit(paths, reg, cat, TransactionRecord(
+        transaction_id="01", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Opening", summary_description="Opening purchase",
+        primary_category="Basic Needs", primary_subcategory="Groceries",
+        local_date=date(2027, 1, 1), local_time=time(8, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Opening", "Basic Needs", "Groceries", "10.00")],
+        verified_total=Decimal("10.00"), balance_before=Decimal("1000.00"), balance_after=Decimal("990.00"),
+        flow_direction="outgoing", is_canonical=True,
+    ), opening_balance=Decimal("1000.00"))
+    authorize_pending_hold(paths, reg, "A006", Decimal("200.00"), hold_id="HOLD-STALE", auth_date=date(2027, 1, 2))
+    tx = TransactionRecord(
+        transaction_id="02", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Fuel Capture", summary_description="Fuel capture",
+        primary_category="Transportation", primary_subcategory="Fuel",
+        local_date=date(2027, 1, 2), local_time=time(10, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Fuel", "Transportation", "Fuel", "65.00")],
+        verified_total=Decimal("65.00"), balance_before=Decimal("990.00"), balance_after=Decimal("925.00"),
+        flow_direction="outgoing", pending_hold_id="HOLD-STALE", is_canonical=True,
+    )
+    preview = build_accounting_preview(paths, reg, cat, tx)
+    op_doc, ev_hashes = build_canonical_approval_document(paths, tx)
+    proposal = create_commit_proposal(
+        paths, {"transaction_id": tx.transaction_id, "account_id": tx.account_id}, preview,
+        canonical_operation=op_doc, evidence_hashes=ev_hashes,
+        state_snapshot=capture_canonical_state_snapshot(paths, reg, tx),
+    )
+    approval = record_owner_commit_approval(
+        paths, proposal["proposal_id"],
+        owner_confirmation_text=f"APPROVE {proposal['payload_sha256'][:8].upper()}", interactive_confirmed=True,
+    )
+    void_pending_hold(paths, reg, "A006", "HOLD-STALE", void_date=date(2027, 1, 2), reason="Hold changed after approval")
+    with pytest.raises(PermissionError, match="APPROVAL INVALIDATED"):
+        commit_transaction(paths, reg, cat, tx, commit_approval_id=approval["approval_id"])
+    account_txs, _ = parse_canonical_workbook(
+        paths.account_workbook(acc.relative_folder, 2027), acc,
+        project_root=paths.root, canonical_start_date=reg.get_canonical_start_date(),
+    )
+    assert not any(t.transaction_id == "02" for t in account_txs)
+    assert account_txs[-1].balance_after == Decimal("990.00")
+
+
+def test_pending_hold_cli_and_manual_paths_record_and_resolve_capture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The supported CLI and manual hold screen both persist a hold, while CLI posting resolves it."""
+    import Transaction as app
+
+    paths, reg, cat = _setup_sandbox(tmp_path)
+    acc = reg.get_account("A006")
+    assert acc is not None
+    seed = TransactionRecord(
+        transaction_id="01", account_id="A006", account_display_name=acc.display_name, currency="MYR",
+        transaction_type="purchase", title="Opening", summary_description="Opening purchase",
+        primary_category="Basic Needs", primary_subcategory="Groceries",
+        local_date=date(2027, 1, 1), local_time=time(8, 0), country="Malaysia",
+        income_cycle="2027-01-01 to 2027-01-31", items=[_mk_item("Opening", "Basic Needs", "Groceries", "10.00")],
+        verified_total=Decimal("10.00"), balance_before=Decimal("1000.00"), balance_after=Decimal("990.00"),
+        flow_direction="outgoing", is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, seed, opening_balance=Decimal("1000.00"))
+
+    prompts = iter([1])
+    monkeypatch.setattr(app, "_prompt_menu_choice", lambda _maximum: next(prompts))
+    monkeypatch.setattr(app, "_select_account_interactive", lambda *_args, **_kwargs: acc)
+    monkeypatch.setattr(
+        app, "_prompt",
+        lambda label, default=None, required=False: {
+            "Pending Authorization ID": "HOLD-MANUAL",
+            "Merchant": "Fuel Stop",
+            "Expiration Date (YYYY-MM-DD, leave blank if unknown)": "",
+            "Hold Kind": "card_authorization",
+            "Service Date (YYYY-MM-DD, leave blank if same as authorization)": "",
+        }.get(label, default or ""),
+    )
+    monkeypatch.setattr(app, "_prompt_money", lambda *_args, **_kwargs: Decimal("200.00"))
+    monkeypatch.setattr(app, "_prompt_date_required", lambda *_args, **_kwargs: date(2027, 1, 2))
+    app._interactive_pending_hold_management(paths, reg)
+
+    parser = app.build_arg_parser()
+    cli_hold = parser.parse_args([
+        "--root", str(paths.root), "--command", "pending-hold", "--hold-action", "authorize",
+        "--account-id", "A006", "--hold-id", "HOLD-CLI", "--amount", "100.00",
+        "--auth-date", "2027-01-02", "--merchant", "Fuel Stop",
+    ])
+    assert app.run_cli_command(cli_hold)["ok"] is True
+    listed = app.run_cli_command(parser.parse_args([
+        "--root", str(paths.root), "--command", "pending-holds", "--account-id", "A006",
+    ]))
+    assert listed["by_account"]["A006"]["active_hold_total"] == "300.00"
+    assert listed["by_account"]["A006"]["available_cash_estimate"] == "690.00"
+
+    payload = {
+        "account_id": "A006", "transaction_id": "02", "transaction_type": "purchase",
+        "title": "Fuel Capture", "summary_description": "Final fuel debit",
+        "local_date": "2027-01-02", "local_time": "10:00:00", "country": "Malaysia",
+        "income_cycle": "2027-01-01 to 2027-01-31", "pending_hold_id": "HOLD-MANUAL",
+        "items": [{"description": "Fuel", "category": "Transportation", "subcategory": "Fuel",
+                    "pre_tax_price": "65.00", "tax_amount": "0.00", "tax_mode": "exempt", "final_price": "65.00"}],
+        "verified_total": "65.00",
+    }
+    payload_path = tmp_path / "fuel-capture.json"
+    payload_path.write_text(json.dumps(payload), encoding="utf-8")
+    proposal = app.run_cli_command(parser.parse_args([
+        "--root", str(paths.root), "--command", "prepare", "--payload", str(payload_path),
+    ]))
+    monkeypatch.setattr("builtins.input", lambda _prompt: f"APPROVE {proposal['payload_sha256'][:8].upper()}")
+    approval = app.run_cli_command(parser.parse_args([
+        "--root", str(paths.root), "--command", "owner-approve-commit", "--proposal-id", proposal["proposal_id"],
+    ]))
+    committed = app.run_cli_command(parser.parse_args([
+        "--root", str(paths.root), "--command", "commit", "--proposal-id", proposal["proposal_id"],
+        "--approval-id", approval["approval"]["approval_id"],
+    ]))
+    assert committed["pending_hold_updates"][0]["hold"]["released_amount"] == "135.00"
+    listed_after = app.run_cli_command(parser.parse_args([
+        "--root", str(paths.root), "--command", "pending-holds", "--account-id", "A006",
+    ]))
+    assert listed_after["by_account"]["A006"]["active_hold_total"] == "100.00"
+    assert listed_after["by_account"]["A006"]["available_cash_estimate"] == "825.00"

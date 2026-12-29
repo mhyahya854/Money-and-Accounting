@@ -88,6 +88,11 @@ def serialize_transaction(tx: TransactionRecord) -> Dict[str, Any]:
                 else {}
             ),
             **({"pending_hold_id": tx.pending_hold_id} if tx.pending_hold_id else {}),
+            **(
+                {"pending_hold_final_capture": bool(tx.pending_hold_final_capture)}
+                if tx.pending_hold_id or any("hold_id=" in str(item.note or "") for item in tx.items)
+                else {}
+            ),
             **({"late_capture_flag": True} if tx.late_capture_flag else {}),
             **({"instruction_reference": tx.instruction_reference} if tx.instruction_reference else {}),
         },
@@ -323,6 +328,7 @@ def deserialize_transaction(data: Dict[str, Any]) -> TransactionRecord:
             else None
         ),
         pending_hold_id=refs.get("pending_hold_id") or None,
+        pending_hold_final_capture=bool(refs.get("pending_hold_final_capture", True)),
         late_capture_flag=bool(refs.get("late_capture_flag", False)),
         purchase_currency=fx.get("purchase_currency"),
         purchase_amount=(

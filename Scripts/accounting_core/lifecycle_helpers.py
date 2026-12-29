@@ -86,6 +86,8 @@ def prorate_shared_period_by_occupancy(
 
 def solve_weighted_item_splits(
     items: Sequence[Dict[str, Any]],
+    *,
+    currency: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Allocate a receipt by item with per-item participant weights, reconciling rounding to the cent (062).
 
@@ -100,30 +102,30 @@ def solve_weighted_item_splits(
 
     for idx, item in enumerate(items, start=1):
         desc = str(item.get("description") or f"Item {idx}").strip()
-        amt = quantize_money(item["amount"])
+        amt = quantize_money(item["amount"], currency=currency)
         weights_map = item.get("weights") or {}
         if not weights_map:
             raise ValueError(f"Item '{desc}' must specify participant weights.")
         participants = sorted(weights_map.keys())
         weights = [to_decimal(weights_map[p]) for p in participants]
-        allocs = allocate_proportional(amt, weights)
+        allocs = allocate_proportional(amt, weights, currency=currency)
         item_shares = {p: a for p, a in zip(participants, allocs)}
         for p, a in item_shares.items():
-            totals_by_participant[p] = quantize_money(totals_by_participant.get(p, ZERO) + a)
-        grand_total = quantize_money(grand_total + amt)
+            totals_by_participant[p] = quantize_money(totals_by_participant.get(p, ZERO) + a, currency=currency)
+        grand_total = quantize_money(grand_total + amt, currency=currency)
         per_item_allocations.append(
             {
                 "description": desc,
-                "amount": money_str(amt),
-                "shares": {p: money_str(a) for p, a in item_shares.items()},
+                "amount": money_str(amt, currency=currency),
+                "shares": {p: money_str(a, currency=currency) for p, a in item_shares.items()},
             }
         )
 
-    assert quantize_money(sum(totals_by_participant.values(), ZERO)) == grand_total
+    assert quantize_money(sum(totals_by_participant.values(), ZERO), currency=currency) == grand_total
     return {
-        "grand_total": money_str(grand_total),
+        "grand_total": money_str(grand_total, currency=currency),
         "per_item": per_item_allocations,
-        "totals_by_participant": {p: money_str(v) for p, v in sorted(totals_by_participant.items())},
+        "totals_by_participant": {p: money_str(v, currency=currency) for p, v in sorted(totals_by_participant.items())},
         "totals_decimal": totals_by_participant,
     }
 
@@ -131,12 +133,14 @@ def solve_weighted_item_splits(
 def solve_multi_payer_receipt(
     paid_by: Dict[str, Decimal | str],
     owed_shares: Dict[str, Decimal | str],
+    *,
+    currency: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Preserve multiple payers on one receipt and compute exact net who-owes-whom settlements (063)."""
-    paid_dec = {p: quantize_money(v) for p, v in paid_by.items()}
-    owed_dec = {p: quantize_money(v) for p, v in owed_shares.items()}
-    total_paid = quantize_money(sum(paid_dec.values(), ZERO))
-    total_owed = quantize_money(sum(owed_dec.values(), ZERO))
+    paid_dec = {p: quantize_money(v, currency=currency) for p, v in paid_by.items()}
+    owed_dec = {p: quantize_money(v, currency=currency) for p, v in owed_shares.items()}
+    total_paid = quantize_money(sum(paid_dec.values(), ZERO), currency=currency)
+    total_owed = quantize_money(sum(owed_dec.values(), ZERO), currency=currency)
     if total_paid != total_owed:
         raise ValueError(
             f"Multi-payer receipt mismatch: total paid ({total_paid:.2f}) != total owed shares ({total_owed:.2f})."
@@ -147,7 +151,7 @@ def solve_multi_payer_receipt(
     creditors: List[List[Any]] = []
     debtors: List[List[Any]] = []
     for p in participants:
-        net = quantize_money(paid_dec.get(p, ZERO) - owed_dec.get(p, ZERO))
+        net = quantize_money(paid_dec.get(p, ZERO) - owed_dec.get(p, ZERO), currency=currency)
         net_balances[p] = net
         if net > ZERO:
             creditors.append([p, net])
@@ -160,21 +164,21 @@ def solve_multi_payer_receipt(
     while ci < len(creditors) and di < len(debtors):
         cred_name, cred_rem = creditors[ci]
         debt_name, debt_rem = debtors[di]
-        settle_amt = min(cred_rem, debt_rem)
+        settle_amt = quantize_money(min(cred_rem, debt_rem), currency=currency)
         if settle_amt > ZERO:
-            transfers.append({"from": debt_name, "to": cred_name, "amount": money_str(settle_amt) or "0.00"})
-        creditors[ci][1] = quantize_money(cred_rem - settle_amt)
-        debtors[di][1] = quantize_money(debt_rem - settle_amt)
+            transfers.append({"from": debt_name, "to": cred_name, "amount": money_str(settle_amt, currency=currency) or "0.00"})
+        creditors[ci][1] = quantize_money(cred_rem - settle_amt, currency=currency)
+        debtors[di][1] = quantize_money(debt_rem - settle_amt, currency=currency)
         if creditors[ci][1] == ZERO:
             ci += 1
         if debtors[di][1] == ZERO:
             di += 1
 
     return {
-        "total_amount": money_str(total_paid),
-        "payers": {p: money_str(v) for p, v in sorted(paid_dec.items())},
-        "owed_shares": {p: money_str(v) for p, v in sorted(owed_dec.items())},
-        "net_balances": {p: money_str(v) for p, v in sorted(net_balances.items())},
+        "total_amount": money_str(total_paid, currency=currency),
+        "payers": {p: money_str(v, currency=currency) for p, v in sorted(paid_dec.items())},
+        "owed_shares": {p: money_str(v, currency=currency) for p, v in sorted(owed_dec.items())},
+        "net_balances": {p: money_str(v, currency=currency) for p, v in sorted(net_balances.items())},
         "settlements_required": transfers,
     }
 
@@ -319,19 +323,21 @@ def compute_early_payoff_waiver(
     confirmed_remaining_principal: Decimal | str,
     accrued_interest_due: Decimal | str,
     unearned_forecast_interest: Decimal | str,
+    *,
+    currency: Optional[str] = None,
 ) -> Dict[str, str]:
     """Close confirmed liability on early installment payoff and remove ONLY unearned forecast interest (048)."""
-    princ = quantize_money(confirmed_remaining_principal)
-    accrued = quantize_money(accrued_interest_due)
-    unearned = quantize_money(unearned_forecast_interest)
+    princ = quantize_money(confirmed_remaining_principal, currency=currency)
+    accrued = quantize_money(accrued_interest_due, currency=currency)
+    unearned = quantize_money(unearned_forecast_interest, currency=currency)
     if princ < ZERO or accrued < ZERO or unearned < ZERO:
         raise ValueError("Early payoff amounts must be non-negative.")
-    payoff_total = quantize_money(princ + accrued)
+    payoff_total = quantize_money(princ + accrued, currency=currency)
     return {
-        "confirmed_principal_closed": money_str(princ) or "0.00",
-        "accrued_interest_paid": money_str(accrued) or "0.00",
-        "total_cash_payoff": money_str(payoff_total) or "0.00",
-        "unearned_forecast_interest_waived": money_str(unearned) or "0.00",
+        "confirmed_principal_closed": money_str(princ, currency=currency) or "0.00",
+        "accrued_interest_paid": money_str(accrued, currency=currency) or "0.00",
+        "total_cash_payoff": money_str(payoff_total, currency=currency) or "0.00",
+        "unearned_forecast_interest_waived": money_str(unearned, currency=currency) or "0.00",
     }
 
 
@@ -341,6 +347,7 @@ def compute_prepayment_cancellation(
     returned_cash: Decimal | str,
     *,
     cancellation_policy: str,
+    currency: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Reconcile customer prepayment cancellation under an EXPLICIT owner-supplied policy (086)."""
     policy = str(cancellation_policy or "").strip()
@@ -349,22 +356,22 @@ def compute_prepayment_cancellation(
             "Prepayment cancellation requires an explicit owner-supplied cancellation_policy "
             "(accounting recognition cannot be guessed)."
         )
-    prepaid = quantize_money(prepaid_amount)
-    earned = quantize_money(earned_amount)
-    returned = quantize_money(returned_cash)
+    prepaid = quantize_money(prepaid_amount, currency=currency)
+    earned = quantize_money(earned_amount, currency=currency)
+    returned = quantize_money(returned_cash, currency=currency)
     if prepaid <= ZERO or earned < ZERO or returned < ZERO:
         raise ValueError("Prepayment amounts must be valid non-negative figures.")
-    if quantize_money(earned + returned) > prepaid:
+    if quantize_money(earned + returned, currency=currency) > prepaid:
         raise ValueError(
             f"Earned ({earned:.2f}) + returned ({returned:.2f}) exceeds prepaid amount ({prepaid:.2f})."
         )
-    remaining_held = quantize_money(prepaid - earned - returned)
+    remaining_held = quantize_money(prepaid - earned - returned, currency=currency)
     return {
         "cancellation_policy": policy,
-        "original_prepaid_held": money_str(prepaid),
-        "earned_revenue": money_str(earned),
-        "returned_cash": money_str(returned),
-        "remaining_held_funds": money_str(remaining_held),
+        "original_prepaid_held": money_str(prepaid, currency=currency),
+        "earned_revenue": money_str(earned, currency=currency),
+        "returned_cash": money_str(returned, currency=currency),
+        "remaining_held_funds": money_str(remaining_held, currency=currency),
     }
 
 

@@ -1313,6 +1313,22 @@ def classify_tx_spending(
         net = max(D_ZERO, q2(base_personal - linked_refund, currency=tx_ccy))
         return TxSpendingEffect(D_ZERO, net, D_ZERO, linked_refund, D_ZERO, "spending", is_ess, is_fin_charge)
 
+    # A multi-payer receipt can leave the ledger owner owing another participant after
+    # their own account has already paid its share. That open payable is personal spend.
+    shared_payable = D_ZERO
+    if tt == "shared_payment_i_paid":
+        shared_payable = q2(
+            sum(
+                (
+                    q2(ob.original_amount, currency=tx_ccy)
+                    for ob in tx.obligations
+                    if ob.obligation_type == "payable_shared" and ob.currency.upper() == tx_ccy
+                ),
+                D_ZERO,
+            ),
+            currency=tx_ccy,
+        )
+
     if tt == "deposit_forfeited":
         # Realized loss of previously paid deposit (no new cash outflow today)
         net = max(D_ZERO, q2(amt - linked_refund, currency=tx_ccy))
@@ -1374,7 +1390,10 @@ def classify_tx_spending(
             currency=tx_ccy,
         )
     gross = amt if tx.flow_direction == "outgoing" else D_ZERO
-    base_spendable = max(D_ZERO, q2(gross + financed_principal - friend_share - recoverable_deposit_share, currency=tx_ccy))
+    base_spendable = max(
+        D_ZERO,
+        q2(gross + financed_principal + shared_payable - friend_share - recoverable_deposit_share, currency=tx_ccy),
+    )
     applied_ref = min(base_spendable, linked_refund)
     excess_ref = max(D_ZERO, q2(linked_refund - base_spendable, currency=tx_ccy))
     net = q2(base_spendable - applied_ref, currency=tx_ccy)

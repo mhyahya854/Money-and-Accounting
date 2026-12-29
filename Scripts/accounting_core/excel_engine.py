@@ -13,6 +13,7 @@ Implements Sections 17–23 + Audit Round 1 Corrections (#2, #4, #8, #11, #12):
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 import os
 import re
@@ -1478,6 +1479,8 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
         j_parts.append(f"tip={money_str(tx.tip_amount, currency=tx.currency)}")
     if tx.pending_hold_id:
         j_parts.append(f"hold={tx.pending_hold_id}")
+    if tx.pending_hold_id or any("hold_id=" in str(item.note or "") for item in tx.items):
+        j_parts.append(f"hold_final={1 if tx.pending_hold_final_capture else 0}")
     if tx.late_capture_flag:
         j_parts.append("late_cap=1")
     if tx.quoted_exchange_rate is not None:
@@ -1509,6 +1512,25 @@ def _write_tx_meta_row(ws, mr: int, tx: TransactionRecord, curr_fmt: str, meta_b
         j_parts.append("canonical=no")
     if tx.owner_approval and tx.owner_approval.get("commit_approval_id"):
         j_parts.append(f"appr={tx.owner_approval['commit_approval_id']}")
+    structured_meta: Dict[str, Any] = {}
+    if tx.cancellation_policy:
+        structured_meta["cancellation_policy"] = tx.cancellation_policy
+    if tx.shared_split_details:
+        structured_meta["shared_split_details"] = tx.shared_split_details
+    if structured_meta:
+        structured_json = json.dumps(
+            structured_meta,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+        structured_token = base64.urlsafe_b64encode(structured_json).decode("ascii").rstrip("=")
+        if len(structured_token) > 30_000:
+            raise ValueError(
+                f"Transaction {tx.transaction_id} owner policy/shared split details exceed the canonical Excel META limit."
+            )
+        j_parts.append(f"life_meta={structured_token}")
     set_text_cell(ws, mr, 10, " ; ".join(j_parts))
 
     for cc in range(2, 11):
@@ -2261,6 +2283,8 @@ def _parse_meta_row(
         "posting_date": None,
         "proof_sha": None,
         "appr_id": None,
+        "cancellation_policy": None,
+        "shared_split_details": None,
     }
     c_val = str(ws.cell(mr, 3).value or "")
     if c_val.startswith("type:"):
@@ -2375,6 +2399,8 @@ def _parse_meta_row(
                 pass
         elif p.startswith("hold="):
             meta["pending_hold_id"] = p[5:].strip() or None
+        elif p.startswith("hold_final="):
+            meta["pending_hold_final_capture"] = p[11:].strip().lower() not in ("0", "false", "no")
         elif p.startswith("late_cap="):
             meta["late_capture_flag"] = p[9:].strip().lower() in ("1", "true", "yes")
         elif p.startswith("qfx="):
@@ -2423,6 +2449,23 @@ def _parse_meta_row(
                 meta["is_canonical"] = False
         elif p.startswith("appr="):
             meta["appr_id"] = p[5:].strip() or None
+        elif p.startswith("life_meta="):
+            token = p[10:].strip()
+            try:
+                padded = token + ("=" * (-len(token) % 4))
+                structured = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+            except Exception as exc:
+                raise ValueError("Canonical transaction META contains an invalid life_meta payload.") from exc
+            if not isinstance(structured, dict):
+                raise ValueError("Canonical transaction META life_meta payload must be a JSON object.")
+            policy = structured.get("cancellation_policy")
+            details = structured.get("shared_split_details")
+            if policy is not None and not isinstance(policy, str):
+                raise ValueError("Canonical transaction META cancellation_policy must be text.")
+            if details is not None and not isinstance(details, dict):
+                raise ValueError("Canonical transaction META shared_split_details must be an object.")
+            meta["cancellation_policy"] = policy
+            meta["shared_split_details"] = details
     return meta
 
 
@@ -2950,6 +2993,7 @@ def parse_canonical_workbook(
                         bank_deduction=meta.get("bank_ded"),
                         tip_amount=meta.get("tip_amount"),
                         pending_hold_id=meta.get("pending_hold_id"),
+                        pending_hold_final_capture=bool(meta.get("pending_hold_final_capture", True)),
                         late_capture_flag=bool(meta.get("late_capture_flag", False)),
                         purchase_currency=meta.get("purchase_ccy"),
                         purchase_amount=meta.get("purchase_amt"),
@@ -2963,6 +3007,8 @@ def parse_canonical_workbook(
                         instruction_reference=meta.get("instruction_reference"),
                         cross_date_sweep=bool(meta.get("cross_date_sweep", False)),
                         dst_ambiguity_status=meta.get("dst_ambiguity_status"),
+                        cancellation_policy=meta.get("cancellation_policy"),
+                        shared_split_details=meta.get("shared_split_details"),
                         flow_direction=flow_direction,
                         counterparty_account_id=meta.get("cp_acc_id"),
                         counterparty_account_display=meta.get("cp_acc_disp"),

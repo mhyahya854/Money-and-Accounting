@@ -117,6 +117,7 @@ def find_all_obligations_detailed(
                         "year": year_num,
                         "income_cycle": tx.income_cycle,
                         "transaction_id": tx.transaction_id,
+                        "source_transaction": tx,
                         "json_path": jp,
                         "evidence_dir": ev_dir,
                         "workbook_path": wb_path,

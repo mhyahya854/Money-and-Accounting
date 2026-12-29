@@ -32,6 +32,7 @@ from accounting_core.approvals import (
 )
 from accounting_core.categories import CategoryCatalog
 from accounting_core.excel_engine import parse_canonical_workbook
+from accounting_core.json_records import transaction_json_path
 from accounting_core.intelligence.dataset import (
     classify_tx_spending,
     load_intelligence_dataset,
@@ -190,6 +191,475 @@ def _approve_and_commit(
     )
     assert res["ok"] is True
     return res
+
+
+def test_owner_policy_and_shared_split_survive_without_json_sidecar(tmp_path: Path) -> None:
+    """Excel remains authoritative for policy and split facts when a supporting JSON file is absent."""
+    paths, reg, cat = _setup_sandbox(tmp_path)
+    bank = reg.get_account("A006")
+    assert bank is not None
+    split_details = {
+        "method": "weighted_per_item",
+        "currency": "MYR",
+        "owner_share": "25.00",
+        "participants": {"Me": "25.00", "Alex": "15.00"},
+    }
+    tx = TransactionRecord(
+        transaction_id="01",
+        account_id=bank.account_id,
+        account_display_name=bank.display_name,
+        currency=bank.currency,
+        transaction_type="shared_payment_advance_received",
+        title="Customer Prepayment with Split Metadata",
+        summary_description="Synthetic canonical metadata round-trip",
+        primary_category="Shared Payments",
+        primary_subcategory="Advance",
+        local_date=date(2027, 1, 5),
+        local_time=time(10, 0, 0),
+        country="Synthetic",
+        income_cycle="2027-01-01 to 2027-01-31",
+        items=[_mk_item("Prepayment", "Shared Payments", "Advance", "40.00")],
+        verified_total=Decimal("40.00"),
+        balance_before=Decimal("100.00"),
+        balance_after=Decimal("140.00"),
+        flow_direction="incoming",
+        cancellation_policy="Retain only the confirmed earned milestone amount",
+        shared_split_details=split_details,
+        is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, tx, opening_balance=Decimal("100.00"))
+
+    sidecar = transaction_json_path(paths.account_evidence_dir(bank.relative_folder, 2027), tx)
+    assert sidecar.is_file()
+    sidecar.unlink()
+    parsed, _ = parse_canonical_workbook(
+        paths.account_workbook(bank.relative_folder, 2027), bank, project_root=paths.root
+    )
+    assert len(parsed) == 1
+    assert parsed[0].cancellation_policy == tx.cancellation_policy
+    assert parsed[0].shared_split_details == split_details
+
+
+def test_shared_and_liability_helpers_preserve_native_currency_precision() -> None:
+    weighted = solve_weighted_item_splits(
+        [{"description": "KWD item", "amount": "1.001", "weights": {"Me": 1, "Alice": 1}}],
+        currency="KWD",
+    )
+    assert weighted["grand_total"] == "1.001"
+    assert sum(weighted["totals_decimal"].values()) == Decimal("1.001")
+    multi = solve_multi_payer_receipt(
+        {"Me": "1.001", "Alice": "0.200"},
+        {"Me": "0.700", "Alice": "0.200", "Bob": "0.301"},
+        currency="KWD",
+    )
+    assert multi["total_amount"] == "1.201"
+    assert multi["settlements_required"] == [{"from": "Bob", "to": "Me", "amount": "0.301"}]
+    payoff = compute_early_payoff_waiver("100.001", "1.001", "18.001", currency="KWD")
+    assert payoff["total_cash_payoff"] == "101.002"
+    assert payoff["unearned_forecast_interest_waived"] == "18.001"
+    cancellation = compute_prepayment_cancellation(
+        "400.001", "150.001", "250.000", cancellation_policy="Owner-approved synthetic policy", currency="KWD"
+    )
+    assert cancellation["remaining_held_funds"] == "0.000"
+
+
+def test_manual_weighted_and_multi_payer_splits_reach_posting_and_spending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the interactive collectors, approval/commit, canonical readback, and net spending."""
+    import Transaction as transaction_app
+
+    paths, reg, cat = _setup_sandbox(tmp_path)
+    bank = reg.get_account("A006")
+    assert bank is not None
+    mode = 2
+
+    def menu_choice(*_args, **_kwargs):
+        return mode
+
+    def int_prompt(text: str, *_args, **_kwargs):
+        if "people who paid" in text:
+            return 2
+        if "participants, including you" in text:
+            return 3
+        if "owed share" in text:
+            return 3
+        if "including you" in text:
+            return 2
+        raise AssertionError(f"Unexpected integer prompt: {text}")
+
+    participant_names = iter(["Alice", "Bob", "Alice", "Bob"])
+
+    def text_prompt(text: str, *_args, **_kwargs):
+        return next(participant_names)
+
+    def money_prompt(text: str, *_args, **_kwargs):
+        if text.startswith("Independent Receipt") or text.startswith("Independent Bank Deduction"):
+            return None
+        if "Verified Account Movement" in text:
+            return Decimal("120.00") if mode == 2 else Decimal("80.00")
+        if "Amount paid from this ledger account" in text:
+            return Decimal("80.00")
+        if "Amount paid by Alice" in text:
+            return Decimal("40.00")
+        if "Me's confirmed owed share" in text:
+            return Decimal("50.00")
+        if "Alice's confirmed owed share" in text:
+            return Decimal("40.00")
+        if "Bob's confirmed owed share" in text:
+            return Decimal("30.00")
+        raise AssertionError(f"Unexpected money prompt: {text}")
+
+    def decimal_prompt(text: str, *_args, **_kwargs):
+        if "Item 1" in text:
+            return {"Me": Decimal("2"), "Alice": Decimal("1"), "Bob": Decimal("1")}[
+                text.split("'s share weight", 1)[0].replace("Item 1 — ", "")
+            ]
+        if "Item 2" in text:
+            return {"Me": Decimal("0"), "Alice": Decimal("1"), "Bob": Decimal("0")}[
+                text.split("'s share weight", 1)[0].replace("Item 2 — ", "")
+            ]
+        raise AssertionError(f"Unexpected decimal prompt: {text}")
+
+    monkeypatch.setattr(transaction_app, "_prompt_yes_no", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(transaction_app, "_select_category_interactive", lambda *_args, **_kwargs: ("Basic Needs", "Groceries"))
+    monkeypatch.setattr(transaction_app, "_prompt_menu_choice", menu_choice)
+    monkeypatch.setattr(transaction_app, "_prompt_int", int_prompt)
+    monkeypatch.setattr(transaction_app, "_prompt", text_prompt)
+    monkeypatch.setattr(transaction_app, "_prompt_money", money_prompt)
+    monkeypatch.setattr(transaction_app, "_prompt_decimal", decimal_prompt)
+
+    weighted = transaction_app._collect_purchase_branch_interactive(
+        cat,
+        bank,
+        "shared_payment_i_paid",
+        {
+            "expanded_items": [
+                {"description": "Shared pizza", "unit_price": "100.00", "tax_mode": "exempt"},
+                {"description": "Alice-only drink", "unit_price": "20.00", "tax_mode": "exempt"},
+            ]
+        },
+    )
+    assert weighted["shared_split_details"]["owner_share"] == "50.00"
+    assert weighted["obligations_payload"] == [
+        {"obligation_type": "receivable_shared", "counterparty": "Alice", "currency": "MYR", "original_amount": "45.00"},
+        {"obligation_type": "receivable_shared", "counterparty": "Bob", "currency": "MYR", "original_amount": "25.00"},
+    ]
+
+    def tx_from_result(tx_id: str, title: str, result: dict, before: Decimal) -> TransactionRecord:
+        items = [
+            TransactionItem(
+                description=str(raw["description"]),
+                category=str(raw["category"]),
+                subcategory=str(raw["subcategory"]),
+                pre_tax_price=Decimal(str(raw["pre_tax_price"])),
+                tax_amount=Decimal(str(raw["tax_amount"])) if raw.get("tax_amount") is not None else None,
+                tax_mode=str(raw.get("tax_mode") or "unknown"),
+                final_price=Decimal(str(raw["final_price"])),
+            )
+            for raw in result["items_payload"]
+        ]
+        obligations = [
+            ObligationRecord(
+                obligation_id=f"OB-{tx_id}-{idx:02d}",
+                obligation_type=str(raw["obligation_type"]),
+                counterparty=str(raw["counterparty"]),
+                currency=str(raw["currency"]),
+                original_amount=Decimal(str(raw["original_amount"])),
+            )
+            for idx, raw in enumerate(result["obligations_payload"], start=1)
+        ]
+        movement = Decimal(str(result["verified_total"]))
+        return TransactionRecord(
+            transaction_id=tx_id,
+            account_id=bank.account_id,
+            account_display_name=bank.display_name,
+            currency=bank.currency,
+            transaction_type="shared_payment_i_paid",
+            title=title,
+            summary_description=title,
+            primary_category=items[0].category,
+            primary_subcategory=items[0].subcategory,
+            local_date=date(2027, 1, int(tx_id)),
+            local_time=time(10, 0, 0),
+            country="Synthetic",
+            income_cycle="2027-01-01 to 2027-01-31",
+            items=items,
+            verified_total=movement,
+            balance_before=before,
+            balance_after=before - movement,
+            flow_direction="outgoing",
+            obligations=obligations,
+            shared_split_details=result["shared_split_details"],
+            is_canonical=True,
+        )
+
+    tx_weighted = tx_from_result("01", "Weighted shared receipt", weighted, Decimal("400.00"))
+    _approve_and_commit(paths, reg, cat, tx_weighted, opening_balance=Decimal("400.00"))
+
+    mode = 3
+    participant_names = iter(["Alice", "Me", "Alice", "Bob"])
+    multi = transaction_app._collect_purchase_branch_interactive(
+        cat,
+        bank,
+        "shared_payment_i_paid",
+        {"expanded_items": [{"description": "Owner-paid receipt portion", "unit_price": "80.00", "tax_mode": "exempt"}]},
+    )
+    assert multi["shared_split_details"]["owner_share"] == "50.00"
+    assert multi["shared_split_details"]["settlements_required"] == [{"from": "Bob", "to": "Me", "amount": "30.00"}]
+    assert multi["obligations_payload"] == [
+        {"obligation_type": "receivable_shared", "counterparty": "Bob", "currency": "MYR", "original_amount": "30.00"}
+    ]
+    tx_multi = tx_from_result("02", "Multi-payer shared receipt", multi, Decimal("280.00"))
+    _approve_and_commit(paths, reg, cat, tx_multi)
+
+    debtor_split = solve_multi_payer_receipt(
+        {"Me": "80.00", "Alice": "40.00"},
+        {"Me": "110.00", "Alice": "0.00", "Bob": "10.00"},
+        currency=bank.currency,
+    )
+    assert {tuple(row.items()) for row in debtor_split["settlements_required"]} == {
+        (("from", "Bob"), ("to", "Alice"), ("amount", "10.00")),
+        (("from", "Me"), ("to", "Alice"), ("amount", "30.00")),
+    }
+    payable_tx = TransactionRecord(
+        transaction_id="03",
+        account_id=bank.account_id,
+        account_display_name=bank.display_name,
+        currency=bank.currency,
+        transaction_type="shared_payment_i_paid",
+        title="Multi-payer receipt with owner payable",
+        summary_description="Synthetic receipt split leaves a 30.00 payable",
+        primary_category="Basic Needs",
+        primary_subcategory="Groceries",
+        local_date=date(2027, 1, 3),
+        local_time=time(10, 0, 0),
+        country="Synthetic",
+        income_cycle="2027-01-01 to 2027-01-31",
+        items=[_mk_item("Owner-paid receipt portion", "Basic Needs", "Groceries", "80.00")],
+        verified_total=Decimal("80.00"),
+        balance_before=Decimal("200.00"),
+        balance_after=Decimal("120.00"),
+        flow_direction="outgoing",
+        obligations=[
+            ObligationRecord(
+                obligation_id="OB-03-01",
+                obligation_type="payable_shared",
+                counterparty="Alice",
+                currency=bank.currency,
+                original_amount=Decimal("30.00"),
+            )
+        ],
+        shared_split_details={
+            "method": "multi_payer_receipt",
+            "currency": bank.currency,
+            "owner_label": "Me",
+            "owner_share": debtor_split["owed_shares"]["Me"],
+            "paid_by": debtor_split["payers"],
+            "owed_shares": debtor_split["owed_shares"],
+            "net_balances": debtor_split["net_balances"],
+            "settlements_required": debtor_split["settlements_required"],
+            "receipt_total": debtor_split["total_amount"],
+        },
+        is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, payable_tx)
+
+    dataset = load_intelligence_dataset(paths, reg, as_of_date=date(2027, 1, 31))
+    spending = analyze_spending(dataset)
+    assert spending["currencies"]["MYR"]["totals"]["personal_net_spend"] == "210.00"
+    parsed, _ = parse_canonical_workbook(paths.account_workbook(bank.relative_folder, 2027), bank, project_root=paths.root)
+    assert [tx.shared_split_details["method"] for tx in parsed] == [
+        "weighted_per_item",
+        "multi_payer_receipt",
+        "multi_payer_receipt",
+    ]
+    assert verify_all_canonical_records(paths, reg)["ok"] is True
+
+
+def test_manual_customer_prepayment_and_installment_payoff_settlement_workflows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Manual obligation selection reaches explicit cancellation and early-payoff posting events."""
+    import Transaction as transaction_app
+
+    paths, reg, cat = _setup_sandbox(tmp_path)
+    bank = reg.get_account("A006")
+    assert bank is not None
+    monkeypatch.setattr("builtins.input", lambda *_args, **_kwargs: "1")
+    monkeypatch.setattr(
+        transaction_app,
+        "_prompt",
+        lambda _text, default=None, **_kwargs: default or "Owner-confirmed synthetic policy",
+    )
+    money_call_count = {"early": 0}
+
+    def money_prompt(text: str, *_args, **_kwargs):
+        lowered = text.casefold()
+        if "earned under that policy" in lowered:
+            return Decimal("150.00")
+        if "cash returned" in lowered:
+            return Decimal("250.00")
+        if "verified settlement amount" in lowered:
+            return Decimal("150.00")
+        if "accrued interest due" in lowered:
+            return Decimal("0.00")
+        if "unearned forecast interest" in lowered:
+            return Decimal("18.00")
+        raise AssertionError(f"Unexpected settlement amount prompt: {text}")
+
+    monkeypatch.setattr(transaction_app, "_prompt_money", money_prompt)
+    monkeypatch.setattr(transaction_app, "_prompt_yes_no", lambda *_args, **_kwargs: True)
+
+    prepayment_policy = "Retain only the confirmed earned milestone amount"
+    prepayment = TransactionRecord(
+        transaction_id="01",
+        account_id=bank.account_id,
+        account_display_name=bank.display_name,
+        currency=bank.currency,
+        transaction_type="shared_payment_advance_received",
+        title="Customer Prepayment",
+        summary_description="Held customer funds",
+        primary_category="Shared Payments",
+        primary_subcategory="Advance",
+        local_date=date(2027, 1, 1),
+        local_time=time(10, 0, 0),
+        country="Synthetic",
+        income_cycle="2027-01-01 to 2027-01-31",
+        items=[_mk_item("Held prepayment", "Shared Payments", "Advance", "400.00")],
+        verified_total=Decimal("400.00"),
+        balance_before=Decimal("5700.00"),
+        balance_after=Decimal("6100.00"),
+        flow_direction="incoming",
+        obligations=[
+            ObligationRecord(
+                obligation_id="OB-01-01",
+                obligation_type="customer_prepayment",
+                counterparty="Synthetic Client",
+                currency=bank.currency,
+                original_amount=Decimal("400.00"),
+                policy_terms=prepayment_policy,
+            )
+        ],
+        cancellation_policy=prepayment_policy,
+        is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, prepayment, opening_balance=Decimal("5700.00"))
+    prepay_targets, prepay_related, prepay_details = transaction_app._prompt_open_obligations_settlement_interactive(
+        paths,
+        reg,
+        allowed_types=transaction_app._SETTLEMENT_BRANCH_SPECS["shared_payment_repayment_paid"]["allowed_types"],
+        currency_filter=bank.currency,
+    )
+    assert prepay_related == ["01"]
+    assert [(target["event_type"], target["amount"]) for target in prepay_targets] == [
+        ("settlement", "250.00"),
+        ("deposit_applied", "150.00"),
+    ]
+    assert prepay_details["cancellation_policy"] == prepayment_policy
+    cancel_tx = TransactionRecord(
+        transaction_id="02",
+        account_id=bank.account_id,
+        account_display_name=bank.display_name,
+        currency=bank.currency,
+        transaction_type="shared_payment_repayment_paid",
+        title="Return and Recognize Earned Prepayment",
+        summary_description="Return 250 and recognize 150 earned",
+        primary_category="Shared Payments",
+        primary_subcategory="Settlement",
+        local_date=date(2027, 1, 2),
+        local_time=time(10, 0, 0),
+        country="Synthetic",
+        income_cycle="2027-01-01 to 2027-01-31",
+        items=[_mk_item("Returned prepayment cash", "Shared Payments", "Settlement", "250.00")],
+        verified_total=Decimal("250.00"),
+        balance_before=Decimal("6100.00"),
+        balance_after=Decimal("5850.00"),
+        flow_direction="outgoing",
+        related_transaction_ids=prepay_related,
+        cancellation_policy=prepay_details["cancellation_policy"],
+        is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, cancel_tx, settlement_targets=prepay_targets)
+
+    financed = TransactionRecord(
+        transaction_id="03",
+        account_id=bank.account_id,
+        account_display_name=bank.display_name,
+        currency=bank.currency,
+        transaction_type="purchase",
+        title="Synthetic Installment Purchase",
+        summary_description="Financed principal creates installment liability",
+        primary_category="Technology",
+        primary_subcategory="Electronics",
+        local_date=date(2027, 1, 3),
+        local_time=time(10, 0, 0),
+        country="Synthetic",
+        income_cycle="2027-01-01 to 2027-01-31",
+        items=[_mk_item("Financed monitor principal", "Technology", "Electronics", "150.00", component_type="financed_principal")],
+        verified_total=Decimal("0.00"),
+        balance_before=Decimal("5850.00"),
+        balance_after=Decimal("5850.00"),
+        flow_direction="outgoing",
+        obligations=[
+            ObligationRecord(
+                obligation_id="OB-03-01",
+                obligation_type="installment_payable",
+                counterparty="Synthetic BNPL",
+                currency=bank.currency,
+                original_amount=Decimal("150.00"),
+                unearned_forecast_interest=Decimal("18.00"),
+            )
+        ],
+        is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, financed)
+
+    early_targets, early_related, early_details = transaction_app._prompt_open_obligations_settlement_interactive(
+        paths,
+        reg,
+        allowed_types=transaction_app._SETTLEMENT_BRANCH_SPECS["loan_repayment_paid"]["allowed_types"],
+        currency_filter=bank.currency,
+    )
+    assert early_related == ["03"]
+    assert [(target.get("event_type", "settlement"), target["amount"]) for target in early_targets] == [
+        ("settlement", "150.00"),
+        ("waiver", "0.00"),
+    ]
+    assert early_targets[1]["unearned_forecast_interest"] == "18.00"
+    assert early_details["accrued_interest"] == Decimal("0.00")
+    payoff_tx = TransactionRecord(
+        transaction_id="04",
+        account_id=bank.account_id,
+        account_display_name=bank.display_name,
+        currency=bank.currency,
+        transaction_type="loan_repayment_paid",
+        title="Early Installment Payoff",
+        summary_description="Close confirmed principal and waive unearned forecast interest",
+        primary_category="Loans",
+        primary_subcategory="Repayment",
+        local_date=date(2027, 1, 4),
+        local_time=time(10, 0, 0),
+        country="Synthetic",
+        income_cycle="2027-01-01 to 2027-01-31",
+        items=[_mk_item("Confirmed principal", "Loans", "Repayment", "150.00", component_type="principal")],
+        verified_total=Decimal("150.00"),
+        balance_before=Decimal("5850.00"),
+        balance_after=Decimal("5700.00"),
+        flow_direction="outgoing",
+        related_transaction_ids=early_related,
+        is_canonical=True,
+    )
+    _approve_and_commit(paths, reg, cat, payoff_tx, settlement_targets=early_targets)
+
+    all_obligations = [
+        row for row in transaction_app.find_all_obligations(paths, reg, only_open=False)
+        if row["obligation"].obligation_id == "OB-03-01"
+    ]
+    assert len(all_obligations) == 1
+    assert all_obligations[0]["obligation"].status == "RESOLVED"
+    assert all_obligations[0]["obligation"].unearned_forecast_interest == Decimal("18.00")
+    assert verify_all_canonical_records(paths, reg)["ok"] is True
 
 
 def test_041_to_049_060_credit_cards_overdrafts_bnpl_and_mortgage_escrow(tmp_path: Path) -> None:

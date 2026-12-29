@@ -184,6 +184,11 @@ def _serialize_leg_for_approval(tx: TransactionRecord) -> Dict[str, Any]:
         **({"bank_recipient_name": tx.bank_recipient_name} if tx.bank_recipient_name else {}),
         **({"attribution_confirmed": True} if tx.attribution_confirmed else {}),
         **({"pending_hold_id": tx.pending_hold_id} if tx.pending_hold_id else {}),
+        **(
+            {"pending_hold_final_capture": bool(tx.pending_hold_final_capture)}
+            if tx.pending_hold_id or any("hold_id=" in str(item.note or "") for item in tx.items)
+            else {}
+        ),
         **({"late_capture_flag": True} if tx.late_capture_flag else {}),
         **({"instruction_reference": tx.instruction_reference} if tx.instruction_reference else {}),
         **({"cross_date_sweep": True} if tx.cross_date_sweep else {}),
@@ -462,6 +467,10 @@ def capture_canonical_state_snapshot(
             )
         obligations_state.sort(key=lambda o: (o["original_tx_id"], o["obligation_id"]))
 
+    from .pending_events import snapshot_pending_hold_state
+
+    pending_hold_state = snapshot_pending_hold_state(paths, registry, tx)
+
     return {
         "primary_account": {
             "account_id": acc.account_id,
@@ -474,6 +483,7 @@ def capture_canonical_state_snapshot(
         "counterparty_account": cp_state,
         **({"additional_accounts": additional_accounts_state} if additional_accounts_state else {}),
         "settlement_obligations": obligations_state,
+        "pending_holds": pending_hold_state,
         "active_income_cycle": registry.get_state("Current Active Income Cycle") or "",
     }
 

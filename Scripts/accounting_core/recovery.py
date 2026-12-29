@@ -1997,6 +1997,11 @@ def inspect_unresolved_recovery_state(
         for cj in list_pending_cleanup_journals(paths)
         if paths.resolve_relative(cj["_journal_rel"]).resolve() not in ignore_cj_res
     ]
+    pending_authorization_journals = (
+        [paths.to_relative_posix(fp) for fp in sorted(paths.temporary_dir.glob("pending_authorizations_*.journal.json"))]
+        if paths.temporary_dir.exists()
+        else []
+    )
     orphaned_rollbacks: List[str] = []
     if paths.temporary_dir.exists():
         for fp in sorted(paths.temporary_dir.glob(".rollback_registry_*.xlsx")):
@@ -2012,13 +2017,18 @@ def inspect_unresolved_recovery_state(
         tid = cj.get("transaction_id") or "?"
         st = cj.get("stage") or "UNKNOWN"
         parts.append(f"cleanup_journal(tx={tid}, stage={st}, file={cj['_journal_rel']})")
+    for auth_journal in pending_authorization_journals:
+        parts.append(f"pending_authorization_journal(file={auth_journal})")
     for orb in orphaned_rollbacks:
         parts.append(f"orphaned_rollback({orb})")
 
     return {
-        "has_unresolved": bool(pending_checkpoints or pending_cleanup_journals or orphaned_rollbacks),
+        "has_unresolved": bool(
+            pending_checkpoints or pending_cleanup_journals or pending_authorization_journals or orphaned_rollbacks
+        ),
         "pending_checkpoints": pending_checkpoints,
         "pending_cleanup_journals": pending_cleanup_journals,
+        "pending_authorization_journals": pending_authorization_journals,
         "orphaned_rollback_files": orphaned_rollbacks,
         "summary": "; ".join(parts),
     }
@@ -2380,10 +2390,16 @@ def inspect_and_recover_interruption(
         list_pending_cleanup_journals,
         resume_evidence_cleanup,
     )
+    from .pending_events import PENDING_AUTH_JOURNAL_PREFIX, recover_pending_authorization_journals
 
     with ExecutionLock(paths.temporary_dir, owner_script="recovery.py", wait_timeout=5.0):
         pending = list_pending_checkpoints(paths)
         pending_journals = list_pending_cleanup_journals(paths)
+        pending_authorization_journals = (
+            sorted(paths.temporary_dir.glob(f"{PENDING_AUTH_JOURNAL_PREFIX}*.journal.json"))
+            if paths.temporary_dir.exists()
+            else []
+        )
         orphaned_rollbacks = (
             [
                 paths.to_relative_posix(fp)
@@ -2392,7 +2408,7 @@ def inspect_and_recover_interruption(
             if paths.temporary_dir.exists()
             else []
         )
-        if not pending and not pending_journals and not orphaned_rollbacks:
+        if not pending and not pending_journals and not pending_authorization_journals and not orphaned_rollbacks:
             return {"ok": True, "interrupted_found": False, "halt_required": False, "reports": []}
 
         planned_in_flight_dirs: set[Path] = set()
@@ -2626,6 +2642,48 @@ def inspect_and_recover_interruption(
                     "action_result": act_res,
                 }
             )
+
+        if pending_authorization_journals:
+            if halt_required:
+                overall_ok = False
+                reports.append(
+                    {
+                        "operation_type": "pending_authorization_write",
+                        "interrupted_tx_id": "",
+                        "stage": "WAITING_FOR_OTHER_RECOVERY",
+                        "journal_files_rel": [paths.to_relative_posix(p) for p in pending_authorization_journals],
+                        "recommended_action": "Resolve the other halted recovery items before replaying pending authorization writes.",
+                        "action_result": None,
+                    }
+                )
+            elif auto_rollback_incomplete:
+                # Transaction checkpoints own their pending-store snapshot and are processed first.
+                # Any journal left afterward belongs to a standalone hold mutation and is safe to roll forward.
+                auth_recovery = recover_pending_authorization_journals(paths, registry)
+                reports.append(
+                    {
+                        "operation_type": "pending_authorization_write",
+                        "interrupted_tx_id": "",
+                        "stage": "RECOVERED" if auth_recovery.get("ok") else "RECOVERY_FAILED",
+                        "journal_files_rel": [paths.to_relative_posix(p) for p in pending_authorization_journals],
+                        "recommended_action": "Replay the journaled pending-store contents and refresh the Account Registry SHA-256 anchor idempotently.",
+                        "action_result": auth_recovery,
+                    }
+                )
+                if not auth_recovery.get("ok"):
+                    overall_ok = False
+                    halt_required = True
+            else:
+                reports.append(
+                    {
+                        "operation_type": "pending_authorization_write",
+                        "interrupted_tx_id": "",
+                        "stage": "PENDING_RECOVERY",
+                        "journal_files_rel": [paths.to_relative_posix(p) for p in pending_authorization_journals],
+                        "recommended_action": "Replay the journaled pending-store contents and refresh the Account Registry SHA-256 anchor idempotently.",
+                        "action_result": None,
+                    }
+                )
 
         for orb in orphaned_rollbacks:
             overall_ok = False

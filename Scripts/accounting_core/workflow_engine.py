@@ -1875,6 +1875,14 @@ def build_accounting_preview(
         else scan_canonical_workbooks(paths, registry, use_derived_cache=True, active_year=tx.year)
     )
 
+    pending_hold_capture_preview: List[Dict[str, Any]] = []
+    try:
+        from .pending_events import preview_pending_transaction_holds
+
+        pending_hold_capture_preview = preview_pending_transaction_holds(paths, registry, tx)
+    except Exception as exc:
+        report.add_error(f"Pending hold capture validation failed: {exc}")
+
     compat = registry.check_ledger_compatibility(
         check_records=True, canonical_txs=scan["occurrences"]
     )
@@ -2524,6 +2532,7 @@ def build_accounting_preview(
         "new_obligations": [o.to_dict() for o in tx.obligations],
         "existing_open_obligations": outstanding_summary,
         "pending_resolution": pending_resolution,
+        "pending_hold_capture": pending_hold_capture_preview,
         **({"pending_cutoff_review": pending_cutoff_review} if pending_cutoff_review is not None else {}),
         **({"declined_payment_rejected": True} if declined_rejected else {}),
         "travel_hint": (
@@ -3226,6 +3235,9 @@ def commit_transaction(
             pre_scan=pre_scan,
         )
 
+        pending_hold_updates: List[Dict[str, Any]] = []
+        pending_capture_scan: Optional[Dict[str, Any]] = None
+        pending_authorization_verification: Optional[Dict[str, Any]] = None
         try:
             # 0. Scenario 116: Preflight check ALL planned workbooks are unlocked BEFORE mutating Leg 1!
             preflight_wbs: List[Path] = [paths.account_registry, wb_path]
@@ -3244,6 +3256,16 @@ def commit_transaction(
             # 1. Snapshot EVERY existing file in the complete mutation plan BEFORE modifying ANYTHING!
             session.snapshot_existing_file(paths.account_registry)
             session.snapshot_existing_file(wb_path)
+            from .pending_events import (
+                PENDING_AUTH_FILENAME,
+                _hold_ids_linked_to_transaction,
+                pending_authorization_journal_path,
+            )
+
+            if _hold_ids_linked_to_transaction(tx):
+                pending_acc_dir = paths.account_folder(acc.relative_folder)
+                session.snapshot_existing_file(pending_acc_dir / PENDING_AUTH_FILENAME)
+                session.snapshot_existing_file(pending_authorization_journal_path(paths, acc.account_id))
             if cp_wb_path is not None:
                 session.snapshot_existing_file(cp_wb_path)
             for _, _, add_wb_p, _, _ in additional_leg_specs:
@@ -3535,6 +3557,41 @@ def commit_transaction(
             if simulate_interrupt_at_stage == "SYNCHRONIZED":
                 raise InterruptedError("Simulated interruption at SYNCHRONIZED.")
 
+            if _hold_ids_linked_to_transaction(tx):
+                from .pending_events import (
+                    capture_pending_transaction_holds,
+                    verify_pending_authorizations,
+                )
+
+                pending_capture_scan = scan_canonical_workbooks(
+                    paths,
+                    registry,
+                    use_derived_cache=False,
+                )
+
+                def _after_pending_store_write() -> None:
+                    _emit_step("AFTER_PENDING_STORE_WRITE")
+                    if simulate_interrupt_at_stage == "PENDING_STORE_WRITTEN":
+                        raise InterruptedError("Simulated interruption after pending store write and before registry hash update.")
+
+                pending_hold_updates = capture_pending_transaction_holds(
+                    paths,
+                    registry,
+                    tx,
+                    canonical_scan=pending_capture_scan,
+                    on_store_written=_after_pending_store_write,
+                )
+                pending_authorization_verification = verify_pending_authorizations(
+                    paths,
+                    registry,
+                    _canonical_scan=pending_capture_scan,
+                )
+                if not pending_authorization_verification.get("ok"):
+                    raise RuntimeError(
+                        "Pending authorization ledger-link verification failed: "
+                        f"{pending_authorization_verification.get('errors')}"
+                    )
+
             # 7b. Persist approval consumption INSIDE ExecutionLock consistently with commitment!
             _emit_step("BEFORE_APPROVAL_CONSUME")
             mark_approval_consumed(paths, commit_approval_id, committed_tx_id=tx.transaction_id)
@@ -3613,6 +3670,8 @@ def commit_transaction(
                 **({"additional_workbooks": additional_wb_rels, "additional_jsons": additional_json_rels} if additional_leg_specs else {}),
                 "provisioned_cycle_accounts": provisioned_cycle_accounts,
                 "settlement_updates": settlement_results,
+                "pending_hold_updates": pending_hold_updates,
+                "pending_authorizations_verification": pending_authorization_verification,
                 "master_sync": master_sync_res,
                 "synced_master_years": sorted(synced_master_years.keys()),
                 "deleted_raw_files": deleted_raw_files,

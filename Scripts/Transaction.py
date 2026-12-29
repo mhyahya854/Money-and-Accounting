@@ -106,6 +106,12 @@ from accounting_core.grouping import (  # noqa: E402
     split_evidence_group,
 )
 from accounting_core.html_proof import sha256_file  # noqa: E402
+from accounting_core.lifecycle_helpers import (  # noqa: E402
+    compute_early_payoff_waiver,
+    compute_prepayment_cancellation,
+    solve_multi_payer_receipt,
+    solve_weighted_item_splits,
+)
 from accounting_core.json_records import serialize_transaction  # noqa: E402
 from accounting_core.locking import ExecutionLock  # noqa: E402
 from accounting_core.models import (  # noqa: E402
@@ -311,6 +317,7 @@ def _prompt_money(
     required: bool = False,
     min_value: Optional[Decimal] = None,
     max_value: Optional[Decimal] = None,
+    currency: Optional[str] = None,
 ) -> Optional[Decimal]:
     """Prompt for a valid finite monetary amount, re-prompting cleanly on invalid input."""
     while True:
@@ -318,15 +325,15 @@ def _prompt_money(
         if not val and not required:
             return None
         try:
-            amt = quantize_money(val)
+            amt = quantize_money(val, currency=currency)
         except (ValueError, TypeError) as exc:
             print(f"Invalid monetary amount: {exc}. Use digits with a dot decimal (e.g. 12.50).")
             continue
         if min_value is not None and amt < min_value:
-            print(f"Amount must be at least {quantize_money(min_value):.2f}.")
+            print(f"Amount must be at least {quantize_money(min_value, currency=currency)}.")
             continue
         if max_value is not None and amt > max_value:
-            print(f"Amount must be at most {quantize_money(max_value):.2f}.")
+            print(f"Amount must be at most {quantize_money(max_value, currency=currency)}.")
             continue
         return amt
 
@@ -398,7 +405,11 @@ def _prompt_utc_offset(text: str, default: Optional[str] = None) -> Optional[str
 
 
 def _prompt_tax_status(
-    item_desc: str, default_amount: Optional[Decimal] = None, default_mode: str = "unknown"
+    item_desc: str,
+    default_amount: Optional[Decimal] = None,
+    default_mode: str = "unknown",
+    *,
+    currency: Optional[str] = None,
 ) -> Tuple[Optional[Decimal], str]:
     """Explicitly distinguish Confirmed Zero/Exempt vs Unknown vs Not Applicable vs Verified Amount."""
     print(f"\nTax status for '{item_desc}':")
@@ -413,6 +424,7 @@ def _prompt_tax_status(
             default=str(default_amount) if default_amount is not None else None,
             required=True,
             min_value=ZERO,
+            currency=currency,
         )
         assert amt is not None
         return amt, ("inclusive" if default_mode == "inclusive" else "exclusive")
@@ -1281,6 +1293,7 @@ def build_transaction_from_payload(
         bank_deduction=bank_deduction,
         tip_amount=quantize_money(payload["tip_amount"]) if payload.get("tip_amount") is not None else None,
         pending_hold_id=payload.get("pending_hold_id") or None,
+        pending_hold_final_capture=bool(payload.get("pending_hold_final_capture", True)),
         late_capture_flag=bool(payload.get("late_capture_flag", False)),
         purchase_currency=str(payload["purchase_currency"]).upper() if payload.get("purchase_currency") else None,
         purchase_amount=(
@@ -1588,7 +1601,7 @@ def _prompt_open_obligations_settlement_interactive(
     currency_filter: Optional[str] = None,
     is_forfeiture: bool = False,
     prompt_heading: str = "Select Unresolved Obligation(s) to Settle",
-) -> Tuple[List[Dict[str, Any]], List[str]]:
+) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
     """Present unresolved obligations in a numbered menu, supporting partial & multiple simultaneous settlements."""
     open_obs = find_all_obligations(paths, registry, only_open=True)
     filtered = []
@@ -1602,7 +1615,7 @@ def _prompt_open_obligations_settlement_interactive(
 
     if not filtered:
         print(f"\nNo open matching obligations found for: {prompt_heading}")
-        return [], []
+        return [], [], {}
 
     print(f"\n{prompt_heading}:")
     for idx, item in enumerate(filtered, start=1):
@@ -1616,7 +1629,7 @@ def _prompt_open_obligations_settlement_interactive(
 
     raw_sel = input("Select obligation number(s) (e.g. 1 or 1,2 for simultaneous settlements, or 0): ").strip()
     if not raw_sel or raw_sel == "0":
-        return [], []
+        return [], [], {}
 
     selected_indices: List[int] = []
     for tok in raw_sel.split(","):
@@ -1628,16 +1641,74 @@ def _prompt_open_obligations_settlement_interactive(
 
     targets: List[Dict[str, Any]] = []
     related_txs: List[str] = []
+    workflow_details: Dict[str, Any] = {}
     for idx in selected_indices:
         item = filtered[idx]
         ob = item["obligation"]
+        if ob.obligation_type == "customer_prepayment" and not is_forfeiture:
+            source_tx = item.get("source_transaction")
+            policy_default = ob.policy_terms or getattr(source_tx, "cancellation_policy", None) or ""
+            policy = _prompt(
+                f"Owner-confirmed cancellation policy for {ob.obligation_id}",
+                default=policy_default,
+                required=True,
+            )
+            earned = _prompt_money(
+                f"Prepayment amount earned under that policy ({ob.currency}, max {ob.remaining_amount:.2f})",
+                default="0.00",
+                required=True,
+                min_value=ZERO,
+                max_value=ob.remaining_amount,
+                currency=ob.currency,
+            ) or ZERO
+            max_return = quantize_money(ob.remaining_amount - earned, currency=ob.currency)
+            returned = _prompt_money(
+                f"Prepayment cash returned ({ob.currency}, max {max_return:.2f})",
+                default=f"{max_return:.2f}",
+                required=True,
+                min_value=ZERO,
+                max_value=max_return,
+                currency=ob.currency,
+            ) or ZERO
+            calc = compute_prepayment_cancellation(
+                ob.remaining_amount,
+                earned,
+                returned,
+                cancellation_policy=policy,
+                currency=ob.currency,
+            )
+            workflow_details["cancellation_policy"] = calc["cancellation_policy"]
+            if returned > ZERO:
+                targets.append(
+                    {
+                        "original_tx_id": item["transaction_id"],
+                        "obligation_id": ob.obligation_id,
+                        "amount": str(returned),
+                        "event_type": "settlement",
+                        "note": f"Returned customer prepayment under policy: {policy}",
+                    }
+                )
+            if earned > ZERO:
+                targets.append(
+                    {
+                        "original_tx_id": item["transaction_id"],
+                        "obligation_id": ob.obligation_id,
+                        "amount": str(earned),
+                        "event_type": "deposit_applied",
+                        "note": f"Earned under owner-confirmed cancellation policy: {policy}",
+                    }
+                )
+            if item["transaction_id"] not in related_txs:
+                related_txs.append(item["transaction_id"])
+            continue
         action_word = "forfeiture" if is_forfeiture else "settlement"
         amt = _prompt_money(
             f"Verified {action_word} amount for {ob.obligation_id} ({ob.counterparty}, max {ob.remaining_amount:.2f} {ob.currency})",
-            default=f"{ob.remaining_amount:.2f}",
+            default=str(ob.remaining_amount),
             required=True,
             min_value=Decimal("0.01"),
             max_value=ob.remaining_amount,
+            currency=ob.currency,
         )
         assert amt is not None
         note = _prompt(f"Note for {ob.obligation_id} (optional)", "")
@@ -1651,10 +1722,45 @@ def _prompt_open_obligations_settlement_interactive(
                 "note": note,
             }
         )
+        if ob.obligation_type == "installment_payable" and not is_forfeiture:
+            if _prompt_yes_no(
+                f"Is this an early payoff for {ob.obligation_id} with a separately confirmed unearned-interest waiver?",
+                default=False,
+            ):
+                accrued = _prompt_money(
+                    f"Accrued interest due in cash ({ob.currency}, 0 if none)",
+                    default="0.00",
+                    required=True,
+                    min_value=ZERO,
+                    currency=ob.currency,
+                ) or ZERO
+                unearned = _prompt_money(
+                    f"Unearned forecast interest confirmed waived ({ob.currency}, 0 if none)",
+                    default="0.00",
+                    required=True,
+                    min_value=ZERO,
+                    currency=ob.currency,
+                ) or ZERO
+                payoff = compute_early_payoff_waiver(amt, accrued, unearned, currency=ob.currency)
+                workflow_details["accrued_interest"] = quantize_money(
+                    workflow_details.get("accrued_interest", ZERO) + accrued,
+                    currency=ob.currency,
+                )
+                if quantize_money(unearned, currency=ob.currency) > ZERO:
+                    targets.append(
+                        {
+                            "original_tx_id": item["transaction_id"],
+                            "obligation_id": ob.obligation_id,
+                            "amount": "0.00",
+                            "event_type": "waiver",
+                            "unearned_forecast_interest": payoff["unearned_forecast_interest_waived"],
+                            "note": "Owner-confirmed early payoff waiver",
+                        }
+                    )
         if item["transaction_id"] not in related_txs:
             related_txs.append(item["transaction_id"])
 
-    return targets, related_txs
+    return targets, related_txs, workflow_details
 
 
 def _prompt_select_original_purchase_for_refund(
@@ -2221,7 +2327,7 @@ _SETTLEMENT_BRANCH_SPECS: Dict[str, Dict[str, Any]] = {
         "is_forfeiture": False,
     },
     "shared_payment_repayment_paid": {
-        "allowed_types": {"payable_shared"},
+        "allowed_types": {"payable_shared", "advance_held", "deposit_repayable", "customer_prepayment"},
         "heading": "Select Unresolved Obligation(s) You Owe a Friend",
         "amt_label": "Total Repayment Paid",
         "category": "Shared Payments",
@@ -2237,7 +2343,7 @@ _SETTLEMENT_BRANCH_SPECS: Dict[str, Dict[str, Any]] = {
         "is_forfeiture": False,
     },
     "loan_repayment_paid": {
-        "allowed_types": {"loan_payable"},
+        "allowed_types": {"loan_payable", "installment_payable"},
         "heading": "Select Outstanding Borrowed Loan(s) You Are Repaying",
         "amt_label": "Loan Repayment Amount Paid",
         "category": "Loans",
@@ -2615,7 +2721,7 @@ def _collect_shared_subscription_interactive(
         if p_mode == 1:
             rem_owed = p_share
         elif p_mode == 2:
-            adv_targets, adv_rel = _prompt_open_obligations_settlement_interactive(
+            adv_targets, adv_rel, _ = _prompt_open_obligations_settlement_interactive(
                 paths,
                 registry,
                 allowed_types={"advance_held"},
@@ -2732,7 +2838,7 @@ def _collect_refund_branch_interactive(
             and o["obligation"].currency.upper() == acc.currency.upper()
         ]
         if open_pending:
-            settle_tgts, settle_rel = _prompt_open_obligations_settlement_interactive(
+            settle_tgts, settle_rel, _ = _prompt_open_obligations_settlement_interactive(
                 paths,
                 registry,
                 allowed_types={"refund_pending"},
@@ -2796,10 +2902,12 @@ def _collect_purchase_branch_interactive(
         print(f"\nStage 5 — Classify {len(ocr_items)} OCR-extracted item(s):")
         rec_tax_total_ocr = ocr_proposal.get("receipt_tax_total")
         allocated_taxes: List[Optional[Decimal]] = [None] * len(ocr_items)
-        if rec_tax_total_ocr is not None and quantize_money(rec_tax_total_ocr) > ZERO:
-            weights = [quantize_money(x["unit_price"]) for x in ocr_items]
-            allocated_taxes = list(allocate_proportional(quantize_money(rec_tax_total_ocr), weights))
-        elif rec_tax_total_ocr is not None and quantize_money(rec_tax_total_ocr) == ZERO:
+        if rec_tax_total_ocr is not None and quantize_money(rec_tax_total_ocr, currency=item_currency) > ZERO:
+            weights = [quantize_money(x["unit_price"], currency=item_currency) for x in ocr_items]
+            allocated_taxes = list(
+                allocate_proportional(quantize_money(rec_tax_total_ocr, currency=item_currency), weights, currency=item_currency)
+            )
+        elif rec_tax_total_ocr is not None and quantize_money(rec_tax_total_ocr, currency=item_currency) == ZERO:
             allocated_taxes = [ZERO] * len(ocr_items)
 
         for idx, raw_it in enumerate(ocr_items):
@@ -2808,13 +2916,13 @@ def _collect_purchase_branch_interactive(
                 f"({raw_it['unit_price']} {item_currency})"
             )
             cat, sub = _select_category_interactive(catalog)
-            base_p = quantize_money(raw_it["unit_price"])
+            base_p = quantize_money(raw_it["unit_price"], currency=item_currency)
             tax_amt = allocated_taxes[idx]
             tax_mode = raw_it.get("tax_mode") or ("unknown" if tax_amt is None else "exclusive")
             if tax_mode == "inclusive" and tax_amt is not None:
-                pre_p, final_p = quantize_money(base_p - tax_amt), base_p
+                pre_p, final_p = quantize_money(base_p - tax_amt, currency=item_currency), base_p
             else:
-                pre_p, final_p = base_p, quantize_money(base_p + (tax_amt or ZERO))
+                pre_p, final_p = base_p, quantize_money(base_p + (tax_amt or ZERO), currency=item_currency)
             item_dict: Dict[str, Any] = {
                 "description": raw_it["description"],
                 "category": cat,
@@ -2834,12 +2942,12 @@ def _collect_purchase_branch_interactive(
         while True:
             desc = _prompt("Product / Item Description (brand & size if known)", required=True)
             cat, sub = _select_category_interactive(catalog)
-            pre = _prompt_money(f"Pre-tax Item Price ({item_currency})", required=True)
+            pre = _prompt_money(f"Pre-tax Item Price ({item_currency})", required=True, currency=item_currency)
             assert pre is not None
-            tax_amt, tax_mode = _prompt_tax_status(desc)
+            tax_amt, tax_mode = _prompt_tax_status(desc, currency=item_currency)
             qty = _prompt_int("Quantity of identical units", "1", required=True, min_value=1)
             assert qty is not None
-            final_p = quantize_money(pre + (tax_amt or ZERO))
+            final_p = quantize_money(pre + (tax_amt or ZERO), currency=item_currency)
             item_dict = {
                 "description": desc,
                 "category": cat,
@@ -2860,55 +2968,239 @@ def _collect_purchase_branch_interactive(
     def _ocr_def(key: str) -> str:
         return str(ocr_proposal[key]) if (ocr_proposal and ocr_proposal.get(key) is not None) else ""
 
-    rec_sub = _prompt_money(f"Independent Receipt Subtotal ({item_currency}, leave blank if N/A)", default=_ocr_def("receipt_subtotal"))
-    rec_tax = _prompt_money(f"Independent Receipt Tax Total ({item_currency}, leave blank if N/A)", default=_ocr_def("receipt_tax_total"))
-    rec_tot = _prompt_money(f"Independent Receipt Final Total ({item_currency}, leave blank if N/A)", default=_ocr_def("receipt_final_total"))
+    rec_sub = _prompt_money(
+        f"Independent Receipt Subtotal ({item_currency}, leave blank if N/A)",
+        default=_ocr_def("receipt_subtotal"),
+        currency=item_currency,
+    )
+    rec_tax = _prompt_money(
+        f"Independent Receipt Tax Total ({item_currency}, leave blank if N/A)",
+        default=_ocr_def("receipt_tax_total"),
+        currency=item_currency,
+    )
+    rec_tot = _prompt_money(
+        f"Independent Receipt Final Total ({item_currency}, leave blank if N/A)",
+        default=_ocr_def("receipt_final_total"),
+        currency=item_currency,
+    )
     bank_ded = _prompt_money(
         f"Independent Bank Deduction ({acc.currency}, required for FX purchase; blank if N/A/Non-Monetary)",
         default=_ocr_def("bank_deduction"),
         required=is_fx,
+        currency=acc.currency,
     )
 
     if is_fx:
         fx_item_sum = sum(
-            (quantize_money(x["final_price"]) * int(x.get("quantity", 1)) for x in items_payload),
+            (quantize_money(x["final_price"], currency=item_currency) * int(x.get("quantity", 1)) for x in items_payload),
             ZERO,
         )
         purchase_amount = rec_tot if rec_tot is not None else fx_item_sum
         if rec_tot is None:
             rec_tot = purchase_amount
         verified_total = bank_ded if bank_ded is not None else _prompt_money(
-            f"Verified Account Movement ({acc.currency})", required=True
+            f"Verified Account Movement ({acc.currency})", required=True, currency=acc.currency
         )
         assert verified_total is not None
     else:
         verified_def = str(bank_ded) if bank_ded is not None else (str(rec_tot) if rec_tot is not None else None)
         verified_total = _prompt_money(
-            f"Verified Account Movement ({acc.currency})", default=verified_def, required=True
+            f"Verified Account Movement ({acc.currency})", default=verified_def, required=True, currency=acc.currency
         )
         assert verified_total is not None
 
     obligations_payload: List[Dict[str, Any]] = []
+    shared_split_details: Optional[Dict[str, Any]] = None
     if tx_type == "shared_payment_treat":
         friend = _prompt("Friend's Name (whom you treated)", required=True)
-        t_amt = _prompt_money(f"Treated Amount ({acc.currency})", default=f"{verified_total:.2f}", required=True, min_value=ZERO)
+        t_amt = _prompt_money(
+            f"Treated Amount ({acc.currency})", default=str(verified_total), required=True, min_value=ZERO, currency=acc.currency
+        )
         assert t_amt is not None
         obligations_payload.append(
             {"obligation_type": "treat", "counterparty": friend, "currency": acc.currency, "original_amount": str(t_amt), "status": "TREAT"}
         )
     elif tx_type == "shared_payment_i_paid":
-        while True:
-            friend = _prompt("Friend's Name (who owes reimbursement)", required=True)
-            f_amt = _prompt_money(f"Verified Amount {friend} Owes ({acc.currency})", required=True, min_value=Decimal("0.01"))
-            assert f_amt is not None
-            obligations_payload.append(
-                {"obligation_type": "receivable_shared", "counterparty": friend, "currency": acc.currency, "original_amount": str(f_amt)}
+        print(
+            "\nShared payment recording options\n"
+            "  [1] Enter each reimbursement amount directly\n"
+            "  [2] Split each item by participant weights\n"
+            "  [3] Reconcile a receipt with multiple payers and owed shares\n"
+            "For option 3, the ledger movement and item rows must contain only amounts paid from this account."
+        )
+        split_mode = _prompt_menu_choice(3, allow_zero=False, default=1)
+        if split_mode == 1:
+            while True:
+                friend = _prompt("Friend's Name (who owes reimbursement)", required=True)
+                f_amt = _prompt_money(
+                    f"Verified Amount {friend} Owes ({acc.currency})", required=True, min_value=Decimal("0.01")
+                , currency=acc.currency
+                )
+                assert f_amt is not None
+                obligations_payload.append(
+                    {
+                        "obligation_type": "receivable_shared",
+                        "counterparty": friend,
+                        "currency": acc.currency,
+                        "original_amount": str(f_amt),
+                    }
+                )
+                if not _prompt_yes_no("Add another friend expecting reimbursement?", default=False):
+                    break
+        elif split_mode == 2:
+            participant_count = _prompt_int(
+                "Number of participants, including you", default="2", required=True, min_value=2, max_value=30
             )
-            if not _prompt_yes_no("Add another friend expecting reimbursement?", default=False):
-                break
+            assert participant_count is not None
+            participant_names = ["Me"]
+            while len(participant_names) < participant_count:
+                name = _prompt("Participant name", required=True).strip()
+                if not name:
+                    print("Participant name cannot be blank.")
+                    continue
+                if name.casefold() in {existing.casefold() for existing in participant_names}:
+                    print("Participant names must be unique. 'Me' is reserved for the ledger owner.")
+                    continue
+                participant_names.append(name)
+            split_items: List[Dict[str, Any]] = []
+            for idx, item in enumerate(items_payload, start=1):
+                item_amount = quantize_money(
+                    quantize_money(item["final_price"], currency=acc.currency)
+                    * int(item.get("quantity", 1) or 1),
+                    currency=acc.currency,
+                )
+                weights: Dict[str, Decimal] = {}
+                print(f"\nWeights for item {idx}, {item.get('description') or f'Item {idx}'} ({item_amount} {acc.currency})")
+                for name in participant_names:
+                    weights[name] = _prompt_decimal(
+                        f"Item {idx} — {name}'s share weight (0 if this participant owes none)",
+                        default="1",
+                        required=True,
+                        min_value=ZERO,
+                    ) or ZERO
+                split_items.append(
+                    {
+                        "description": item.get("description") or f"Item {idx}",
+                        "amount": item_amount,
+                        "weights": weights,
+                    }
+                )
+            result = solve_weighted_item_splits(split_items, currency=acc.currency)
+            totals = result["totals_by_participant"]
+            for name, amount in totals.items():
+                if name.casefold() != "me" and quantize_money(amount, currency=acc.currency) > ZERO:
+                    obligations_payload.append(
+                        {
+                            "obligation_type": "receivable_shared",
+                            "counterparty": name,
+                            "currency": acc.currency,
+                            "original_amount": amount,
+                        }
+                    )
+            shared_split_details = {
+                "method": "weighted_per_item",
+                "currency": acc.currency,
+                "owner_label": "Me",
+                "owner_share": totals.get("Me", "0.00"),
+                "per_item": result["per_item"],
+                "totals_by_participant": totals,
+            }
+        else:
+            payer_count = _prompt_int(
+                "Number of people who paid toward this receipt, including you", default="2", required=True,
+                min_value=2, max_value=30,
+            )
+            assert payer_count is not None
+            paid_by: Dict[str, Decimal] = {
+                "Me": _prompt_money(
+                    f"Amount paid from this ledger account ({acc.currency})",
+                    default=str(verified_total),
+                    required=True,
+                    min_value=ZERO,
+                    currency=acc.currency,
+                ) or ZERO
+            }
+            while len(paid_by) < payer_count:
+                name = _prompt("Other payer name", required=True).strip()
+                if not name:
+                    print("Payer name cannot be blank.")
+                    continue
+                if name.casefold() in {existing.casefold() for existing in paid_by}:
+                    print("Payer names must be unique. 'Me' is reserved for the ledger owner.")
+                    continue
+                paid_by[name] = _prompt_money(
+                    f"Amount paid by {name} ({acc.currency})", required=True, min_value=ZERO, currency=acc.currency
+                ) or ZERO
+            owed_count = _prompt_int(
+                "Number of participants with an owed share", default=str(payer_count), required=True,
+                min_value=1, max_value=30,
+            )
+            assert owed_count is not None
+            owed_shares: Dict[str, Decimal] = {}
+            while len(owed_shares) < owed_count:
+                name = _prompt("Participant owed-share name (enter Me for the ledger owner)", required=True).strip()
+                if not name:
+                    print("Participant name cannot be blank.")
+                    continue
+                if name.casefold() == "me":
+                    name = "Me"
+                if name.casefold() in {existing.casefold() for existing in owed_shares}:
+                    print("Owed-share participant names must be unique.")
+                    continue
+                owed_shares[name] = _prompt_money(
+                    f"{name}'s confirmed owed share ({acc.currency})", required=True, min_value=ZERO, currency=acc.currency
+                ) or ZERO
+            if "Me" not in owed_shares:
+                raise ValueError("Multi-payer owed shares must include 'Me' for the ledger owner.")
+            result = solve_multi_payer_receipt(paid_by, owed_shares, currency=acc.currency)
+            owner_paid = quantize_money(paid_by.get("Me", ZERO), currency=acc.currency)
+            if owner_paid != quantize_money(verified_total, currency=acc.currency):
+                raise ValueError(
+                    f"Ledger movement {verified_total} {acc.currency} does not match the owner's paid share "
+                    f"{owner_paid} {acc.currency}."
+                )
+            participant_obligations: Dict[Tuple[str, str], Decimal] = {}
+            for transfer in result["settlements_required"]:
+                if transfer["to"].casefold() == "me":
+                    key = ("receivable_shared", transfer["from"])
+                elif transfer["from"].casefold() == "me":
+                    key = ("payable_shared", transfer["to"])
+                else:
+                    continue
+                participant_obligations[key] = quantize_money(
+                    participant_obligations.get(key, ZERO) + quantize_money(transfer["amount"], currency=acc.currency),
+                    currency=acc.currency,
+                )
+            for (obligation_type, name), amount in participant_obligations.items():
+                if amount > ZERO:
+                    obligations_payload.append(
+                        {
+                            "obligation_type": obligation_type,
+                            "counterparty": name,
+                            "currency": acc.currency,
+                            "original_amount": str(amount),
+                        }
+                    )
+            shared_split_details = {
+                "method": "multi_payer_receipt",
+                "currency": acc.currency,
+                "owner_label": "Me",
+                "owner_share": result["owed_shares"].get("Me", "0.00"),
+                "paid_by": result["payers"],
+                "owed_shares": result["owed_shares"],
+                "net_balances": result["net_balances"],
+                "settlements_required": result["settlements_required"],
+                "receipt_total": result["total_amount"],
+            }
     elif tx_type == "shared_payment_friend_paid":
         friend = _prompt("Friend's Name (who paid on your behalf)", required=True)
-        f_amt = _prompt_money(f"Verified Amount You Owe {friend} ({acc.currency})", default=f"{verified_total:.2f}", required=True, min_value=Decimal("0.01"))
+        f_amt = _prompt_money(
+            f"Verified Amount You Owe {friend} ({acc.currency})",
+            default=str(verified_total),
+            required=True,
+            min_value=Decimal("0.01"),
+            currency=acc.currency,
+        )
         assert f_amt is not None
         obligations_payload.append(
             {"obligation_type": "payable_shared", "counterparty": friend, "currency": acc.currency, "original_amount": str(f_amt)}
@@ -2948,6 +3240,7 @@ def _collect_purchase_branch_interactive(
         "rec_tot": rec_tot,
         "bank_ded": bank_ded,
         "verified_total": verified_total,
+        "shared_split_details": shared_split_details,
     }
 
 
@@ -3312,6 +3605,8 @@ def _interactive_record_transaction(
     allocate_fx = False
     rec_sub = rec_tax = rec_tot = bank_ded = None
     items_payload: List[Dict[str, Any]] = []
+    cancellation_policy: Optional[str] = None
+    shared_split_details: Optional[Dict[str, Any]] = None
 
     if tx_type == "multi_leg_transfer":
         ml = _collect_multi_leg_branch_interactive(paths, registry, acc, local_dt, cycle_title)
@@ -3345,7 +3640,7 @@ def _interactive_record_transaction(
             if tx_type == "deposit_returned"
             else spec["allowed_types"]
         )
-        settlement_targets, related_tx_ids = _prompt_open_obligations_settlement_interactive(
+        settlement_targets, related_tx_ids, settlement_workflow_details = _prompt_open_obligations_settlement_interactive(
             paths,
             registry,
             allowed_types=allowed,
@@ -3353,15 +3648,65 @@ def _interactive_record_transaction(
             is_forfeiture=spec["is_forfeiture"],
             prompt_heading=spec["heading"],
         )
-        default_amt = sum((quantize_money(s["amount"]) for s in settlement_targets), ZERO)
+        cancellation_policy = settlement_workflow_details.get("cancellation_policy")
+        accrued_interest = quantize_money(
+            settlement_workflow_details.get("accrued_interest") or ZERO, currency=acc.currency
+        )
+        default_amt = quantize_money(
+            sum(
+                (
+                    quantize_money(s["amount"], currency=acc.currency)
+                    for s in settlement_targets
+                    if str(s.get("event_type") or "settlement") == "settlement"
+                ),
+                ZERO,
+            )
+            + accrued_interest,
+            currency=acc.currency,
+        )
         amt_in = _prompt_money(
             f"{spec['amt_label']} ({acc.currency})",
-            default=f"{default_amt:.2f}" if default_amt > ZERO else None,
+            default=str(default_amt) if default_amt > ZERO else None,
             required=True,
             min_value=Decimal("0.01"),
+            currency=acc.currency,
         )
         assert amt_in is not None
-        items_payload = [_make_simple_item(summary_desc, spec["category"], spec["subcategory"], amt_in)]
+        principal_amount = quantize_money(
+            sum(
+                (
+                    quantize_money(s["amount"], currency=acc.currency)
+                    for s in settlement_targets
+                    if str(s.get("event_type") or "settlement") == "settlement"
+                ),
+                ZERO,
+            ),
+            currency=acc.currency,
+        )
+        if tx_type == "loan_repayment_paid" and accrued_interest > ZERO:
+            items_payload = []
+            if principal_amount > ZERO:
+                items_payload.append(
+                    _make_simple_item("Confirmed Loan Principal Repayment", "Loans", "Repayment", principal_amount)
+                )
+            interest_item = _make_simple_item(
+                "Confirmed Accrued Loan Interest Paid",
+                "Financial Charges",
+                "Interest",
+                accrued_interest,
+            )
+            interest_item["component_type"] = "interest"
+            items_payload.append(interest_item)
+            if quantize_money(principal_amount + accrued_interest, currency=acc.currency) != amt_in:
+                raise ValueError("Cash payoff amount must equal confirmed principal plus accrued interest.")
+        else:
+            items_payload = [_make_simple_item(summary_desc, spec["category"], spec["subcategory"], amt_in)]
+        expected_cash = quantize_money(principal_amount + accrued_interest, currency=acc.currency)
+        if settlement_targets and expected_cash != quantize_money(amt_in, currency=acc.currency):
+            raise ValueError(
+                f"Cash movement {amt_in} {acc.currency} does not match confirmed cash settlement amounts "
+                f"{expected_cash} {acc.currency}. Non-cash applied amounts and waivers are excluded."
+            )
         verified_total = amt_in
     elif tx_type in _OBLIGATION_BRANCH_SPECS:
         spec = _OBLIGATION_BRANCH_SPECS[tx_type]
@@ -3404,11 +3749,34 @@ def _interactive_record_transaction(
         purchase_amount = p_res["purchase_amount"]
         exchange_rate = p_res["exchange_rate"]
         allocate_fx = p_res["allocate_fx"]
+        shared_split_details = p_res.get("shared_split_details")
         rec_sub = p_res["rec_sub"]
         rec_tax = p_res["rec_tax"]
         rec_tot = p_res["rec_tot"]
         bank_ded = p_res["bank_ded"]
         verified_total = p_res["verified_total"]
+
+    pending_hold_id: Optional[str] = None
+    pending_hold_final_capture = True
+    late_capture_flag = False
+    tip_amount: Optional[Decimal] = None
+    if flow_override in (None, "outgoing") and tx_type in {
+        "purchase",
+        "shared_payment_i_paid",
+        "shared_payment_treat",
+        "subscription_individual",
+    }:
+        pending_hold_id = _prompt("Pending card authorization ID to capture (leave blank when none)", "") or None
+        if pending_hold_id:
+            pending_hold_final_capture = _prompt_yes_no("Is this the final capture of the authorization?", default=True)
+            late_capture_flag = _prompt_yes_no("Was the authorization expired or voided before this capture?", default=False)
+            tip_amount = _prompt_money(
+                f"Confirmed post-authorization tip ({acc.currency}, 0 if none)",
+                default="0.00",
+                min_value=ZERO,
+            )
+            if tip_amount == ZERO:
+                tip_amount = None
 
     if prefill_tx_id:
         tx_id = normalize_tx_id(prefill_tx_id)
@@ -3467,6 +3835,10 @@ def _interactive_record_transaction(
         "receipt_tax_total": str(rec_tax) if rec_tax is not None else None,
         "receipt_final_total": str(rec_tot) if rec_tot is not None else None,
         "bank_deduction": str(bank_ded) if bank_ded is not None else None,
+        "pending_hold_id": pending_hold_id,
+        "pending_hold_final_capture": pending_hold_final_capture,
+        "late_capture_flag": late_capture_flag,
+        "tip_amount": str(tip_amount) if tip_amount is not None else None,
         "verified_total": str(verified_total),
         "purchase_currency": purchase_currency,
         "purchase_amount": str(purchase_amount) if purchase_amount is not None else None,
@@ -3476,6 +3848,8 @@ def _interactive_record_transaction(
         "items": items_payload,
         "obligations": obligations_payload,
         "settlement_targets": settlement_targets,
+        "cancellation_policy": cancellation_policy,
+        "shared_split_details": shared_split_details,
         "evidence_files": [
             {
                 "path": paths.to_relative_posix(p),
@@ -4024,6 +4398,43 @@ def _interactive_account_management(
             print(f"ERROR: {exc}")
 
 
+def _interactive_pending_hold_management(paths: ProjectPaths, registry: AccountRegistry) -> None:
+    """Record, release, expire, or inspect pending card authorizations in the manual workflow."""
+    print("\n[1] Record a card authorization hold\n[2] Void / release unused hold\n[3] Expire a hold\n[4] Show holds and available-cash estimate\n[0] Cancel")
+    action = _prompt_menu_choice(4)
+    if action == 0:
+        return
+    acc = _select_account_interactive(registry, "Select Account for Pending Hold")
+    if acc is None:
+        return
+    if action == 4:
+        print(json.dumps(summarize_pending_holds(paths, registry, account_id=acc.account_id), indent=2, ensure_ascii=False))
+        return
+    hold_id = _prompt("Pending Authorization ID", required=True)
+    if action == 1:
+        amount = _prompt_money(f"Authorized Amount ({acc.currency})", required=True, min_value=Decimal("0.01"))
+        assert amount is not None
+        auth_date = _prompt_date_required("Authorization Date (YYYY-MM-DD)")
+        merchant = _prompt("Merchant", "")
+        expires_on_raw = _prompt("Expiration Date (YYYY-MM-DD, leave blank if unknown)", "")
+        expires_on = date.fromisoformat(expires_on_raw) if expires_on_raw else None
+        hold_kind = _prompt("Hold Kind", default="card_authorization", required=True)
+        service_date_raw = _prompt("Service Date (YYYY-MM-DD, leave blank if same as authorization)", "")
+        service_date = date.fromisoformat(service_date_raw) if service_date_raw else None
+        result = authorize_pending_hold(
+            paths, registry, acc.account_id, amount, hold_id=hold_id,
+            auth_date=auth_date, merchant=merchant, expires_on=expires_on,
+            hold_kind=hold_kind, service_date=service_date,
+        )
+    elif action == 2:
+        reason = _prompt("Reason for void / release", "")
+        result = void_pending_hold(paths, registry, acc.account_id, hold_id, reason=reason)
+    else:
+        reason = _prompt("Reason for expiration", "")
+        result = expire_pending_hold(paths, registry, acc.account_id, hold_id, reason=reason)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
 def run_interactive_menu(
     root_dir: Optional[str | Path] = None,
     ocr_engine: Optional[LocalOCREngine] = None,
@@ -4048,9 +4459,10 @@ def run_interactive_menu(
             "[8] Process Bank Statements\n"
             "[9] Financial Intelligence & Charts (Read-Only)\n"
             "[10] Ledger Setup / Migrate Canonical Start Date\n"
+            "[11] Pending Card Holds\n"
             "[0] Exit"
         )
-        choice = _prompt_menu_choice(10)
+        choice = _prompt_menu_choice(11)
         if choice == 0:
             print("Goodbye.")
             return 0
@@ -4163,6 +4575,8 @@ def run_interactive_menu(
                             target_dt, approved=True, reason=reason
                         )
                         print(json.dumps(mig_res, indent=2, ensure_ascii=False))
+            elif choice == 11:
+                _interactive_pending_hold_management(paths, registry)
         except Exception as exc:
             print(f"\nERROR: {exc}")
 
@@ -4694,6 +5108,44 @@ def run_cli_command(args: argparse.Namespace) -> Dict[str, Any]:
             as_of_date=date.fromisoformat(args.as_of_date) if args.as_of_date else None,
         )
 
+    if cmd == "pending-hold":
+        if not args.account_id or not args.hold_id or not args.hold_action:
+            raise ValueError("Provide '--account-id', '--hold-id', and '--hold-action authorize|void|expire'.")
+        if args.hold_action == "authorize":
+            if args.amount is None or not args.auth_date:
+                raise ValueError("Authorizing a pending hold requires '--amount' and '--auth-date YYYY-MM-DD'.")
+            return authorize_pending_hold(
+                paths,
+                registry,
+                args.account_id,
+                args.amount,
+                hold_id=args.hold_id,
+                auth_date=date.fromisoformat(args.auth_date),
+                merchant=args.merchant or "",
+                card_last4=args.card_last4,
+                expires_on=date.fromisoformat(args.expires_on) if args.expires_on else None,
+                hold_kind=args.hold_kind,
+                service_date=date.fromisoformat(args.service_date) if args.service_date else None,
+                note=args.reason or "",
+            )
+        if args.hold_action == "void":
+            return void_pending_hold(
+                paths,
+                registry,
+                args.account_id,
+                args.hold_id,
+                void_date=date.fromisoformat(args.void_date) if args.void_date else None,
+                reason=args.reason or "",
+            )
+        return expire_pending_hold(
+            paths,
+            registry,
+            args.account_id,
+            args.hold_id,
+            expired_on=date.fromisoformat(args.expired_on) if args.expired_on else None,
+            reason=args.reason or "",
+        )
+
     if cmd == "correct-tx":
         if not args.tx_id or not args.account_id or not args.year:
             raise ValueError("Provide '--tx-id', '--account-id', and '--year' for correct-tx.")
@@ -5141,6 +5593,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "reconcile-late-tx",
             "record-evidence-revision",
             "pending-holds",
+            "pending-hold",
             "correct-tx",
             "verify",
             "sync-master",
@@ -5194,6 +5647,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="list",
     )
     p.add_argument("--account-id", default=None)
+    p.add_argument("--hold-action", choices=["authorize", "void", "expire"], default=None)
+    p.add_argument("--hold-id", default=None)
+    p.add_argument("--amount", default=None)
+    p.add_argument("--auth-date", default=None)
+    p.add_argument("--expires-on", default=None)
+    p.add_argument("--void-date", default=None)
+    p.add_argument("--expired-on", default=None)
+    p.add_argument("--merchant", default="")
+    p.add_argument("--hold-kind", default="card_authorization")
+    p.add_argument("--service-date", default=None)
+    p.add_argument("--card-last4", default=None)
     p.add_argument("--new-account-id", default=None, help="Target account ID for auditable account reassignment (correct-tx).")
     p.add_argument("--new-local-date", default=None, help="Corrected ISO YYYY-MM-DD local date (correct-tx).")
     p.add_argument("--institution", default=None)
