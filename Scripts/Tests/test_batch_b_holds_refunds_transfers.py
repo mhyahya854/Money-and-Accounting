@@ -1746,6 +1746,11 @@ def test_pending_authorization_write_ahead_journal_recovers_registry_hash_gap(
 
 def test_pending_hold_owner_approval_is_invalidated_if_hold_changes(tmp_path: Path) -> None:
     """Approval freshness includes the hold that will be resolved by the transaction."""
+    from inspect import signature
+
+    record_params = list(signature(TransactionRecord).parameters)
+    assert record_params[-2:] == ["schema_version", "pending_hold_final_capture"]
+
     paths, reg, cat = _setup_sandbox(tmp_path)
     acc = reg.get_account("A006")
     assert acc is not None

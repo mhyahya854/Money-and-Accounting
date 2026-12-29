@@ -884,7 +884,6 @@ class TransactionRecord:
     bank_deduction: Optional[Decimal] = None  # Independently extracted/approved bank deduction (NEVER silently cloned)
     tip_amount: Optional[Decimal] = None  # Confirmed post-auth tip added after initial receipt/hold (Scenario 012)
     pending_hold_id: Optional[str] = None  # Linked two-phase pending hold ID (Scenarios 011-016)
-    pending_hold_final_capture: bool = True  # Owner-approved hold resolution choice for this debit
     late_capture_flag: bool = False  # Flagged late capture after hold expiry (Scenario 016)
     purchase_currency: Optional[str] = None
     purchase_amount: Optional[Decimal] = None
@@ -926,6 +925,8 @@ class TransactionRecord:
     metadata_provenance: Dict[str, Any] = field(default_factory=dict)
     is_canonical: Optional[bool] = None
     schema_version: str = SCHEMA_VERSION
+    # Keep the new option at the end so existing positional TransactionRecord callers retain their argument order.
+    pending_hold_final_capture: bool = True
 
     def __post_init__(self) -> None:
         if not self.flow_direction:
